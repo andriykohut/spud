@@ -2,3 +2,6 @@
 name = "spud-core"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+trash.workspace = true

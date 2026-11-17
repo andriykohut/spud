@@ -2,6 +2,7 @@
 //! type-to-find, and dragging files out to other apps.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -16,7 +17,7 @@ use gpui_kit::{
     *,
 };
 use raw_window_handle::HasWindowHandle as _;
-use spud_core::{Entry, Marks, find_prefix, format_size, list_dir};
+use spud_core::{Entry, Marks, find_prefix, format_size, list_dir, ops};
 
 actions!(
     pane,
@@ -30,11 +31,20 @@ actions!(
         MarkToEnd,
         MarkAll,
         InvertMarks,
-        ClearMarks
+        ClearMarks,
+        Delete,
+        DeletePermanently,
+        ConfirmPrompt,
+        CancelPrompt
     ]
 );
 
 const CONTEXT: &str = "Pane";
+/// File-list keys apply only while the list itself has focus, not the pane's prompt.
+/// Bound at the table's depth, they also take precedence over the table's own Escape,
+/// which would clear the cursor row.
+const LIST: &str = "Pane > DataTable";
+const PROMPT: &str = "Prompt";
 /// Characters typed within this gap extend the type-to-find prefix; a longer pause starts a new one.
 const FIND_RESET: Duration = Duration::from_millis(800);
 /// Distance in pixels the mouse must travel with the button held before a press becomes a drag.
@@ -42,17 +52,22 @@ const DRAG_THRESHOLD: f32 = 6.;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("enter", Open, Some(CONTEXT)),
-        KeyBinding::new("backspace", Parent, Some(CONTEXT)),
-        KeyBinding::new("insert", ToggleMark, Some(CONTEXT)),
-        KeyBinding::new("shift-up", MarkUp, Some(CONTEXT)),
-        KeyBinding::new("shift-down", MarkDown, Some(CONTEXT)),
-        KeyBinding::new("shift-home", MarkToStart, Some(CONTEXT)),
-        KeyBinding::new("shift-end", MarkToEnd, Some(CONTEXT)),
-        KeyBinding::new("ctrl-a", MarkAll, Some(CONTEXT)),
-        KeyBinding::new("*", InvertMarks, Some(CONTEXT)),
-        // Scoped to the table so it replaces the table's own Escape, which would clear the cursor row.
-        KeyBinding::new("escape", ClearMarks, Some("Pane > DataTable")),
+        KeyBinding::new("enter", Open, Some(LIST)),
+        KeyBinding::new("backspace", Parent, Some(LIST)),
+        KeyBinding::new("insert", ToggleMark, Some(LIST)),
+        KeyBinding::new("shift-up", MarkUp, Some(LIST)),
+        KeyBinding::new("shift-down", MarkDown, Some(LIST)),
+        KeyBinding::new("shift-home", MarkToStart, Some(LIST)),
+        KeyBinding::new("shift-end", MarkToEnd, Some(LIST)),
+        KeyBinding::new("ctrl-a", MarkAll, Some(LIST)),
+        KeyBinding::new("*", InvertMarks, Some(LIST)),
+        KeyBinding::new("escape", ClearMarks, Some(LIST)),
+        KeyBinding::new("delete", Delete, Some(LIST)),
+        KeyBinding::new("shift-delete", DeletePermanently, Some(LIST)),
+        KeyBinding::new("enter", ConfirmPrompt, Some(PROMPT)),
+        KeyBinding::new("escape", CancelPrompt, Some(PROMPT)),
+        // While a prompt is open, Tab must not move focus to the other pane and leave it dangling.
+        KeyBinding::new("tab", NoAction, Some(PROMPT)),
     ]);
 }
 
@@ -205,14 +220,27 @@ fn start_drag_out(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Tab
     .detach();
 }
 
+/// A question in the bar at the bottom of the pane, answered with Enter or Esc.
+enum Prompt {
+    DeletePermanently(Vec<PathBuf>),
+}
+
 pub struct Pane {
     dir: PathBuf,
     table: Entity<TableState<Files>>,
     listed_in: Option<Duration>,
+    /// Why the folder couldn't be listed.
     error: Option<SharedString>,
+    /// Why the last file operation failed; cleared when the next one starts.
+    op_error: Option<SharedString>,
+    /// What a running file operation is doing, shown in the status bar.
+    busy: Option<SharedString>,
     find: String,
     last_key: Instant,
+    prompt: Option<Prompt>,
+    prompt_focus: FocusHandle,
     _load: Task<()>,
+    _prompt_blur: Subscription,
 }
 
 impl Pane {
@@ -232,15 +260,26 @@ impl Pane {
         })
         .detach();
         cx.observe(&table, |_, _, cx| cx.notify()).detach();
+        let prompt_focus = cx.focus_handle();
+        // Clicking elsewhere answers a prompt with "no".
+        let prompt_blur = cx.on_blur(&prompt_focus, window, |this, _, cx| {
+            this.prompt = None;
+            cx.notify();
+        });
 
         let mut this = Self {
             dir: dir.clone(),
             table,
             listed_in: None,
             error: None,
+            op_error: None,
+            busy: None,
             find: String::new(),
             last_key: Instant::now(),
+            prompt: None,
+            prompt_focus,
             _load: Task::ready(()),
+            _prompt_blur: prompt_blur,
         };
         this.navigate(dir, None, cx);
         this
@@ -316,10 +355,6 @@ impl Pane {
 
     /// The paths an operation applies to: the marked entries, or the cursor
     /// entry when nothing is marked.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "file operations will act on these")
-    )]
     pub fn targets(&self, cx: &App) -> Vec<PathBuf> {
         let table = self.table.read(cx);
         let files = table.delegate();
@@ -395,6 +430,86 @@ impl Pane {
         self.update_marks(cx, |marks| marks.set_all(false));
     }
 
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.targets(cx);
+        self.run_delete(paths, ops::Delete::ToTrash, cx);
+    }
+
+    fn delete_permanently(
+        &mut self,
+        _: &DeletePermanently,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.targets(cx);
+        if paths.is_empty() {
+            return;
+        }
+        self.prompt = Some(Prompt::DeletePermanently(paths));
+        self.prompt_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn confirm_prompt(&mut self, _: &ConfirmPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.prompt.take() else {
+            return;
+        };
+        self.focus_handle(cx).focus(window, cx);
+        match prompt {
+            Prompt::DeletePermanently(paths) => {
+                self.run_delete(paths, ops::Delete::Permanently, cx)
+            }
+        }
+    }
+
+    fn cancel_prompt(&mut self, _: &CancelPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt = None;
+        self.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Deletes `paths` off the UI thread, then reloads the folder with the
+    /// cursor on the nearest entry that wasn't deleted, preferring the ones after it.
+    fn run_delete(&mut self, paths: Vec<PathBuf>, how: ops::Delete, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let next = self.nearest_survivor(&paths, cx);
+        let items = if paths.len() == 1 { "item" } else { "items" };
+        self.busy = Some(format!("Deleting {} {items}...", paths.len()).into());
+        self.op_error = None;
+        cx.notify();
+        let deleting = cx
+            .background_executor()
+            .spawn(async move { ops::delete(&paths, how) });
+        cx.spawn(async move |this, cx| {
+            let result = deleting.await;
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                let dir = this.dir.clone();
+                this.navigate(dir, next, cx);
+                this.op_error = result.err().map(|e| e.to_string().into());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The entry the cursor should land on once `deleted` are gone.
+    fn nearest_survivor(&self, deleted: &[PathBuf], cx: &App) -> Option<PathBuf> {
+        let table = self.table.read(cx);
+        let entries = &table.delegate().entries;
+        let cursor = table.selected_row()?.min(entries.len());
+        let deleted: HashSet<&PathBuf> = deleted.iter().collect();
+        let survives = |e: &&Entry| !deleted.contains(&e.path);
+        entries[cursor..]
+            .iter()
+            .find(survives)
+            .or_else(|| entries[..cursor].iter().rev().find(survives))
+            .map(|e| e.path.clone())
+    }
+
     fn parent(&mut self, _: &Parent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(parent) = self.dir.parent().map(Path::to_path_buf) {
             let from = self.dir.clone();
@@ -406,7 +521,11 @@ impl Pane {
     /// and select the first entry whose name starts with it.
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+        if self.prompt.is_some()
+            || ks.modifiers.control
+            || ks.modifiers.alt
+            || ks.modifiers.platform
+        {
             return;
         }
         let typed = if ks.key == "space" {
@@ -462,8 +581,12 @@ impl Render for Pane {
                 format!(" | {count} marked · {}", format_size(size))
             }
         };
+        let busy = self
+            .busy
+            .as_ref()
+            .map_or(String::new(), |b| format!("{b} | "));
         let status = format!(
-            "{} items{marked} | listed in {} | cursor: {} | find: \"{}\" | drag: {}",
+            "{busy}{} items{marked} | listed in {} | cursor: {} | find: \"{}\" | drag: {}",
             files.entries.len(),
             self.listed_in
                 .map_or("...".to_string(), |d| format!("{} ms", d.as_millis())),
@@ -490,6 +613,10 @@ impl Render for Pane {
             .on_action(cx.listener(Self::mark_all))
             .on_action(cx.listener(Self::invert_marks))
             .on_action(cx.listener(Self::clear_marks))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_permanently))
+            .on_action(cx.listener(Self::confirm_prompt))
+            .on_action(cx.listener(Self::cancel_prompt))
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .child(
@@ -503,6 +630,7 @@ impl Render for Pane {
             .children(
                 self.error
                     .clone()
+                    .or_else(|| self.op_error.clone())
                     .map(|e| div().px_3().text_color(theme.danger).child(e)),
             )
             .child(
@@ -511,14 +639,39 @@ impl Render for Pane {
                     .min_h_0()
                     .child(DataTable::new(&self.table).stripe(true)),
             )
-            .child(
-                div()
+            .child(match &self.prompt {
+                Some(prompt) => div()
+                    .track_focus(&self.prompt_focus)
+                    .key_context(PROMPT)
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .bg(theme.danger.opacity(0.12))
+                    .text_color(theme.danger)
+                    .child(prompt_text(prompt)),
+                None => div()
                     .px_3()
                     .py_1()
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(status),
+            })
+    }
+}
+
+fn prompt_text(prompt: &Prompt) -> String {
+    match prompt {
+        Prompt::DeletePermanently(paths) => {
+            let what = match paths.as_slice() {
+                [one] => one
+                    .file_name()
+                    .map_or("1 item".into(), |n| n.to_string_lossy().into_owned()),
+                many => format!("{} items", many.len()),
+            };
+            format!(
+                "Permanently delete {what}? It won't go to the Recycle Bin.   Enter delete · Esc cancel"
             )
+        }
     }
 }
 
@@ -547,6 +700,24 @@ mod tests {
         cx: &'a mut TestAppContext,
         window: AnyWindowHandle,
         pane: Entity<Pane>,
+        dir: PathBuf,
+    }
+
+    /// Empties the Recycle Bin of items deleted from one test folder, even when the test fails.
+    struct BinCleanup(PathBuf);
+
+    impl Drop for BinCleanup {
+        fn drop(&mut self) {
+            let _ = trash::os_limited::purge_all(binned_items(&self.0));
+        }
+    }
+
+    fn binned_items(dir: &Path) -> Vec<trash::TrashItem> {
+        trash::os_limited::list()
+            .unwrap()
+            .into_iter()
+            .filter(|item| item.original_parent.file_name() == dir.file_name())
+            .collect()
     }
 
     impl<'a> Ui<'a> {
@@ -557,6 +728,7 @@ mod tests {
 
         /// Opens a focused pane on `dir` and waits for its listing.
         fn open_in(cx: &'a mut TestAppContext, dir: PathBuf) -> Self {
+            let pane_dir = dir.clone();
             let (window, pane) = cx.update(|cx| {
                 gpui_kit::init(cx);
                 bind_keys(cx);
@@ -568,14 +740,33 @@ mod tests {
                     ..Default::default()
                 };
                 gpui_kit::open_window(options, cx, |window, cx| {
-                    let pane = cx.new(|cx| Pane::new(dir, window, cx));
+                    let pane = cx.new(|cx| Pane::new(pane_dir, window, cx));
                     pane.focus_handle(cx).focus(window, cx);
                     pane
                 })
                 .unwrap()
             });
             cx.run_until_parked();
-            Self { cx, window, pane }
+            Self {
+                cx,
+                window,
+                pane,
+                dir,
+            }
+        }
+
+        fn exists(&self, name: &str) -> bool {
+            self.dir.join(name).exists()
+        }
+
+        /// Names of the items from this folder that are in the Recycle Bin, sorted.
+        fn binned(&self) -> Vec<String> {
+            let mut names: Vec<String> = binned_items(&self.dir)
+                .into_iter()
+                .map(|item| item.name.to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
         }
 
         /// Presses each space-separated key in turn.
@@ -765,5 +956,64 @@ mod tests {
     #[gpui_kit::test]
     fn typing_selects_the_first_matching_name(cx: &mut TestAppContext) {
         assert_eq!(Ui::open(cx, "find").press("c").targets(), ["c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn delete_sends_the_cursor_file_to_the_recycle_bin(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "del-cursor");
+        let _bin = BinCleanup(ui.dir.clone());
+        ui.press("down delete");
+        assert!(!ui.exists("a.txt"));
+        assert_eq!(ui.binned(), ["a.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn delete_sends_every_marked_file_and_keeps_the_rest(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "del-marked");
+        let _bin = BinCleanup(ui.dir.clone());
+        ui.press("down insert down insert delete");
+        assert_eq!(ui.binned(), ["a.txt", "c.txt"]);
+        assert!(
+            ["dir", "b.txt", "d.txt", "e.txt"]
+                .iter()
+                .all(|n| ui.exists(n))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn after_a_delete_the_cursor_is_on_the_next_file(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "del-next");
+        let _bin = BinCleanup(ui.dir.clone());
+        assert_eq!(ui.press("down delete").targets(), ["b.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn shift_delete_waits_for_confirmation_then_deletes_permanently(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "del-perm");
+        let _bin = BinCleanup(ui.dir.clone());
+        ui.press("down shift-delete");
+        assert!(ui.exists("a.txt"), "nothing is deleted before confirming");
+        ui.press("enter");
+        assert!(!ui.exists("a.txt"));
+        assert!(
+            ui.binned().is_empty(),
+            "a permanent delete bypasses the Recycle Bin"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn escape_cancels_a_permanent_delete(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "del-cancel");
+        let targets = ui.press("down shift-delete escape down").targets();
+        assert!(ui.exists("a.txt"));
+        assert_eq!(targets, ["b.txt"], "keys reach the file list again");
+    }
+
+    #[gpui_kit::test]
+    fn permanent_delete_removes_a_folder_with_its_contents(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "del-dir");
+        ui.press("shift-delete enter");
+        assert!(!ui.exists("dir"));
+        assert!(ui.exists("a.txt"));
     }
 }

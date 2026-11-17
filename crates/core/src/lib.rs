@@ -3,6 +3,7 @@
 //! it directly testable and lets it survive a toolkit change.
 
 mod marks;
+pub mod ops;
 
 pub use marks::Marks;
 
