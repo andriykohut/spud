@@ -1,10 +1,14 @@
 //! Copies and moves running in the background. Jobs on different disks run at
 //! once; jobs sharing a disk wait their turn. A strip at the bottom of the
 //! window sums them up while any are left, and Ctrl+J opens a drawer above it
-//! with one row per job to pause or cancel it.
+//! with one row per job to pause or cancel it. A job that met items already at
+//! their destination finishes everything else first; its row then expands into
+//! a list of those conflicts, each settled with a key that starts a new job.
 
 use std::{
     collections::VecDeque,
+    fs::Metadata,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
@@ -16,8 +20,8 @@ use gpui_kit::{
     *,
 };
 use spud_core::{
-    format_size,
-    transfer::{self, Progress, Report, Transfer},
+    format_size, format_time,
+    transfer::{self, Clash, Conflict, Progress, Report, Transfer},
 };
 
 use crate::pane::Pane;
@@ -32,7 +36,15 @@ actions!(
         CancelJob,
         CloseJobs,
         ConfirmQuit,
-        StayOpen
+        StayOpen,
+        Overwrite,
+        OverwriteOlder,
+        KeepBoth,
+        Skip,
+        OverwriteAll,
+        OverwriteOlderAll,
+        KeepBothAll,
+        SkipAll
     ]
 );
 
@@ -42,6 +54,13 @@ const QUIT: &str = "QuitPrompt";
 const TICK: Duration = Duration::from_millis(250);
 /// Readings kept for the speed, so it averages over the last three seconds.
 const SAMPLES: usize = 12;
+/// Height of a row in a conflict list, and how many rows show before it scrolls.
+const CONFLICT_ROW: f32 = 22.;
+const CONFLICT_ROWS: usize = 8;
+/// Conflict rows start under the job's name, past its verb column.
+const CONFLICT_INDENT: f32 = 63.;
+/// Width of the size and date of one side of a conflict.
+const CONFLICT_SIDE: f32 = 190.;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -51,6 +70,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", PauseJob, Some(CONTEXT)),
         KeyBinding::new("delete", CancelJob, Some(CONTEXT)),
         KeyBinding::new("escape", CloseJobs, Some(CONTEXT)),
+        KeyBinding::new("o", Overwrite, Some(CONTEXT)),
+        KeyBinding::new("u", OverwriteOlder, Some(CONTEXT)),
+        KeyBinding::new("k", KeepBoth, Some(CONTEXT)),
+        KeyBinding::new("s", Skip, Some(CONTEXT)),
+        KeyBinding::new("shift-o", OverwriteAll, Some(CONTEXT)),
+        KeyBinding::new("shift-u", OverwriteOlderAll, Some(CONTEXT)),
+        KeyBinding::new("shift-k", KeepBothAll, Some(CONTEXT)),
+        KeyBinding::new("shift-s", SkipAll, Some(CONTEXT)),
         KeyBinding::new("enter", ConfirmQuit, Some(QUIT)),
         KeyBinding::new("escape", StayOpen, Some(QUIT)),
         KeyBinding::new("tab", NoAction, Some(QUIT)),
@@ -69,6 +96,11 @@ struct Job {
     how: Transfer,
     sources: Vec<PathBuf>,
     dests: Vec<PathBuf>,
+    on_clash: Clash,
+    /// The folder the job's items were picked in. Settling a conflict inside
+    /// a moved folder moves a nested item; the folders it leaves empty are
+    /// removed up to here.
+    within: PathBuf,
     disks: Vec<String>,
     origin: WeakEntity<Pane>,
     progress: Arc<Progress>,
@@ -98,6 +130,10 @@ pub struct Jobs {
     list: Vec<Job>,
     open: bool,
     selected: usize,
+    /// The cursor's row in the selected job's conflict list; `None` while
+    /// it's on the job's own row.
+    conflict: Option<usize>,
+    conflict_scroll: UniformListScrollHandle,
     focus: FocusHandle,
     /// Where focus goes back to when the drawer or the quit question closes.
     came_from: Option<FocusHandle>,
@@ -114,6 +150,8 @@ impl Jobs {
             list: Vec::new(),
             open: false,
             selected: 0,
+            conflict: None,
+            conflict_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             came_from: None,
             quit: Quit::No,
@@ -122,35 +160,28 @@ impl Jobs {
         }
     }
 
-    /// Queues copying or moving `sources` to `dests` for `origin`, starting
-    /// it right away unless a job using one of the same disks is ahead of it.
+    /// Queues copying or moving `sources` to `dests` for `origin`, settling
+    /// existing destinations by `on_clash`, and starts it right away unless a
+    /// job using one of the same disks is ahead of it.
     pub fn add(
         &mut self,
         how: Transfer,
         sources: Vec<PathBuf>,
         dests: Vec<PathBuf>,
+        on_clash: Clash,
         origin: WeakEntity<Pane>,
         cx: &mut Context<Self>,
     ) {
-        let folders = [sources.first(), dests.first()];
-        let mut disks: Vec<String> = folders
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p.parent())
-            .flat_map(transfer::disks)
-            .collect();
-        disks.sort();
-        disks.dedup();
-        self.list.push(Job {
-            how,
-            sources,
-            dests,
-            disks,
-            origin,
-            progress: Arc::default(),
-            state: State::Queued,
-            samples: VecDeque::new(),
-        });
+        let within = sources
+            .first()
+            .and_then(|s| s.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        self.queue(Job::new(how, sources, dests, on_clash, origin, within), cx);
+    }
+
+    fn queue(&mut self, job: Job, cx: &mut Context<Self>) {
+        self.list.push(job);
         self.schedule(cx);
         cx.notify();
     }
@@ -186,10 +217,17 @@ impl Jobs {
         let job = &mut self.list[ix];
         job.state = State::Running;
         let (sources, dests, how) = (job.sources.clone(), job.dests.clone(), job.how);
+        let (on_clash, within) = (job.on_clash, job.within.clone());
         let progress = job.progress.clone();
-        let running = cx
-            .background_executor()
-            .spawn(async move { transfer::run(&sources, &dests, how, &progress) });
+        let running = cx.background_executor().spawn(async move {
+            let report = transfer::run(&sources, &dests, how, on_clash, &progress);
+            if how == Transfer::Move {
+                for source in &report.finished {
+                    transfer::remove_empty_parents(source, &within);
+                }
+            }
+            report
+        });
         let progress = job.progress.clone();
         cx.spawn(async move |this, cx| {
             let report = running.await;
@@ -250,6 +288,9 @@ impl Jobs {
             .chain(moved_from)
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
+        if job.how == Transfer::Move {
+            changed.push(job.within.clone());
+        }
         changed.sort();
         changed.dedup();
         cx.emit(JobDone {
@@ -258,6 +299,10 @@ impl Jobs {
             changed,
         });
         if report.has_problems() {
+            // The cursor on the job's row drops into the list as it appears, ready for a key.
+            if ix == self.selected && !report.conflicts.is_empty() {
+                self.conflict = Some(0);
+            }
             self.list[ix].state = State::Finished(report);
         } else {
             self.remove(ix);
@@ -273,16 +318,28 @@ impl Jobs {
         cx.notify();
     }
 
+    /// Removes job `ix`, keeping the cursor on the job it was on.
     fn remove(&mut self, ix: usize) {
         self.list.remove(ix);
+        if ix < self.selected {
+            self.selected -= 1;
+        } else if ix == self.selected {
+            self.conflict = None;
+        }
         self.selected = self.selected.min(self.list.len().saturating_sub(1));
     }
 
-    /// Opens the drawer and focuses it, or closes it and puts focus back.
+    /// Opens the drawer and focuses it, with the cursor on the first
+    /// conflict there is, or closes it and puts focus back.
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open {
             self.close(&CloseJobs, window, cx);
         } else {
+            if let Some(ix) = self.list.iter().position(|j| !j.conflicts().is_empty()) {
+                self.selected = ix;
+                self.conflict = Some(0);
+                self.conflict_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
             self.open = true;
             self.came_from = window.focused(cx);
             self.focus.focus(window, cx);
@@ -298,13 +355,78 @@ impl Jobs {
         cx.notify();
     }
 
+    /// Moves the cursor up a row; the selected job's conflicts are rows under it.
     fn previous(&mut self, _: &PreviousJob, _: &mut Window, cx: &mut Context<Self>) {
-        self.selected = self.selected.saturating_sub(1);
+        self.conflict = match self.conflict {
+            Some(0) => None,
+            Some(c) => Some(c - 1),
+            None => {
+                self.selected = self.selected.saturating_sub(1);
+                None
+            }
+        };
+        self.reveal_conflict();
         cx.notify();
     }
 
+    /// Moves the cursor down a row, through the selected job's conflicts.
     fn next(&mut self, _: &NextJob, _: &mut Window, cx: &mut Context<Self>) {
-        self.selected = (self.selected + 1).min(self.list.len().saturating_sub(1));
+        let count = self
+            .list
+            .get(self.selected)
+            .map_or(0, |j| j.conflicts().len());
+        match self.conflict {
+            None if count > 0 => self.conflict = Some(0),
+            Some(c) if c + 1 < count => self.conflict = Some(c + 1),
+            _ if self.selected + 1 < self.list.len() => {
+                self.selected += 1;
+                self.conflict = None;
+            }
+            _ => {}
+        }
+        self.reveal_conflict();
+        cx.notify();
+    }
+
+    fn reveal_conflict(&self) {
+        if let Some(c) = self.conflict {
+            self.conflict_scroll
+                .scroll_to_item(c, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Settles the conflict under the cursor, or with `all` every conflict of
+    /// the selected job, the way `clash` says, as a new job; skipping just
+    /// drops them from the list. A job with nothing left to show goes away.
+    fn resolve(&mut self, clash: Clash, all: bool, cx: &mut Context<Self>) {
+        let ix = self.selected;
+        let Some(Job {
+            state: State::Finished(report),
+            ..
+        }) = self.list.get_mut(ix)
+        else {
+            return;
+        };
+        let picked: Vec<Conflict> = match self.conflict {
+            _ if all => std::mem::take(&mut report.conflicts),
+            Some(c) if c < report.conflicts.len() => vec![report.conflicts.remove(c)],
+            _ => return,
+        };
+        let left = report.conflicts.len();
+        let settled = !report.has_problems();
+        self.conflict = match self.conflict {
+            Some(c) if left > 0 => Some(c.min(left - 1)),
+            _ => None,
+        };
+        let job = &self.list[ix];
+        let (how, origin, within) = (job.how, job.origin.clone(), job.within.clone());
+        if settled {
+            self.remove(ix);
+        }
+        if clash != Clash::Skip && !picked.is_empty() {
+            let (sources, dests) = picked.into_iter().map(|c| (c.source, c.dest)).unzip();
+            self.queue(Job::new(how, sources, dests, clash, origin, within), cx);
+        }
         cx.notify();
     }
 
@@ -429,14 +551,17 @@ impl Jobs {
         } else {
             "‖"
         };
-        h_flex()
+        let row = h_flex()
             .id(("job", ix))
             .aria_label(format!("{verb} {what} to {to}: {status}"))
             .px_3()
             .py_1()
             .gap_3()
             .text_sm()
-            .when(focused && ix == self.selected, |row| row.bg(theme.accent))
+            .when(
+                focused && ix == self.selected && self.conflict.is_none(),
+                |row| row.bg(theme.accent),
+            )
             .child(
                 div()
                     .w(px(36.))
@@ -498,13 +623,96 @@ impl Jobs {
                 button("job-cancel", "✕")
                     .on_click(cx.listener(move |this, _, _, cx| this.cancel_job(ix, cx))),
             )
-            .test_support()
+            .test_support();
+        let conflicts = job.conflicts().len();
+        v_flex()
+            .child(row)
+            .when(ix == self.selected && conflicts > 0, |this| {
+                let header = h_flex()
+                    .pl(px(CONFLICT_INDENT))
+                    .pr_3()
+                    .gap_3()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(div().flex_1().child(
+                        "o overwrite · u overwrite older · k keep both · s skip · Shift+key: all",
+                    ))
+                    .child(div().w(px(CONFLICT_SIDE)).child("new"))
+                    .child(div().w(px(CONFLICT_SIDE)).child("existing"));
+                let shown = conflicts.min(CONFLICT_ROWS) as f32;
+                this.child(header).child(
+                    uniform_list("conflicts", conflicts, cx.processor(Self::conflict_rows))
+                        .track_scroll(&self.conflict_scroll)
+                        .h(px(CONFLICT_ROW * shown)),
+                )
+            })
+    }
+
+    /// Rows `range` of the selected job's conflict list.
+    fn conflict_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<impl IntoElement + use<>> {
+        let focused = self.focus.is_focused(window);
+        let theme = cx.theme();
+        let Some(job) = self.list.get(self.selected) else {
+            return Vec::new();
+        };
+        let base = job.dests.first().and_then(|d| d.parent());
+        let conflicts = job.conflicts().get(range.clone()).unwrap_or_default();
+        conflicts
+            .iter()
+            .zip(range)
+            .map(|(c, i)| {
+                let name = base
+                    .and_then(|b| c.dest.strip_prefix(b).ok())
+                    .unwrap_or(&c.dest)
+                    .display()
+                    .to_string();
+                let (new, existing) = (describe(&c.new), describe(&c.existing));
+                let side = |(size, date): (String, String)| {
+                    h_flex()
+                        .w(px(CONFLICT_SIDE))
+                        .gap_2()
+                        .child(div().w(px(64.)).flex().justify_end().child(size))
+                        .child(date)
+                };
+                h_flex()
+                    .id(("conflict", i))
+                    .aria_label(format!(
+                        "{name}: new {} {}, existing {} {}",
+                        new.0, new.1, existing.0, existing.1
+                    ))
+                    .w_full()
+                    .h(px(CONFLICT_ROW))
+                    .pl(px(CONFLICT_INDENT))
+                    .pr_3()
+                    .gap_3()
+                    .text_sm()
+                    .when(focused && self.conflict == Some(i), |row| {
+                        row.bg(theme.accent)
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(name),
+                    )
+                    .child(side(new))
+                    .child(side(existing))
+                    .test_support()
+            })
+            .collect()
     }
 
     /// The one-line summary at the bottom of the window.
     fn summary(&self) -> String {
         let active = self.active();
-        let problems = self.list.len() - active;
         let mut parts = Vec::new();
         if active > 0 {
             let running = self
@@ -528,19 +736,81 @@ impl Jobs {
                 parts.push(format!("{} left", clock(left)));
             }
         }
-        if problems > 0 {
+        let conflicts: usize = self.list.iter().map(|j| j.conflicts().len()).sum();
+        match conflicts {
+            0 => {}
+            1 => parts.push("⚠ 1 conflict".into()),
+            n => parts.push(format!("⚠ {n} conflicts")),
+        }
+        let failing = self
+            .list
+            .iter()
+            .filter(|j| matches!(&j.state, State::Finished(r) if !r.failed.is_empty()))
+            .count();
+        if failing > 0 {
             let with = if active > 0 {
                 "with problems"
             } else {
                 "finished with problems"
             };
-            parts.push(format!("⚠ {problems} {with}"));
+            parts.push(format!("⚠ {failing} {with}"));
         }
         parts.join(" · ")
     }
 }
 
+/// The size and the modification time of an item in a conflict list.
+fn describe(meta: &Metadata) -> (String, String) {
+    let size = if meta.is_dir() {
+        "folder".into()
+    } else {
+        format_size(meta.len())
+    };
+    let date = meta.modified().map_or_else(|_| "?".into(), format_time);
+    (size, date)
+}
+
 impl Job {
+    /// A queued job; see [`Job::within`].
+    fn new(
+        how: Transfer,
+        sources: Vec<PathBuf>,
+        dests: Vec<PathBuf>,
+        on_clash: Clash,
+        origin: WeakEntity<Pane>,
+        within: PathBuf,
+    ) -> Self {
+        let folders = [sources.first(), dests.first()];
+        let mut disks: Vec<String> = folders
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.parent())
+            .flat_map(transfer::disks)
+            .collect();
+        disks.sort();
+        disks.dedup();
+        Self {
+            how,
+            sources,
+            dests,
+            on_clash,
+            within,
+            disks,
+            origin,
+            progress: Arc::default(),
+            state: State::Queued,
+            samples: VecDeque::new(),
+        }
+    }
+
+    /// Items it left for the user to decide on, once finished.
+    fn conflicts(&self) -> &[Conflict] {
+        match &self.state {
+            State::Finished(report) => &report.conflicts,
+            _ => &[],
+        }
+    }
+
     /// How much is done, from 0 to 1, and what the job is doing in words.
     fn status(&self) -> (f32, String) {
         let (done, total) = (
@@ -677,6 +947,32 @@ impl Render for Jobs {
                         .on_action(cx.listener(Self::next))
                         .on_action(cx.listener(Self::pause))
                         .on_action(cx.listener(Self::cancel))
+                        .on_action(cx.listener(|this, _: &Overwrite, _, cx| {
+                            this.resolve(Clash::Overwrite, false, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &OverwriteOlder, _, cx| {
+                            this.resolve(Clash::OverwriteOlder, false, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &KeepBoth, _, cx| {
+                            this.resolve(Clash::KeepBoth, false, cx)
+                        }))
+                        .on_action(
+                            cx.listener(|this, _: &Skip, _, cx| {
+                                this.resolve(Clash::Skip, false, cx)
+                            }),
+                        )
+                        .on_action(cx.listener(|this, _: &OverwriteAll, _, cx| {
+                            this.resolve(Clash::Overwrite, true, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &OverwriteOlderAll, _, cx| {
+                            this.resolve(Clash::OverwriteOlder, true, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &KeepBothAll, _, cx| {
+                            this.resolve(Clash::KeepBoth, true, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &SkipAll, _, cx| {
+                            this.resolve(Clash::Skip, true, cx)
+                        }))
                         .py_1()
                         .when(rows.is_empty(), |this| {
                             this.child(

@@ -21,7 +21,7 @@ use gpui_kit::{
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
     Entry, Marks, find_prefix, format_size, list_dir, ops,
-    transfer::{self, Transfer},
+    transfer::{self, Clash, Transfer},
 };
 
 use crate::jobs::Jobs;
@@ -46,7 +46,9 @@ actions!(
         Rename,
         NewFolder,
         ConfirmField,
-        CancelField
+        CancelField,
+        NextClash,
+        PreviousClash
     ]
 );
 
@@ -58,6 +60,8 @@ pub(crate) const LIST: &str = "Pane > DataTable";
 const PROMPT: &str = "Prompt";
 /// A text field for a file or folder name: the rename field in a row, or the new-folder bar.
 const FIELD: &str = "NameField";
+/// The copy or move bar, around its text field.
+const TRANSFER_BAR: &str = "TransferBar";
 /// Characters typed within this gap extend the type-to-find prefix; a longer pause starts a new one.
 const FIND_RESET: Duration = Duration::from_millis(800);
 /// Distance in pixels the mouse must travel with the button held before a press becomes a drag.
@@ -98,6 +102,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-c", NoAction, Some(FIELD)),
         KeyBinding::new("alt-m", NoAction, Some(FIELD)),
         KeyBinding::new("ctrl-j", NoAction, Some(FIELD)),
+        // Bound after Tab's NoAction above so that, matching at the same depth, these win.
+        KeyBinding::new("tab", NextClash, Some("TransferBar > NameField")),
+        KeyBinding::new("shift-tab", PreviousClash, Some("TransferBar > NameField")),
     ]);
 }
 
@@ -269,10 +276,12 @@ enum Prompt {
 /// What the text field in the bar at the bottom of the pane is for.
 enum Bar {
     NewFolder,
-    /// Copying or moving `sources` to the path typed.
+    /// Copying or moving `sources` to the path typed, settling items already
+    /// there by `on_clash`.
     Transfer {
         how: Transfer,
         sources: Vec<PathBuf>,
+        on_clash: Clash,
     },
 }
 
@@ -699,7 +708,15 @@ impl Pane {
             text.push_str(&name.to_string_lossy());
         }
         let input = self.open_field(&text, start..text.len(), window, cx);
-        self.bar = Some((Bar::Transfer { how, sources }, input));
+        let on_clash = Clash::Ask;
+        self.bar = Some((
+            Bar::Transfer {
+                how,
+                sources,
+                on_clash,
+            },
+            input,
+        ));
         cx.notify();
     }
 
@@ -774,17 +791,24 @@ impl Pane {
                 });
                 return;
             }
-            Some((Bar::Transfer { how, sources }, input)) => {
+            Some((
+                Bar::Transfer {
+                    how,
+                    sources,
+                    on_clash,
+                },
+                input,
+            )) => {
                 let to = input.read(cx).value();
                 let dests = transfer::destinations(sources, &dir, &to);
                 if to.is_empty() || transfer::check(sources, &dests).is_err() {
                     return;
                 }
-                let (how, sources) = (*how, sources.clone());
+                let (how, sources, on_clash) = (*how, sources.clone(), *on_clash);
                 self.cancel_field(&CancelField, window, cx);
                 let origin = cx.weak_entity();
                 self.jobs.update(cx, |jobs, cx| {
-                    jobs.add(how, sources, dests, origin, cx);
+                    jobs.add(how, sources, dests, on_clash, origin, cx);
                 });
                 return;
             }
@@ -802,6 +826,23 @@ impl Pane {
         self.run_op("Renaming...".into(), Vec::new(), cx, move || {
             Outcome::landing(ops::rename(&path, &name), Some(path))
         });
+    }
+
+    /// Steps the copy or move bar's clash policy one way or the other, wrapping around.
+    fn cycle_clash(&mut self, back: bool, cx: &mut Context<Self>) {
+        const ORDER: [Clash; 5] = [
+            Clash::Ask,
+            Clash::Skip,
+            Clash::Overwrite,
+            Clash::OverwriteOlder,
+            Clash::KeepBoth,
+        ];
+        if let Some((Bar::Transfer { on_clash, .. }, _)) = &mut self.bar {
+            let ix = ORDER.iter().position(|c| c == on_clash).unwrap_or(0);
+            let step = if back { ORDER.len() - 1 } else { 1 };
+            *on_clash = ORDER[(ix + step) % ORDER.len()];
+            cx.notify();
+        }
     }
 
     fn cancel_field(&mut self, _: &CancelField, window: &mut Window, cx: &mut Context<Self>) {
@@ -946,6 +987,8 @@ impl Render for Pane {
             .on_action(cx.listener(Self::new_folder))
             .on_action(cx.listener(Self::confirm_field))
             .on_action(cx.listener(Self::cancel_field))
+            .on_action(cx.listener(|this, _: &NextClash, _, cx| this.cycle_clash(false, cx)))
+            .on_action(cx.listener(|this, _: &PreviousClash, _, cx| this.cycle_clash(true, cx)))
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .child(
@@ -980,15 +1023,21 @@ impl Render for Pane {
                     .child(prompt_text(prompt)),
                 None => match &self.bar {
                     Some((bar, input)) => {
-                        let (label, message) = match bar {
+                        let (label, message, on_clash) = match bar {
                             Bar::NewFolder => (
                                 "New folder".to_string(),
                                 problem(input, cx, |name| ops::new_folder_problem(&self.dir, name))
                                     .map(Message::Problem),
+                                None,
                             ),
-                            Bar::Transfer { how, sources } => (
+                            Bar::Transfer {
+                                how,
+                                sources,
+                                on_clash,
+                            } => (
                                 transfer_label(*how, sources),
                                 transfer_message(input, sources, &self.dir, cx),
+                                Some(*on_clash),
                             ),
                         };
                         h_flex()
@@ -998,6 +1047,21 @@ impl Render for Pane {
                             .text_sm()
                             .child(label)
                             .child(name_field(input, message, cx))
+                            .when_some(on_clash, |bar, on_clash| {
+                                bar.key_context(TRANSFER_BAR).child(
+                                    h_flex()
+                                        .flex_none()
+                                        .gap_1()
+                                        .text_color(theme.muted_foreground)
+                                        .child("on clash:")
+                                        .child(
+                                            div()
+                                                .text_color(theme.foreground)
+                                                .child(clash_name(on_clash)),
+                                        )
+                                        .child(div().ml_2().child("Tab")),
+                                )
+                            })
                     }
                     None => div()
                         .px_3()
@@ -1073,6 +1137,16 @@ fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
             one.file_name().unwrap_or_default().to_string_lossy()
         ),
         many => format!("{verb} {} items to", many.len()),
+    }
+}
+
+fn clash_name(on_clash: Clash) -> &'static str {
+    match on_clash {
+        Clash::Ask => "ask",
+        Clash::Skip => "skip",
+        Clash::Overwrite => "overwrite",
+        Clash::OverwriteOlder => "overwrite older",
+        Clash::KeepBoth => "keep both",
     }
 }
 
@@ -1273,6 +1347,22 @@ mod tests {
                     row.label().unwrap_or_default().to_string()
                 })
                 .unwrap()
+        }
+
+        /// What row `ix` of the open conflict list says, if it shows.
+        fn conflict(&mut self, ix: usize) -> Option<String> {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let row = window.try_find(("conflict", ix))?;
+                    Some(row.label().unwrap_or_default().to_string())
+                })
+                .unwrap()
+        }
+
+        /// The text of `name` in the right pane's folder; empty if it isn't there.
+        fn other_says(&self, name: &str) -> String {
+            fs::read_to_string(self.other.join(name)).unwrap_or_default()
         }
 
         /// Clicks the window's close button; true if the window closed.
@@ -1836,7 +1926,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_job_with_skipped_files_stays_until_dismissed(cx: &mut TestAppContext) {
+    fn a_job_with_conflicts_stays_until_dismissed(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "job-problem");
         fs::write(ui.other.join("a.txt"), "").unwrap();
         ui.press("down alt-c enter");
@@ -1903,5 +1993,154 @@ mod tests {
         ui.press("enter");
         assert!(!ui.other.join("a.txt").exists());
         assert!(ui.cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    /// A pane whose `a.txt` says "new", with an `a.txt` saying "old file" in the right pane.
+    fn clash<'a>(cx: &'a mut TestAppContext, name: &str) -> Ui<'a> {
+        let ui = Ui::open(cx, name);
+        fs::write(ui.dir.join("a.txt"), "new").unwrap();
+        fs::write(ui.other.join("a.txt"), "old file").unwrap();
+        ui
+    }
+
+    fn set_modified(path: &Path, time: std::time::SystemTime) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_clash_is_listed_once_everything_else_is_copied(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "conflict-list");
+        ui.press("down insert insert alt-c enter ctrl-j");
+        assert!(ui.other.join("b.txt").is_file(), "the rest was copied");
+        let row = ui.conflict(0).unwrap_or_default();
+        assert!(row.starts_with("a.txt: new 3 B "), "{row}");
+        assert!(row.contains(", existing 8 B "), "{row}");
+        assert_eq!(ui.other_says("a.txt"), "old file");
+    }
+
+    #[gpui_kit::test]
+    fn o_overwrites_a_conflict_and_bins_the_old_file(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "conflict-overwrite");
+        let _cleanup = BinCleanup(ui.other.clone());
+        ui.press("down alt-c enter").press("ctrl-j o");
+        assert_eq!(ui.other_says("a.txt"), "new");
+        let binned: Vec<_> = binned_items(&ui.other)
+            .into_iter()
+            .map(|item| item.name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(binned, ["a.txt"]);
+        assert_eq!(
+            fs::read_dir(&ui.other).unwrap().count(),
+            1,
+            "no temp file left"
+        );
+        assert!(!ui.shows("jobs-strip"), "nothing left to decide");
+    }
+
+    #[gpui_kit::test]
+    fn k_keeps_both_with_a_numbered_name(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "conflict-keep");
+        // The drawer opens while the job runs; the cursor drops into the list when it appears.
+        ui.press_now("down alt-c enter ctrl-j").wait().press("k");
+        assert_eq!(ui.other_says("a.txt"), "old file");
+        assert_eq!(ui.other_says("a (2).txt"), "new");
+    }
+
+    #[gpui_kit::test]
+    fn s_skips_a_conflict_and_the_job_goes_away(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "conflict-skip");
+        ui.press("down alt-c enter").press("ctrl-j s");
+        assert_eq!(ui.other_says("a.txt"), "old file");
+        assert!(!ui.shows("jobs-strip"));
+    }
+
+    #[gpui_kit::test]
+    fn down_moves_to_the_next_conflict(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "conflict-down");
+        fs::write(ui.other.join("b.txt"), "old file").unwrap();
+        let _cleanup = BinCleanup(ui.other.clone());
+        ui.press("down insert insert alt-c enter")
+            .press("ctrl-j down o");
+        assert_eq!(ui.other_says("b.txt"), "", "b.txt was overwritten");
+        assert_eq!(ui.other_says("a.txt"), "old file");
+        let row = ui.conflict(0).unwrap_or_default();
+        assert!(row.starts_with("a.txt"), "a.txt is still listed: {row}");
+        assert_eq!(ui.conflict(1), None);
+    }
+
+    #[gpui_kit::test]
+    fn shift_o_overwrites_every_conflict(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "conflict-all");
+        fs::write(ui.other.join("b.txt"), "old file").unwrap();
+        let _cleanup = BinCleanup(ui.other.clone());
+        ui.press("down insert insert alt-c enter")
+            .press("ctrl-j shift-o");
+        assert_eq!(ui.other_says("a.txt"), "new");
+        assert_eq!(ui.other_says("b.txt"), "");
+        assert!(!ui.shows("jobs-strip"));
+    }
+
+    #[gpui_kit::test]
+    fn shift_u_overwrites_only_files_older_than_the_incoming_ones(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "conflict-older");
+        fs::write(ui.other.join("b.txt"), "old file").unwrap();
+        let year_2000 = std::time::UNIX_EPOCH + Duration::from_secs(946_684_800);
+        let tomorrow = std::time::SystemTime::now() + Duration::from_secs(86_400);
+        set_modified(&ui.other.join("a.txt"), year_2000);
+        set_modified(&ui.other.join("b.txt"), tomorrow);
+        let _cleanup = BinCleanup(ui.other.clone());
+        ui.press("down insert insert alt-c enter")
+            .press("ctrl-j shift-u");
+        assert_eq!(ui.other_says("a.txt"), "new");
+        assert_eq!(ui.other_says("b.txt"), "old file");
+        assert!(!ui.shows("jobs-strip"), "what's left alone isn't a problem");
+    }
+
+    #[gpui_kit::test]
+    fn settling_a_conflict_in_a_moved_folder_removes_the_emptied_folder(cx: &mut TestAppContext) {
+        // A name of its own, as the Recycle Bin cleanup goes by the folder's name.
+        let name = format!("spud-{}-moved", std::process::id());
+        let dir = sample_dir("conflict-move-folder");
+        fs::create_dir(dir.join(&name)).unwrap();
+        fs::write(dir.join(&name).join("x.txt"), "new").unwrap();
+        let mut ui = Ui::open_in(cx, dir);
+        let to = ui.other.join(&name);
+        fs::create_dir(&to).unwrap();
+        fs::write(to.join("x.txt"), "old file").unwrap();
+        let _cleanup = BinCleanup(to.clone());
+        ui.press("down alt-m enter").press("ctrl-j o");
+        assert_eq!(fs::read_to_string(to.join("x.txt")).unwrap(), "new");
+        assert!(!ui.exists(&name), "the emptied folder is gone");
+        assert!(ui.dir.is_dir(), "the pane's own folder stays");
+    }
+
+    #[gpui_kit::test]
+    fn tab_in_the_copy_bar_picks_what_happens_on_a_clash(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "policy-overwrite");
+        let _cleanup = BinCleanup(ui.other.clone());
+        ui.press("down alt-c tab tab enter");
+        assert_eq!(ui.other_says("a.txt"), "new", "ask, skip, then overwrite");
+        assert!(!ui.shows("jobs-strip"), "no conflict list");
+    }
+
+    #[gpui_kit::test]
+    fn shift_tab_steps_the_clash_policy_back(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "policy-back");
+        ui.press("down alt-c shift-tab enter");
+        assert_eq!(ui.other_says("a.txt"), "old file");
+        assert_eq!(
+            ui.other_says("a (2).txt"),
+            "new",
+            "ask wraps back to keep both"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_skip_policy_leaves_clashes_without_a_list(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "policy-skip");
+        ui.press("down alt-c tab enter");
+        assert_eq!(ui.other_says("a.txt"), "old file");
+        assert!(!ui.shows("jobs-strip"));
     }
 }

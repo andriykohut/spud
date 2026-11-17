@@ -11,6 +11,7 @@ pub use marks::Marks;
 use std::{
     io,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 /// One directory entry as a pane shows it.
@@ -68,6 +69,12 @@ pub fn format_size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+/// Formats a time in the local time zone as `2026-11-17 09:12`.
+pub fn format_time(time: SystemTime) -> String {
+    jiff::ZonedDateTime::try_from(time)
+        .map_or_else(|_| "?".into(), |t| t.strftime("%Y-%m-%d %H:%M").to_string())
 }
 
 #[cfg(test)]

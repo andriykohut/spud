@@ -1,6 +1,8 @@
-//! Copying and moving files and folders. A transfer never replaces anything:
-//! an item whose destination already exists is skipped and reported, and a
-//! folder that already exists is merged into, item by item.
+//! Copying and moving files and folders. A folder that already exists is
+//! merged into, item by item; any other item whose destination already exists
+//! is settled by the transfer's [`Clash`] policy. Replacing never loses the old
+//! item: the new one lands under a temporary name first, then the old one goes
+//! to the Recycle Bin and the new one takes its name.
 
 use std::{
     fmt, fs, io,
@@ -19,6 +21,33 @@ use crate::ops::{invalid_name, remove};
 pub enum Transfer {
     Copy,
     Move,
+}
+
+/// What a transfer does with an item whose destination already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clash {
+    /// Leaves it and lists it in [`Report::conflicts`] for the user to decide.
+    Ask,
+    /// Leaves it.
+    Skip,
+    /// Replaces the existing item, which goes to the Recycle Bin.
+    Overwrite,
+    /// Replaces the existing item when the incoming one was modified later; leaves it otherwise.
+    OverwriteOlder,
+    /// Puts the incoming item next to the existing one as `name (2).ext`, with
+    /// the first free number; a folder gets the number after its whole name.
+    KeepBoth,
+}
+
+/// An item left where it was because its destination already existed.
+#[derive(Debug, Clone)]
+pub struct Conflict {
+    pub source: PathBuf,
+    pub dest: PathBuf,
+    /// The source's metadata when the clash was found.
+    pub new: fs::Metadata,
+    /// The existing item's metadata when the clash was found.
+    pub existing: fs::Metadata,
 }
 
 /// How far a running transfer has got, and requests to pause or cancel it.
@@ -55,8 +84,8 @@ impl Progress {
 pub struct Report {
     /// Sources transferred with everything in them.
     pub finished: Vec<PathBuf>,
-    /// Items left where they were because their destination already existed.
-    pub skipped: Vec<PathBuf>,
+    /// Items left for the user to decide on, under [`Clash::Ask`].
+    pub conflicts: Vec<Conflict>,
     /// Items that failed, with the reason the OS gave.
     pub failed: Vec<(PathBuf, String)>,
     /// Whether it stopped early because it was cancelled.
@@ -64,25 +93,19 @@ pub struct Report {
 }
 
 impl Report {
-    /// Whether anything was skipped or failed.
+    /// Whether anything is left to decide on or failed.
     pub fn has_problems(&self) -> bool {
-        !self.skipped.is_empty() || !self.failed.is_empty()
+        !self.conflicts.is_empty() || !self.failed.is_empty()
     }
 }
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut parts = Vec::new();
-        if !self.skipped.is_empty() {
-            let mut names: Vec<_> = self.skipped.iter().take(3).map(|p| name(p)).collect();
-            if self.skipped.len() > 3 {
-                names.push("...".into());
-            }
-            parts.push(format!(
-                "Skipped {} already there: {}",
-                self.skipped.len(),
-                names.join(", ")
-            ));
+        match self.conflicts.len() {
+            0 => {}
+            1 => parts.push("1 conflict".into()),
+            n => parts.push(format!("{n} conflicts")),
         }
         if let Some((path, reason)) = self.failed.first() {
             parts.push(format!(
@@ -154,10 +177,7 @@ pub fn check(sources: &[PathBuf], dests: &[PathBuf]) -> Result<Option<String>, S
         && dst.symlink_metadata().is_ok()
         && !(is_dir(src) && is_dir(dst))
     {
-        return Ok(Some(format!(
-            "\"{}\" exists and will be skipped",
-            name(dst)
-        )));
+        return Ok(Some(format!("\"{}\" already exists", name(dst))));
     }
     Ok(None)
 }
@@ -171,16 +191,25 @@ fn resolve(dir: &Path) -> PathBuf {
 }
 
 /// Copies or moves each of `sources` to the matching path in `dests`, creating
-/// missing folders on the way, and reports how it went. Does nothing when
-/// [`check`] finds a problem. Follows the pause and cancel requests in `progress`.
+/// missing folders on the way and settling existing destinations by
+/// `on_clash`, and reports how it went. Does nothing when [`check`] finds a
+/// problem. Follows the pause and cancel requests in `progress`.
 ///
 /// A move within one drive renames; across drives each file is copied, its
 /// size checked against the original, and only then is the original deleted.
-pub fn run(sources: &[PathBuf], dests: &[PathBuf], how: Transfer, progress: &Progress) -> Report {
+pub fn run(
+    sources: &[PathBuf],
+    dests: &[PathBuf],
+    how: Transfer,
+    on_clash: Clash,
+    progress: &Progress,
+) -> Report {
     let mut copier = Copier {
         how,
+        on_clash,
         progress,
         done: 0,
+        skipped: 0,
         interrupted: false,
         report: Report::default(),
     };
@@ -195,7 +224,7 @@ pub fn run(sources: &[PathBuf], dests: &[PathBuf], how: Transfer, progress: &Pro
         progress.total.store(total, Relaxed);
     }
     for (src, dst) in sources.iter().zip(dests) {
-        let problems = copier.report.skipped.len() + copier.report.failed.len();
+        let problems = copier.problems();
         copier.interrupted = false;
         if let Some(parent) = dst.parent()
             && let Err(e) = fs::create_dir_all(parent)
@@ -203,15 +232,11 @@ pub fn run(sources: &[PathBuf], dests: &[PathBuf], how: Transfer, progress: &Pro
             copier.fail(src, e.to_string());
             continue;
         }
-        match how {
-            Transfer::Copy => copier.copy(src, dst),
-            Transfer::Move => copier.move_item(src, dst),
-        }
-        let now = copier.report.skipped.len() + copier.report.failed.len();
+        copier.transfer(src, dst);
         if copier.interrupted {
             break;
         }
-        if now == problems {
+        if copier.problems() == problems {
             copier.report.finished.push(src.clone());
         }
     }
@@ -221,15 +246,112 @@ pub fn run(sources: &[PathBuf], dests: &[PathBuf], how: Transfer, progress: &Pro
 
 struct Copier<'a> {
     how: Transfer,
+    on_clash: Clash,
     progress: &'a Progress,
     /// Bytes of the files finished so far.
     done: u64,
+    /// Items `on_clash` left where they were.
+    skipped: usize,
     /// Whether a cancel stopped the current source part way.
     interrupted: bool,
     report: Report,
 }
 
 impl Copier<'_> {
+    /// Items left behind so far: conflicts, failures and skipped items.
+    fn problems(&self) -> usize {
+        self.report.conflicts.len() + self.report.failed.len() + self.skipped
+    }
+
+    fn transfer(&mut self, src: &Path, dst: &Path) {
+        match self.how {
+            Transfer::Copy => self.copy(src, dst),
+            Transfer::Move => self.move_item(src, dst),
+        }
+    }
+
+    fn advance(&mut self, bytes: u64) {
+        self.done += bytes;
+        self.progress.done.store(self.done, Relaxed);
+    }
+
+    /// Settles `src`, whose destination `dst` already exists, the way
+    /// `on_clash` says; false when `src` is left where it is.
+    fn clash(&mut self, src: &Path, dst: &Path) -> bool {
+        match self.on_clash {
+            Clash::Ask => {
+                match (src.symlink_metadata(), dst.symlink_metadata()) {
+                    (Ok(new), Ok(existing)) => self.report.conflicts.push(Conflict {
+                        source: src.to_path_buf(),
+                        dest: dst.to_path_buf(),
+                        new,
+                        existing,
+                    }),
+                    (Err(e), _) | (_, Err(e)) => self.fail(src, e.to_string()),
+                }
+                false
+            }
+            Clash::OverwriteOlder if !newer(src, dst) => {
+                self.skipped += 1;
+                false
+            }
+            Clash::Skip => {
+                self.skipped += 1;
+                false
+            }
+            Clash::Overwrite | Clash::OverwriteOlder => {
+                self.replace(src, dst);
+                true
+            }
+            Clash::KeepBoth => {
+                self.transfer(src, &free_name(dst, is_dir(src)));
+                true
+            }
+        }
+    }
+
+    /// Puts `src` in place of the existing `dst`: `src` lands under a
+    /// temporary name next to `dst`, then `dst` goes to the Recycle Bin and
+    /// `src` takes its name. A copy that fails or is cancelled, or a `dst`
+    /// that can't go to the bin, leaves `dst` as it was.
+    fn replace(&mut self, src: &Path, dst: &Path) {
+        let temp = format!("{}.spud-tmp", name(dst));
+        let temp = free_name(&dst.with_file_name(temp), is_dir(src));
+        let renamed = self.how == Transfer::Move && os::rename_no_replace(src, &temp).is_ok();
+        if !renamed {
+            // A move across drives copies, and deletes the original only once the swap is done.
+            let (how, problems) = (self.how, self.problems());
+            self.how = Transfer::Copy;
+            self.copy(src, &temp);
+            self.how = how;
+            if self.problems() > problems || self.interrupted {
+                let _ = remove(&temp);
+                return;
+            }
+        }
+        if let Err(e) = trash::delete(dst) {
+            let _ = if renamed {
+                os::rename_no_replace(&temp, src)
+            } else {
+                remove(&temp)
+            };
+            return self.fail(
+                src,
+                format!("can't put the old one in the Recycle Bin: {e}"),
+            );
+        }
+        if let Err(e) = os::rename_no_replace(&temp, dst) {
+            return self.fail(src, format!("{e}; the new one is at {}", temp.display()));
+        }
+        if self.how == Transfer::Move && !renamed {
+            if tree_size(dst) != tree_size(src) {
+                self.fail(src, "the copy came out a different size".into());
+            } else if let Err(e) = remove(src) {
+                self.fail(src, e.to_string());
+            }
+        }
+    }
+
     /// Waits while paused; false, noting the interruption, once cancelled.
     fn proceed(&mut self) -> bool {
         let go = self.progress.proceed();
@@ -262,7 +384,7 @@ impl Copier<'_> {
                 Err(e) => self.fail(src, e.to_string()),
             }
         } else if dst.symlink_metadata().is_ok() {
-            self.report.skipped.push(src.to_path_buf());
+            self.clash(src, dst);
         } else {
             self.fail(src, e.to_string());
         }
@@ -278,6 +400,12 @@ impl Copier<'_> {
             Ok(meta) => meta,
             Err(e) => return self.fail(src, e.to_string()),
         };
+        if dst.symlink_metadata().is_ok() && !(meta.is_dir() && is_dir(dst)) {
+            if !self.clash(src, dst) {
+                self.advance(tree_size(src));
+            }
+            return;
+        }
         if meta.is_dir() {
             let made = fs::create_dir(dst).or_else(|e| match e.kind() {
                 io::ErrorKind::AlreadyExists if is_dir(dst) => Ok(()),
@@ -312,14 +440,16 @@ impl Copier<'_> {
                 }
             }
             Ok(()) => {}
+            // Something took the name since the check above.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                self.report.skipped.push(src.to_path_buf());
+                if self.clash(src, dst) {
+                    return;
+                }
             }
             Err(_) if self.progress.cancelled.load(Relaxed) => self.interrupted = true,
             Err(e) => self.fail(src, e.to_string()),
         }
-        self.done += meta.len();
-        self.progress.done.store(self.done, Relaxed);
+        self.advance(meta.len());
     }
 
     fn fail(&mut self, path: &Path, reason: String) {
@@ -332,6 +462,37 @@ impl Copier<'_> {
 /// its own, and so does a volume whose disks can't be found.
 pub fn disks(path: &Path) -> Vec<String> {
     os::disks(path)
+}
+
+/// `path` if nothing is there, or else the first free `name (n).ext` next to
+/// it from n = 2; for a folder, `name (n)`.
+fn free_name(path: &Path, is_dir: bool) -> PathBuf {
+    let numbered = |n: u32| match (path.file_stem(), path.extension()) {
+        (Some(stem), Some(ext)) if !is_dir => {
+            format!("{} ({n}).{}", stem.to_string_lossy(), ext.to_string_lossy())
+        }
+        _ => format!("{} ({n})", name(path)),
+    };
+    std::iter::once(path.to_path_buf())
+        .chain((2..).map(|n| path.with_file_name(numbered(n))))
+        .find(|p| p.symlink_metadata().is_err())
+        .expect("the numbers never run out")
+}
+
+/// Whether `src` was modified later than `dst`.
+fn newer(src: &Path, dst: &Path) -> bool {
+    let modified = |p: &Path| p.symlink_metadata().and_then(|m| m.modified()).ok();
+    modified(src) > modified(dst)
+}
+
+/// Removes the folders above `path` that are empty, up to but not including
+/// `within`; for the folders a move of `path` out of them left behind.
+pub fn remove_empty_parents(path: &Path, within: &Path) {
+    for dir in path.ancestors().skip(1) {
+        if dir == within || !dir.starts_with(within) || fs::remove_dir(dir).is_err() {
+            break;
+        }
+    }
 }
 
 fn is_dir(path: &Path) -> bool {
@@ -577,6 +738,70 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Empty `from` and `to` folders for one test.
+    fn scratch(name: &str) -> (PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("spud-transfer-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (from, to) = (root.join("from"), root.join("to"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        (from, to)
+    }
+
+    #[test]
+    fn keep_both_takes_the_first_free_number() {
+        let (from, to) = scratch("keep-both");
+        fs::write(from.join("a.txt"), "new").unwrap();
+        fs::create_dir(from.join("pics.v2")).unwrap();
+        for taken in ["a.txt", "a (2).txt", "pics.v2"] {
+            fs::write(to.join(taken), "old").unwrap();
+        }
+        let sources = [from.join("a.txt"), from.join("pics.v2")];
+        let dests = [to.join("a.txt"), to.join("pics.v2")];
+        let report = run(
+            &sources,
+            &dests,
+            Transfer::Copy,
+            Clash::KeepBoth,
+            &Progress::default(),
+        );
+        assert_eq!(report.finished.len(), 2, "{report:?}");
+        assert_eq!(fs::read_to_string(to.join("a (3).txt")).unwrap(), "new");
+        assert!(
+            to.join("pics.v2 (2)").is_dir(),
+            "a folder is numbered after its whole name"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_overwrite_that_fails_keeps_the_old_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (from, to) = scratch("overwrite-fails");
+        let pics = from.join("pics");
+        fs::create_dir(&pics).unwrap();
+        fs::write(pics.join("a.jpg"), "new").unwrap();
+        fs::write(pics.join("b.jpg"), "new").unwrap();
+        fs::write(to.join("pics"), "old").unwrap();
+        // Held open with no sharing, b.jpg can't be read, so the copy fails part way.
+        let _locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(pics.join("b.jpg"))
+            .unwrap();
+        let report = run(
+            &[pics],
+            &[to.join("pics")],
+            Transfer::Copy,
+            Clash::Overwrite,
+            &Progress::default(),
+        );
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(fs::read_to_string(to.join("pics")).unwrap(), "old");
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 1, "no temp copy left");
+    }
 
     #[test]
     fn folders_on_one_drive_share_their_disks() {
