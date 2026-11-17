@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["spike-gpui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+spud-core = { path = "crates/core" }
+spud-platform = { path = "crates/platform" }
+# Exact pin: GPUI Kit ships breaking minor releases most weeks, so upgrades are deliberate.
+gpui-kit = "=0.10.0"
+drag = "2.1.1"
+raw-window-handle = "0.6.2"
