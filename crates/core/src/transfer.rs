@@ -7,8 +7,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
+    thread,
+    time::Duration,
 };
 
 use crate::ops::{invalid_name, remove};
@@ -19,39 +21,52 @@ pub enum Transfer {
     Move,
 }
 
-/// How far a running transfer has got. The transfer updates it as it goes,
-/// so another thread can read it at any time.
+/// How far a running transfer has got, and requests to pause or cancel it.
+/// The transfer updates and reads it as it goes, so another thread can use it
+/// at any time.
 #[derive(Debug, Default)]
 pub struct Progress {
     /// Bytes copied so far.
     pub done: AtomicU64,
-    /// Bytes to copy in all; a move within one drive copies nothing.
+    /// Bytes to copy in all. A move within one drive copies nothing; a move
+    /// across drives adds each item as it starts on it.
     pub total: AtomicU64,
     /// Name of the file being copied.
     pub current: Mutex<String>,
+    /// While set, the transfer waits, mid-file where the OS allows it.
+    pub paused: AtomicBool,
+    /// Once set, the transfer stops; a half-copied file is removed, and what
+    /// already finished stays.
+    pub cancelled: AtomicBool,
 }
 
-/// What a transfer left undone.
+impl Progress {
+    /// Waits while the transfer is paused; false once it's cancelled.
+    fn proceed(&self) -> bool {
+        while self.paused.load(Relaxed) && !self.cancelled.load(Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        !self.cancelled.load(Relaxed)
+    }
+}
+
+/// How a transfer went.
 #[derive(Debug, Default)]
 pub struct Report {
+    /// Sources transferred with everything in them.
+    pub finished: Vec<PathBuf>,
     /// Items left where they were because their destination already existed.
     pub skipped: Vec<PathBuf>,
     /// Items that failed, with the reason the OS gave.
     pub failed: Vec<(PathBuf, String)>,
+    /// Whether it stopped early because it was cancelled.
+    pub cancelled: bool,
 }
 
 impl Report {
-    pub fn is_empty(&self) -> bool {
-        self.skipped.is_empty() && self.failed.is_empty()
-    }
-
-    /// Whether `source` and everything in it was transferred.
-    pub fn completed(&self, source: &Path) -> bool {
-        let mut left = self
-            .skipped
-            .iter()
-            .chain(self.failed.iter().map(|(p, _)| p));
-        !left.any(|p| p.starts_with(source))
+    /// Whether anything was skipped or failed.
+    pub fn has_problems(&self) -> bool {
+        !self.skipped.is_empty() || !self.failed.is_empty()
     }
 }
 
@@ -156,72 +171,52 @@ fn resolve(dir: &Path) -> PathBuf {
 }
 
 /// Copies or moves each of `sources` to the matching path in `dests`, creating
-/// missing folders on the way, and reports what it couldn't do. Does nothing
-/// when [`check`] finds a problem.
+/// missing folders on the way, and reports how it went. Does nothing when
+/// [`check`] finds a problem. Follows the pause and cancel requests in `progress`.
 ///
 /// A move within one drive renames; across drives each file is copied, its
 /// size checked against the original, and only then is the original deleted.
 pub fn run(sources: &[PathBuf], dests: &[PathBuf], how: Transfer, progress: &Progress) -> Report {
-    let mut report = Report::default();
-    if let Err(problem) = check(sources, dests) {
-        report.failed = sources
-            .iter()
-            .map(|s| (s.clone(), problem.clone()))
-            .collect();
-        return report;
-    }
-    let mut copies = Vec::new();
-    for (src, dst) in sources.iter().zip(dests) {
-        if let Some(parent) = dst.parent()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            report.failed.push((src.clone(), e.to_string()));
-            continue;
-        }
-        match how {
-            Transfer::Copy => copies.push((src.clone(), dst.clone())),
-            Transfer::Move => move_item(src, dst, &mut report, &mut copies),
-        }
-    }
-    let total = copies.iter().map(|(src, _)| tree_size(src)).sum();
-    progress.total.store(total, Relaxed);
     let mut copier = Copier {
         how,
         progress,
         done: 0,
-        report: &mut report,
+        interrupted: false,
+        report: Report::default(),
     };
-    for (src, dst) in &copies {
-        copier.copy(src, dst);
-    }
-    report
-}
-
-/// Renames `src` to `dst`, merging into an existing folder item by item.
-/// What has to cross drives is queued in `copies` instead.
-fn move_item(src: &Path, dst: &Path, report: &mut Report, copies: &mut Vec<(PathBuf, PathBuf)>) {
-    let Err(e) = os::rename_no_replace(src, dst) else {
-        return;
-    };
-    if e.kind() == io::ErrorKind::CrossesDevices {
-        copies.push((src.to_path_buf(), dst.to_path_buf()));
-    } else if is_dir(src) && is_dir(dst) {
-        match children(src) {
-            Ok(children) => {
-                for child in children {
-                    let name = child.file_name().unwrap_or_default();
-                    move_item(&child, &dst.join(name), report, copies);
-                }
-                // Anything skipped inside keeps the folder.
-                let _ = fs::remove_dir(src);
-            }
-            Err(e) => report.failed.push((src.to_path_buf(), e.to_string())),
+    if let Err(problem) = check(sources, dests) {
+        for src in sources {
+            copier.fail(src, problem.clone());
         }
-    } else if dst.symlink_metadata().is_ok() {
-        report.skipped.push(src.to_path_buf());
-    } else {
-        report.failed.push((src.to_path_buf(), e.to_string()));
+        return copier.report;
     }
+    if how == Transfer::Copy {
+        let total = sources.iter().map(|src| tree_size(src)).sum();
+        progress.total.store(total, Relaxed);
+    }
+    for (src, dst) in sources.iter().zip(dests) {
+        let problems = copier.report.skipped.len() + copier.report.failed.len();
+        copier.interrupted = false;
+        if let Some(parent) = dst.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            copier.fail(src, e.to_string());
+            continue;
+        }
+        match how {
+            Transfer::Copy => copier.copy(src, dst),
+            Transfer::Move => copier.move_item(src, dst),
+        }
+        let now = copier.report.skipped.len() + copier.report.failed.len();
+        if copier.interrupted {
+            break;
+        }
+        if now == problems {
+            copier.report.finished.push(src.clone());
+        }
+    }
+    copier.report.cancelled = progress.cancelled.load(Relaxed);
+    copier.report
 }
 
 struct Copier<'a> {
@@ -229,13 +224,56 @@ struct Copier<'a> {
     progress: &'a Progress,
     /// Bytes of the files finished so far.
     done: u64,
-    report: &'a mut Report,
+    /// Whether a cancel stopped the current source part way.
+    interrupted: bool,
+    report: Report,
 }
 
 impl Copier<'_> {
+    /// Waits while paused; false, noting the interruption, once cancelled.
+    fn proceed(&mut self) -> bool {
+        let go = self.progress.proceed();
+        self.interrupted |= !go;
+        go
+    }
+
+    /// Renames `src` to `dst`, merging into an existing folder item by item,
+    /// and copies what has to cross drives.
+    fn move_item(&mut self, src: &Path, dst: &Path) {
+        if !self.proceed() {
+            return;
+        }
+        let Err(e) = os::rename_no_replace(src, dst) else {
+            return;
+        };
+        if e.kind() == io::ErrorKind::CrossesDevices {
+            self.progress.total.fetch_add(tree_size(src), Relaxed);
+            self.copy(src, dst);
+        } else if is_dir(src) && is_dir(dst) {
+            match children(src) {
+                Ok(children) => {
+                    for child in children {
+                        let name = child.file_name().unwrap_or_default();
+                        self.move_item(&child, &dst.join(name));
+                    }
+                    // Anything skipped inside keeps the folder.
+                    let _ = fs::remove_dir(src);
+                }
+                Err(e) => self.fail(src, e.to_string()),
+            }
+        } else if dst.symlink_metadata().is_ok() {
+            self.report.skipped.push(src.to_path_buf());
+        } else {
+            self.fail(src, e.to_string());
+        }
+    }
+
     /// Copies `src` to `dst`, a folder with everything in it; for a move,
     /// deletes each original once its copy is whole.
     fn copy(&mut self, src: &Path, dst: &Path) {
+        if !self.proceed() {
+            return;
+        }
         let meta = match src.symlink_metadata() {
             Ok(meta) => meta,
             Err(e) => return self.fail(src, e.to_string()),
@@ -256,7 +294,7 @@ impl Copier<'_> {
                 Err(e) => return self.fail(src, e.to_string()),
             }
             if self.how == Transfer::Move {
-                // Anything skipped inside keeps the folder.
+                // Anything skipped or not reached inside keeps the folder.
                 let _ = fs::remove_dir(src);
             }
             return;
@@ -277,6 +315,7 @@ impl Copier<'_> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 self.report.skipped.push(src.to_path_buf());
             }
+            Err(_) if self.progress.cancelled.load(Relaxed) => self.interrupted = true,
             Err(e) => self.fail(src, e.to_string()),
         }
         self.done += meta.len();
@@ -286,6 +325,13 @@ impl Copier<'_> {
     fn fail(&mut self, path: &Path, reason: String) {
         self.report.failed.push((path.to_path_buf(), reason));
     }
+}
+
+/// Names of the physical disks `path` is on, for telling whether two
+/// transfers would compete for one disk. A network share counts as a disk of
+/// its own, and so does a volume whose disks can't be found.
+pub fn disks(path: &Path) -> Vec<String> {
+    os::disks(path)
 }
 
 fn is_dir(path: &Path) -> bool {
@@ -314,10 +360,16 @@ mod os {
     };
 
     use windows_sys::Win32::{
-        Foundation::HANDLE,
+        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{
-            COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, CopyFileExW, MoveFileExW,
-            PROGRESS_CONTINUE,
+            COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, CopyFileExW, CreateFileW,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW,
+            GetVolumePathNameW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, MoveFileExW, OPEN_EXISTING,
+            PROGRESS_CANCEL, PROGRESS_CONTINUE,
+        },
+        System::{
+            IO::DeviceIoControl,
+            Ioctl::{DISK_EXTENT, VOLUME_DISK_EXTENTS},
         },
     };
 
@@ -362,12 +414,17 @@ mod os {
         let tracker = unsafe { &*data.cast::<Tracker>() };
         let done = tracker.base + transferred as u64;
         tracker.progress.done.store(done, Ordering::Relaxed);
-        PROGRESS_CONTINUE
+        // Waiting here pauses the copy mid-file; cancelling makes Windows delete the partial copy.
+        if tracker.progress.proceed() {
+            PROGRESS_CONTINUE
+        } else {
+            PROGRESS_CANCEL
+        }
     }
 
     /// Copies one file, or a link as a link, keeping its attributes and
     /// timestamps; fails with `AlreadyExists` rather than replace `dst`.
-    /// Progress counts on from `base` bytes.
+    /// Progress counts on from `base` bytes, and a pause holds it mid-file.
     pub fn copy_file(src: &Path, dst: &Path, progress: &Progress, base: u64) -> io::Result<()> {
         let tracker = Tracker { progress, base };
         result(unsafe {
@@ -380,6 +437,100 @@ mod os {
                 COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK,
             )
         })
+    }
+
+    pub fn disks(path: &Path) -> Vec<String> {
+        let Some(root) = volume_root(path) else {
+            return vec![path.display().to_string()];
+        };
+        match disk_numbers(&root) {
+            Some(numbers) if !numbers.is_empty() => {
+                numbers.iter().map(|n| format!("disk {n}")).collect()
+            }
+            _ => vec![root],
+        }
+    }
+
+    fn from_wide(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    /// The root of the volume `path` is on, such as `C:\` or `\\server\share\`.
+    fn volume_root(path: &Path) -> Option<String> {
+        let existing = path.ancestors().find(|a| a.exists())?;
+        let mut root = [0u16; 1024];
+        let ok = unsafe {
+            GetVolumePathNameW(
+                wide(existing).as_ptr(),
+                root.as_mut_ptr(),
+                root.len() as u32,
+            )
+        };
+        (ok != 0).then(|| from_wide(&root))
+    }
+
+    /// The numbers of the disks that the volume mounted at `root` spans.
+    fn disk_numbers(root: &str) -> Option<Vec<u32>> {
+        let root: Vec<u16> = root.encode_utf16().chain([0]).collect();
+        let mut name = [0u16; 64];
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32)
+        };
+        if ok == 0 {
+            return None;
+        }
+        // The volume opens as a device without its trailing backslash.
+        let device = from_wide(&name);
+        let device: Vec<u16> = device
+            .trim_end_matches('\\')
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                device.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // Room for the header and 21 extents; the struct itself holds only the first inline.
+        let mut buf = [0u64; 64];
+        let mut returned = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                ptr::null(),
+                0,
+                buf.as_mut_ptr().cast(),
+                size_of_val(&buf) as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 {
+            return None;
+        }
+        let extents = buf.as_ptr().cast::<VOLUME_DISK_EXTENTS>();
+        // SAFETY: the call succeeded, so `buf` holds a VOLUME_DISK_EXTENTS followed by
+        // the rest of its NumberOfDiskExtents entries, as many as fit.
+        let count = unsafe { (*extents).NumberOfDiskExtents } as usize;
+        let first = unsafe { (&raw const (*extents).Extents).cast::<DISK_EXTENT>() };
+        let fits = (size_of_val(&buf) - 8) / size_of::<DISK_EXTENT>();
+        Some(
+            (0..count.min(fits))
+                .map(|i| unsafe { (*first.add(i)).DiskNumber })
+                .collect(),
+        )
     }
 }
 
@@ -402,7 +553,7 @@ mod os {
     }
 
     /// Copies one file, or a link as a link; fails with `AlreadyExists`
-    /// rather than replace `dst`. Progress moves a whole file at a time.
+    /// rather than replace `dst`. Progress, pause and cancel act a whole file at a time.
     pub fn copy_file(src: &Path, dst: &Path, _: &Progress, _: u64) -> io::Result<()> {
         if dst.symlink_metadata().is_ok() {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -411,5 +562,27 @@ mod os {
             return std::os::unix::fs::symlink(fs::read_link(src)?, dst);
         }
         fs::copy(src, dst).map(drop)
+    }
+
+    pub fn disks(path: &Path) -> Vec<String> {
+        use std::os::unix::fs::MetadataExt;
+        // shortcut: tells partitions apart, not physical disks; find the parent block device in
+        // /sys/dev/block when two partitions of one disk thrash.
+        let dev = path.ancestors().find_map(|a| a.metadata().ok());
+        dev.map(|m| vec![format!("dev {}", m.dev())])
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_on_one_drive_share_their_disks() {
+        let tmp = std::env::temp_dir();
+        let disks_here = disks(&tmp);
+        assert!(!disks_here.is_empty());
+        assert_eq!(disks(&tmp.join("not-yet").join("made")), disks_here);
     }
 }

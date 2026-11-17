@@ -1,3 +1,4 @@
+mod jobs;
 mod pane;
 mod workspace;
 
@@ -18,6 +19,7 @@ fn main() {
         gpui_kit::init(cx);
         pane::bind_keys(cx);
         workspace::bind_keys(cx);
+        jobs::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

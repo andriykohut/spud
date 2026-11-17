@@ -5,7 +5,6 @@ use std::{
     collections::HashSet,
     ops::Range,
     path::{MAIN_SEPARATOR, Path, PathBuf},
-    sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
@@ -22,8 +21,10 @@ use gpui_kit::{
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
     Entry, Marks, find_prefix, format_size, list_dir, ops,
-    transfer::{self, Progress, Transfer},
+    transfer::{self, Transfer},
 };
+
+use crate::jobs::Jobs;
 
 actions!(
     pane,
@@ -96,6 +97,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-n", NoAction, Some(FIELD)),
         KeyBinding::new("alt-c", NoAction, Some(FIELD)),
         KeyBinding::new("alt-m", NoAction, Some(FIELD)),
+        KeyBinding::new("ctrl-j", NoAction, Some(FIELD)),
     ]);
 }
 
@@ -320,12 +322,19 @@ pub struct Pane {
     prompt_focus: FocusHandle,
     /// The text field in the bottom bar and what it's for.
     bar: Option<(Bar, Entity<InputState>)>,
+    /// Where copies and moves go to run.
+    jobs: Entity<Jobs>,
     _load: Task<()>,
     _prompt_blur: Subscription,
 }
 
 impl Pane {
-    pub fn new(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        dir: PathBuf,
+        jobs: Entity<Jobs>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let files = Files {
             entries: Vec::new(),
             marks: Marks::default(),
@@ -367,6 +376,7 @@ impl Pane {
             prompt: None,
             prompt_focus,
             bar: None,
+            jobs,
             _load: Task::ready(()),
             _prompt_blur: prompt_blur,
         };
@@ -395,8 +405,27 @@ impl Pane {
         self.navigate(dir, select, mark, cx);
     }
 
+    /// Unmarks the entries at `paths`.
+    pub fn unmark(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let paths: HashSet<&PathBuf> = paths.iter().collect();
+        self.table.update(cx, |t, cx| {
+            let files = t.delegate_mut();
+            let rows: Vec<usize> = files
+                .marks
+                .marked()
+                .filter(|&ix| paths.contains(&files.entries[ix].path))
+                .collect();
+            for ix in rows {
+                files.marks.toggle(ix);
+            }
+            cx.notify();
+        });
+    }
+
     /// Lists `dir` on a background thread, then selects the entry at `select`
-    /// (or the first row) and marks the entries at `mark` once the listing arrives.
+    /// and marks the entries at `mark` once the listing arrives. Without
+    /// `select`, or when it's gone, the cursor keeps its row when `dir` is
+    /// the folder already shown, and goes to the first row otherwise.
     fn navigate(
         &mut self,
         dir: PathBuf,
@@ -404,6 +433,9 @@ impl Pane {
         mark: HashSet<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        let same_row = (dir == self.dir)
+            .then(|| self.table.read(cx).selected_row())
+            .flatten();
         self.dir = dir.clone();
         self.find.clear();
         self.listed_in = None;
@@ -431,8 +463,10 @@ impl Pane {
                         Vec::new()
                     }
                 };
+                let last = entries.len().saturating_sub(1);
                 let row = select
                     .and_then(|p| entries.iter().position(|e| e.path == p))
+                    .or(same_row.map(|row| row.min(last)))
                     .unwrap_or(0);
                 let has_rows = !entries.is_empty();
                 this.table.update(cx, |t, cx| {
@@ -669,70 +703,6 @@ impl Pane {
         cx.notify();
     }
 
-    /// Copies or moves `sources` to `dests` off the UI thread with its progress
-    /// in the status bar. Afterwards marked sources that didn't fully make it
-    /// stay marked.
-    fn run_transfer(
-        &mut self,
-        how: Transfer,
-        sources: Vec<PathBuf>,
-        dests: Vec<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        let table = self.table.read(cx);
-        let marked = table.delegate().marks.count() > 0;
-        let select = match how {
-            Transfer::Copy => table
-                .selected_row()
-                .and_then(|ix| table.delegate().entries.get(ix))
-                .map(|e| e.path.clone()),
-            Transfer::Move => self.nearest_survivor(&sources, cx),
-        };
-        let verb = match how {
-            Transfer::Copy => "Copying",
-            Transfer::Move => "Moving",
-        };
-        let progress = Arc::new(Progress::default());
-        let mut elsewhere: Vec<PathBuf> = dests
-            .iter()
-            .filter_map(|d| d.parent().map(Path::to_path_buf))
-            .collect();
-        elsewhere.dedup();
-        let running = progress.clone();
-        self.run_op(format!("{verb}..."), elsewhere, cx, move || {
-            let report = transfer::run(&sources, &dests, how, &running);
-            let left = sources.into_iter().filter(|s| !report.completed(s));
-            Outcome {
-                select,
-                mark: if marked {
-                    left.collect()
-                } else {
-                    HashSet::new()
-                },
-                error: (!report.is_empty()).then(|| report.to_string()),
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                let running = this.update(cx, |this, cx| {
-                    if this.busy.is_none() {
-                        return false;
-                    }
-                    this.busy = Some(progress_text(verb, &progress).into());
-                    cx.notify();
-                    true
-                });
-                if !matches!(running, Ok(true)) {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
     /// Opens the rename field in the cursor row with the name selected up to its extension.
     fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
         // A running operation reloads the rows when it finishes, which would move the field.
@@ -812,7 +782,10 @@ impl Pane {
                 }
                 let (how, sources) = (*how, sources.clone());
                 self.cancel_field(&CancelField, window, cx);
-                self.run_transfer(how, sources, dests, cx);
+                let origin = cx.weak_entity();
+                self.jobs.update(cx, |jobs, cx| {
+                    jobs.add(how, sources, dests, origin, cx);
+                });
                 return;
             }
             None => {}
@@ -1120,25 +1093,6 @@ fn transfer_message(
     }
 }
 
-/// The status bar text for a running copy or move, such as "Copying 40% · 2.0 MB of 5.0 MB · a.iso".
-fn progress_text(verb: &str, progress: &Progress) -> String {
-    let (done, total) = (progress.done.load(Relaxed), progress.total.load(Relaxed));
-    let current = progress
-        .current
-        .lock()
-        .map(|c| c.clone())
-        .unwrap_or_default();
-    if total == 0 {
-        return format!("{verb} {current}");
-    }
-    format!(
-        "{verb} {}% · {} of {} · {current}",
-        done * 100 / total,
-        format_size(done),
-        format_size(total)
-    )
-}
-
 fn prompt_text(prompt: &Prompt) -> String {
     match prompt {
         Prompt::DeletePermanently(paths) => {
@@ -1229,6 +1183,7 @@ mod tests {
                 gpui_kit::init(cx);
                 bind_keys(cx);
                 crate::workspace::bind_keys(cx);
+                crate::jobs::bind_keys(cx);
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
@@ -1278,6 +1233,51 @@ mod tests {
                 .unwrap();
             self.cx.run_until_parked();
             self
+        }
+
+        /// Presses each space-separated key in turn without letting background
+        /// work run, so jobs started by the keys haven't run yet afterwards.
+        fn press_now(&mut self, keys: &str) -> &mut Self {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    for key in keys.split_whitespace() {
+                        window.press(key, cx);
+                    }
+                })
+                .unwrap();
+            self
+        }
+
+        /// Lets background work, such as jobs, run until nothing is left to do.
+        fn wait(&mut self) -> &mut Self {
+            self.cx.run_until_parked();
+            self
+        }
+
+        /// Whether the element with `id` is on screen.
+        fn shows(&mut self, id: &'static str) -> bool {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.try_find(id).is_some()
+                })
+                .unwrap()
+        }
+
+        /// What the jobs drawer's row `ix` says about its job.
+        fn job(&mut self, ix: usize) -> String {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let row = window.find(("job", ix));
+                    row.label().unwrap_or_default().to_string()
+                })
+                .unwrap()
+        }
+
+        /// Clicks the window's close button; true if the window closed.
+        fn close_window(&mut self) -> bool {
+            VisualTestContext::from_window(self.window, self.cx).simulate_close()
         }
 
         /// Types `text` into whatever has focus.
@@ -1825,5 +1825,83 @@ mod tests {
         assert!(ui.exists("a.txt"), "the skipped file stays where it was");
         let kept = fs::read_to_string(ui.other.join("a.txt")).unwrap();
         assert_eq!(kept, "keep me");
+    }
+
+    #[gpui_kit::test]
+    fn a_finished_copy_leaves_no_job_behind(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "job-clean");
+        ui.press("down alt-c enter");
+        assert!(ui.other.join("a.txt").is_file());
+        assert!(!ui.shows("jobs-strip"));
+    }
+
+    #[gpui_kit::test]
+    fn a_job_with_skipped_files_stays_until_dismissed(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "job-problem");
+        fs::write(ui.other.join("a.txt"), "").unwrap();
+        ui.press("down alt-c enter");
+        assert!(ui.shows("jobs-strip"));
+        ui.press("ctrl-j delete");
+        assert!(!ui.shows("jobs-strip"));
+    }
+
+    #[gpui_kit::test]
+    fn jobs_on_one_disk_run_one_after_another(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "job-queue");
+        ui.press_now("down alt-c enter down alt-c enter ctrl-j");
+        assert!(!ui.job(0).contains("waiting"), "{}", ui.job(0));
+        assert!(ui.job(1).contains("waiting for the disk"), "{}", ui.job(1));
+        ui.wait();
+        assert!(ui.other.join("a.txt").is_file());
+        assert!(ui.other.join("b.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_a_waiting_job_copies_nothing(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "job-cancel");
+        ui.press_now("down alt-c enter down alt-c enter ctrl-j down delete")
+            .wait();
+        assert!(ui.other.join("a.txt").is_file());
+        assert!(!ui.other.join("b.txt").exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_paused_job_waits_until_resumed(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "job-pause");
+        ui.press_now("down alt-c enter down alt-c enter ctrl-j down space")
+            .wait();
+        assert!(ui.other.join("a.txt").is_file());
+        assert!(!ui.other.join("b.txt").exists(), "paused");
+        ui.press("space");
+        assert!(ui.other.join("b.txt").is_file(), "resumed");
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_the_jobs_drawer_and_returns_to_the_pane(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "job-escape");
+        let targets = ui.press("ctrl-j escape down").targets();
+        assert!(!ui.shows("jobs-drawer"));
+        assert_eq!(targets, ["a.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_during_a_job_asks_first(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "job-close-stay");
+        ui.press_now("down alt-c enter");
+        assert!(!ui.close_window(), "the window stays while asking");
+        assert!(ui.shows("quit-prompt"));
+        ui.press("escape");
+        assert!(!ui.shows("quit-prompt"));
+        assert!(ui.other.join("a.txt").is_file(), "the job carried on");
+    }
+
+    #[gpui_kit::test]
+    fn quitting_during_a_job_cancels_it_and_closes(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "job-close-quit");
+        ui.press_now("down alt-c enter");
+        ui.close_window();
+        ui.press("enter");
+        assert!(!ui.other.join("a.txt").exists());
+        assert!(ui.cx.update(|cx| cx.windows().is_empty()));
     }
 }

@@ -1,21 +1,25 @@
-//! The window's root view: two panes side by side. It owns what spans both
-//! panes: moving focus between them, copying and moving from one to the
-//! other, and keeping one up to date with changes made from the other.
+//! The window's root view: two panes side by side above the jobs strip. It
+//! owns what spans both panes: moving focus between them, copying and moving
+//! from one to the other, and keeping each up to date with changes made from
+//! elsewhere.
 
 use std::path::PathBuf;
 
 use gpui_kit::{
-    component::{ActiveTheme as _, h_flex},
+    component::{ActiveTheme as _, h_flex, v_flex},
     *,
 };
 
 use spud_core::transfer::Transfer;
 
-use crate::pane::{self, Changed, Pane};
+use crate::{
+    jobs::{JobDone, Jobs, ToggleJobs},
+    pane::{self, Changed, Pane},
+};
 
 actions!(workspace, [SwitchPane, CopyTo, MoveTo]);
 
-const CONTEXT: &str = "Workspace";
+pub(crate) const CONTEXT: &str = "Workspace";
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -27,27 +31,49 @@ pub fn bind_keys(cx: &mut App) {
 
 pub struct Workspace {
     pub panes: [Entity<Pane>; 2],
+    jobs: Entity<Jobs>,
 }
 
 impl Workspace {
     /// Opens a pane on each of `dirs`, left then right, with the left one focused.
     pub fn new(dirs: [PathBuf; 2], window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let panes = dirs.map(|dir| cx.new(|cx| Pane::new(dir, window, cx)));
+        let jobs = cx.new(Jobs::new);
+        let panes = dirs.map(|dir| cx.new(|cx| Pane::new(dir, jobs.clone(), window, cx)));
         panes[0].focus_handle(cx).focus(window, cx);
         for pane in &panes {
             cx.subscribe(pane, Self::on_changed).detach();
         }
-        Self { panes }
+        cx.subscribe(&jobs, Self::on_job_done).detach();
+        let closing = jobs.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            closing.update(cx, |jobs, cx| jobs.allow_close(window, cx))
+        });
+        Self { panes, jobs }
     }
 
     /// Reloads the pane `from` didn't change if it shows one of the changed
     /// folders or a folder they're in.
     fn on_changed(&mut self, from: Entity<Pane>, Changed(dirs): &Changed, cx: &mut Context<Self>) {
         for pane in self.panes.iter().filter(|p| **p != from) {
-            let shown = pane.read(cx).dir();
-            if dirs.iter().any(|d| d.starts_with(shown)) {
-                pane.update(cx, Pane::reload);
-            }
+            self.reload_if_shown(pane, dirs, cx);
+        }
+    }
+
+    /// Unmarks what a job finished in the pane it came from, then reloads
+    /// the panes that show folders it changed.
+    fn on_job_done(&mut self, _: Entity<Jobs>, done: &JobDone, cx: &mut Context<Self>) {
+        if let Some(origin) = done.origin.upgrade() {
+            origin.update(cx, |pane, cx| pane.unmark(&done.finished, cx));
+        }
+        for pane in &self.panes {
+            self.reload_if_shown(pane, &done.changed, cx);
+        }
+    }
+
+    fn reload_if_shown(&self, pane: &Entity<Pane>, dirs: &[PathBuf], cx: &mut Context<Self>) {
+        let shown = pane.read(cx).dir();
+        if dirs.iter().any(|d| d.starts_with(shown)) {
+            pane.update(cx, Pane::reload);
         }
     }
 
@@ -79,34 +105,45 @@ impl Workspace {
         let (_, other) = self.active_and_other(window, cx);
         other.focus_handle(cx).focus(window, cx);
     }
+
+    fn toggle_jobs(&mut self, _: &ToggleJobs, window: &mut Window, cx: &mut Context<Self>) {
+        self.jobs.update(cx, |jobs, cx| jobs.toggle(window, cx));
+    }
 }
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        h_flex()
+        v_flex()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::switch_pane))
             .on_action(cx.listener(Self::copy_to))
             .on_action(cx.listener(Self::move_to))
+            .on_action(cx.listener(Self::toggle_jobs))
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
-                div()
+                h_flex()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.panes[0].clone()),
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.panes[0].clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .border_l_1()
+                            .border_color(theme.border)
+                            .child(self.panes[1].clone()),
+                    ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .child(self.panes[1].clone()),
-            )
+            .child(self.jobs.clone())
     }
 }
