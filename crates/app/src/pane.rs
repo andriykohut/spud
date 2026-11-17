@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::{
         ActiveTheme as _,
@@ -15,9 +16,23 @@ use gpui_kit::{
     *,
 };
 use raw_window_handle::HasWindowHandle as _;
-use spud_core::{Entry, find_prefix, format_size, list_dir};
+use spud_core::{Entry, Marks, find_prefix, format_size, list_dir};
 
-actions!(pane, [Open, Parent]);
+actions!(
+    pane,
+    [
+        Open,
+        Parent,
+        ToggleMark,
+        MarkUp,
+        MarkDown,
+        MarkToStart,
+        MarkToEnd,
+        MarkAll,
+        InvertMarks,
+        ClearMarks
+    ]
+);
 
 const CONTEXT: &str = "Pane";
 /// Characters typed within this gap extend the type-to-find prefix; a longer pause starts a new one.
@@ -29,11 +44,21 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", Open, Some(CONTEXT)),
         KeyBinding::new("backspace", Parent, Some(CONTEXT)),
+        KeyBinding::new("insert", ToggleMark, Some(CONTEXT)),
+        KeyBinding::new("shift-up", MarkUp, Some(CONTEXT)),
+        KeyBinding::new("shift-down", MarkDown, Some(CONTEXT)),
+        KeyBinding::new("shift-home", MarkToStart, Some(CONTEXT)),
+        KeyBinding::new("shift-end", MarkToEnd, Some(CONTEXT)),
+        KeyBinding::new("ctrl-a", MarkAll, Some(CONTEXT)),
+        KeyBinding::new("*", InvertMarks, Some(CONTEXT)),
+        // Scoped to the table so it replaces the table's own Escape, which would clear the cursor row.
+        KeyBinding::new("escape", ClearMarks, Some("Pane > DataTable")),
     ]);
 }
 
 struct Files {
     entries: Vec<Entry>,
+    marks: Marks,
     loading: bool,
     /// Row and position of a left-button press that may turn into a drag out of the window.
     press: Option<(usize, Point<Pixels>)>,
@@ -77,12 +102,52 @@ impl TableDelegate for Files {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
+        let accent = cx.theme().blue;
         div()
             .id(("row", row_ix))
+            .when(self.marks.is_marked(row_ix), |row| {
+                row.relative().bg(accent.opacity(0.12)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(accent),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |table, ev: &MouseDownEvent, _, _| {
-                    table.delegate_mut().press = Some((row_ix, ev.position));
+                cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
+                    // The table moves the cursor on mouse up, so here it is still the Shift+click anchor.
+                    let anchor = table.selected_row().unwrap_or(row_ix);
+                    let files = table.delegate_mut();
+                    files.press = Some((row_ix, ev.position));
+                    if ev.modifiers.secondary(cx) {
+                        files.marks.toggle(row_ix);
+                    } else if ev.modifiers.shift {
+                        files
+                            .marks
+                            .set_range(anchor.min(row_ix)..=anchor.max(row_ix), true);
+                    } else if !files.marks.is_marked(row_ix) {
+                        files.marks.set_all(false);
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|table, ev: &MouseUpEvent, _, cx| {
+                    // A plain click on a marked row keeps the marks until release, so they can be
+                    // dragged; released without dragging, it leaves only the cursor row, as in Explorer.
+                    let files = table.delegate_mut();
+                    if files.press.take().is_some()
+                        && !ev.modifiers.secondary(cx)
+                        && !ev.modifiers.shift
+                    {
+                        files.marks.set_all(false);
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(|table, ev: &MouseMoveEvent, window, cx| {
@@ -98,8 +163,17 @@ impl TableDelegate for Files {
                     return;
                 }
                 table.delegate_mut().press = None;
-                let path = table.delegate().entries[row].path.clone();
-                start_drag_out(path, window, cx);
+                let files = table.delegate();
+                let paths = if files.marks.is_marked(row) {
+                    files
+                        .marks
+                        .marked()
+                        .map(|ix| files.entries[ix].path.clone())
+                        .collect()
+                } else {
+                    vec![files.entries[row].path.clone()]
+                };
+                start_drag_out(paths, window, cx);
             }))
     }
 
@@ -108,16 +182,17 @@ impl TableDelegate for Files {
     }
 }
 
-/// Drags `path` out of the window and records the outcome in `Files::last_drag`.
-fn start_drag_out(path: PathBuf, window: &mut Window, cx: &mut Context<TableState<Files>>) {
+/// Drags `paths` out of the window and records the outcome in `Files::last_drag`.
+fn start_drag_out(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<TableState<Files>>) {
     let Ok(raw) = window.window_handle().map(|h| h.as_raw()) else {
         return;
     };
     // The drag blocks in a modal loop, so it starts from a task that runs
     // after GPUI's mouse dispatch returns rather than nested inside it (see zed#66635).
     cx.spawn(async move |table, cx| {
-        let msg = match spud_platform::drag_files_out(raw, vec![path.clone()]) {
-            Ok(outcome) => format!("{outcome:?}: {}", path.display()),
+        let count = paths.len();
+        let msg = match spud_platform::drag_files_out(raw, paths) {
+            Ok(outcome) => format!("{outcome:?} ({count} items)"),
             Err(e) => format!("failed: {e}"),
         };
         table
@@ -144,6 +219,7 @@ impl Pane {
     pub fn new(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let files = Files {
             entries: Vec::new(),
+            marks: Marks::default(),
             loading: true,
             press: None,
             last_drag: "-".into(),
@@ -206,6 +282,7 @@ impl Pane {
                 let has_rows = !entries.is_empty();
                 this.table.update(cx, |t, cx| {
                     let files = t.delegate_mut();
+                    files.marks = Marks::new(entries.len());
                     files.entries = entries;
                     files.loading = false;
                     t.refresh(cx);
@@ -237,6 +314,87 @@ impl Pane {
         }
     }
 
+    /// The paths an operation applies to: the marked entries, or the cursor
+    /// entry when nothing is marked.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "file operations will act on these")
+    )]
+    pub fn targets(&self, cx: &App) -> Vec<PathBuf> {
+        let table = self.table.read(cx);
+        let files = table.delegate();
+        files
+            .marks
+            .targets(table.selected_row())
+            .into_iter()
+            .filter_map(|ix| files.entries.get(ix))
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
+    /// Marks or unmarks the cursor row, then moves the cursor down.
+    fn toggle_mark(&mut self, _: &ToggleMark, _: &mut Window, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let Some(row) = t.selected_row() else {
+                return;
+            };
+            t.delegate_mut().marks.toggle(row);
+            let last = t.delegate().entries.len().saturating_sub(1);
+            t.set_selected_row((row + 1).min(last), cx);
+            cx.notify();
+        });
+    }
+
+    /// Moves the cursor to the row `to` picks from the cursor row and the last
+    /// row, extending the Shift selection to it.
+    fn mark_move(&mut self, to: impl FnOnce(usize, usize) -> usize, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let Some(from) = t.selected_row() else {
+                return;
+            };
+            let to = to(from, t.delegate().entries.len().saturating_sub(1));
+            t.delegate_mut().marks.extend(from, to);
+            t.set_selected_row(to, cx);
+            cx.notify();
+        });
+    }
+
+    fn mark_up(&mut self, _: &MarkUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_move(|from, _| from.saturating_sub(1), cx);
+    }
+
+    fn mark_down(&mut self, _: &MarkDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_move(|from, last| (from + 1).min(last), cx);
+    }
+
+    fn mark_to_start(&mut self, _: &MarkToStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_move(|_, _| 0, cx);
+    }
+
+    fn mark_to_end(&mut self, _: &MarkToEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_move(|_, last| last, cx);
+    }
+
+    fn update_marks(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Marks)) {
+        self.table.update(cx, |t, cx| {
+            change(&mut t.delegate_mut().marks);
+            cx.notify();
+        });
+    }
+
+    fn mark_all(&mut self, _: &MarkAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_marks(cx, |marks| marks.set_all(true));
+    }
+
+    fn invert_marks(&mut self, _: &InvertMarks, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_marks(cx, Marks::invert);
+    }
+
+    fn clear_marks(&mut self, _: &ClearMarks, _: &mut Window, cx: &mut Context<Self>) {
+        self.find.clear();
+        self.update_marks(cx, |marks| marks.set_all(false));
+    }
+
     fn parent(&mut self, _: &Parent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(parent) = self.dir.parent().map(Path::to_path_buf) {
             let from = self.dir.clone();
@@ -251,13 +409,25 @@ impl Pane {
         if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
             return;
         }
-        let Some(typed) = ks
-            .key_char
-            .as_deref()
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-        else {
+        let typed = if ks.key == "space" {
+            Some(" ")
+        } else {
+            ks.key_char
+                .as_deref()
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        };
+        let Some(typed) = typed else {
             return;
         };
+        // Space is reserved for quick preview, so it only counts while a name is being typed.
+        let finding = !self.find.is_empty() && self.last_key.elapsed() <= FIND_RESET;
+        if typed == " " && !finding {
+            return;
+        }
+        self.extend_find(typed, cx);
+    }
+
+    fn extend_find(&mut self, typed: &str, cx: &mut Context<Self>) {
         if self.last_key.elapsed() > FIND_RESET {
             self.find.clear();
         }
@@ -285,8 +455,15 @@ impl Render for Pane {
             .selected_row()
             .and_then(|ix| files.entries.get(ix))
             .map_or("", |e| e.name.as_str());
+        let marked = match files.marks.count() {
+            0 => String::new(),
+            count => {
+                let size = files.marks.marked().map(|ix| files.entries[ix].size).sum();
+                format!(" | {count} marked · {}", format_size(size))
+            }
+        };
         let status = format!(
-            "{} items | listed in {} | selected: {} | find: \"{}\" | drag: {}",
+            "{} items{marked} | listed in {} | cursor: {} | find: \"{}\" | drag: {}",
             files.entries.len(),
             self.listed_in
                 .map_or("...".to_string(), |d| format!("{} ms", d.as_millis())),
@@ -305,6 +482,14 @@ impl Render for Pane {
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::parent))
+            .on_action(cx.listener(Self::toggle_mark))
+            .on_action(cx.listener(Self::mark_up))
+            .on_action(cx.listener(Self::mark_down))
+            .on_action(cx.listener(Self::mark_to_start))
+            .on_action(cx.listener(Self::mark_to_end))
+            .on_action(cx.listener(Self::mark_all))
+            .on_action(cx.listener(Self::invert_marks))
+            .on_action(cx.listener(Self::clear_marks))
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .child(
@@ -334,5 +519,251 @@ impl Render for Pane {
                     .text_color(theme.muted_foreground)
                     .child(status),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui_kit::*` brings GPUI's `test` macro into scope; the expansion of
+    // `#[gpui_kit::test]` needs the built-in `#[test]` instead.
+    use core::prelude::v1::test;
+    use gpui_kit::test::TestWindowExt;
+    use std::fs;
+
+    /// A folder whose listing is `dir`, `a.txt` .. `e.txt` (rows 0..=5); `dir` holds `inner.txt`.
+    fn sample_dir(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("spud-pane-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir").join("inner.txt"), "").unwrap();
+        for file in ["a", "b", "c", "d", "e"] {
+            fs::write(root.join(format!("{file}.txt")), "").unwrap();
+        }
+        root
+    }
+
+    struct Ui<'a> {
+        cx: &'a mut TestAppContext,
+        window: AnyWindowHandle,
+        pane: Entity<Pane>,
+    }
+
+    impl<'a> Ui<'a> {
+        /// Opens a focused pane on a fresh sample folder and waits for its listing.
+        fn open(cx: &'a mut TestAppContext, name: &str) -> Self {
+            Self::open_in(cx, sample_dir(name))
+        }
+
+        /// Opens a focused pane on `dir` and waits for its listing.
+        fn open_in(cx: &'a mut TestAppContext, dir: PathBuf) -> Self {
+            let (window, pane) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                bind_keys(cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(600.), px(400.)),
+                    })),
+                    ..Default::default()
+                };
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    let pane = cx.new(|cx| Pane::new(dir, window, cx));
+                    pane.focus_handle(cx).focus(window, cx);
+                    pane
+                })
+                .unwrap()
+            });
+            cx.run_until_parked();
+            Self { cx, window, pane }
+        }
+
+        /// Presses each space-separated key in turn.
+        fn press(&mut self, keys: &str) -> &mut Self {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    for key in keys.split_whitespace() {
+                        window.press(key, cx);
+                    }
+                })
+                .unwrap();
+            self.cx.run_until_parked();
+            self
+        }
+
+        /// Clicks row `ix` while holding `modifiers`.
+        fn click(&mut self, ix: usize, modifiers: Modifiers) -> &mut Self {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.click_with_modifiers(("row", ix), modifiers, cx);
+                })
+                .unwrap();
+            self.cx.run_until_parked();
+            self
+        }
+
+        /// File names an operation would act on right now.
+        fn targets(&mut self) -> Vec<String> {
+            self.cx.update(|cx| {
+                self.pane
+                    .read(cx)
+                    .targets(cx)
+                    .iter()
+                    .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect()
+            })
+        }
+    }
+
+    const CTRL: Modifiers = Modifiers {
+        control: true,
+        alt: false,
+        shift: false,
+        platform: false,
+        function: false,
+    };
+    const SHIFT: Modifiers = Modifiers {
+        control: false,
+        alt: false,
+        shift: true,
+        platform: false,
+        function: false,
+    };
+    const NONE: Modifiers = Modifiers {
+        control: false,
+        alt: false,
+        shift: false,
+        platform: false,
+        function: false,
+    };
+
+    #[gpui_kit::test]
+    fn without_marks_operations_act_on_the_cursor_row(cx: &mut TestAppContext) {
+        assert_eq!(Ui::open(cx, "cursor").press("down").targets(), ["a.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn insert_marks_the_cursor_row_and_moves_down(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "insert").press("insert down insert").targets();
+        assert_eq!(targets, ["dir", "b.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn insert_on_a_marked_row_unmarks_it(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "unmark")
+            .press("insert insert up insert")
+            .targets();
+        assert_eq!(targets, ["dir"]);
+    }
+
+    #[gpui_kit::test]
+    fn space_does_not_mark(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "space").press("down space down").targets();
+        assert_eq!(targets, ["b.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn space_is_part_of_a_name_being_typed(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("spud-pane-{}-find-space", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a.txt", "b c.txt", "bc.txt"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let targets = Ui::open_in(cx, dir).press("b space c").targets();
+        assert_eq!(targets, ["b c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn shift_down_selects_a_range_from_the_anchor(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "shift-down")
+            .press("down shift-down shift-down")
+            .targets();
+        assert_eq!(targets, ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn reversing_shift_direction_shrinks_the_range(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "shift-reverse")
+            .press("down shift-down shift-down shift-up")
+            .targets();
+        assert_eq!(targets, ["a.txt", "b.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn shift_range_adds_to_earlier_marks(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "shift-add")
+            .press("insert down shift-down")
+            .targets();
+        assert_eq!(targets, ["dir", "b.txt", "c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn shrinking_a_range_keeps_marks_made_before_it(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "shift-shrink")
+            .press("down down down insert up up up")
+            .press("shift-down shift-down shift-down shift-up shift-up shift-up")
+            .targets();
+        assert_eq!(targets, ["a.txt", "c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn shift_end_selects_through_the_last_row(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "shift-end")
+            .press("down down shift-end")
+            .targets();
+        assert_eq!(targets, ["b.txt", "c.txt", "d.txt", "e.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn star_inverts_the_marks(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "invert").press("insert *").targets();
+        assert_eq!(targets, ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn escape_clears_the_marks_but_keeps_the_cursor(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "escape")
+            .press("insert insert escape")
+            .targets();
+        assert_eq!(targets, ["b.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn entering_a_folder_drops_the_marks(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "enter").press("insert up enter").targets();
+        assert_eq!(targets, ["inner.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_click_toggles_marks_without_clearing_others(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "ctrl-click")
+            .click(1, CTRL)
+            .click(3, CTRL)
+            .targets();
+        assert_eq!(targets, ["a.txt", "c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn shift_click_marks_the_range_from_the_cursor(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "shift-click")
+            .press("down")
+            .click(3, SHIFT)
+            .targets();
+        assert_eq!(targets, ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn plain_click_clears_the_marks(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "plain-click")
+            .press("insert insert")
+            .click(4, NONE)
+            .targets();
+        assert_eq!(targets, ["d.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn typing_selects_the_first_matching_name(cx: &mut TestAppContext) {
+        assert_eq!(Ui::open(cx, "find").press("c").targets(), ["c.txt"]);
     }
 }

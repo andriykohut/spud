@@ -2,6 +2,10 @@
 //! listings and the queries panes run on them. Keeping it toolkit-free makes
 //! it directly testable and lets it survive a toolkit change.
 
+mod marks;
+
+pub use marks::Marks;
+
 use std::{
     io,
     path::{Path, PathBuf},
