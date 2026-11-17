@@ -128,7 +128,7 @@ fn folder_names(folders: &str) -> impl Iterator<Item = &str> {
 
 /// Why the file system can't store `name` as one item's name, ignoring
 /// whether something already has it.
-fn invalid_name(name: &str) -> Option<String> {
+pub(crate) fn invalid_name(name: &str) -> Option<String> {
     if name.is_empty() {
         return Some("Name is empty".into());
     }
@@ -186,7 +186,7 @@ fn same_item(a: &Path, b: &Path) -> bool {
 
 /// Removes one path without following links: a folder with its contents, a
 /// file, or the link itself.
-fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
     if meta.is_dir() {
         std::fs::remove_dir_all(path)

@@ -4,7 +4,8 @@
 use std::{
     collections::HashSet,
     ops::Range,
-    path::{Path, PathBuf},
+    path::{MAIN_SEPARATOR, Path, PathBuf},
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
@@ -19,7 +20,10 @@ use gpui_kit::{
     *,
 };
 use raw_window_handle::HasWindowHandle as _;
-use spud_core::{Entry, Marks, find_prefix, format_size, list_dir, ops};
+use spud_core::{
+    Entry, Marks, find_prefix, format_size, list_dir, ops,
+    transfer::{self, Progress, Transfer},
+};
 
 actions!(
     pane,
@@ -49,7 +53,7 @@ const CONTEXT: &str = "Pane";
 /// File-list keys apply only while the list itself has focus, not the pane's prompt.
 /// Bound at the table's depth, they also take precedence over the table's own Escape,
 /// which would clear the cursor row.
-const LIST: &str = "Pane > DataTable";
+pub(crate) const LIST: &str = "Pane > DataTable";
 const PROMPT: &str = "Prompt";
 /// A text field for a file or folder name: the rename field in a row, or the new-folder bar.
 const FIELD: &str = "NameField";
@@ -90,6 +94,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("*", NoAction, Some(FIELD)),
         KeyBinding::new("f2", NoAction, Some(FIELD)),
         KeyBinding::new("ctrl-shift-n", NoAction, Some(FIELD)),
+        KeyBinding::new("alt-c", NoAction, Some(FIELD)),
+        KeyBinding::new("alt-m", NoAction, Some(FIELD)),
     ]);
 }
 
@@ -131,7 +137,7 @@ impl TableDelegate for Files {
         match (col_ix, &self.rename) {
             (0, Some((row, input))) if *row == row_ix => {
                 let problem = problem(input, cx, |name| ops::rename_problem(&e.path, name));
-                name_field(input, problem, cx).into_any_element()
+                name_field(input, problem.map(Message::Problem), cx).into_any_element()
             }
             (0, _) => SharedString::from(e.name.clone()).into_any_element(),
             _ if e.is_dir => "<DIR>".into_any_element(),
@@ -258,6 +264,46 @@ enum Prompt {
     DeletePermanently(Vec<PathBuf>),
 }
 
+/// What the text field in the bar at the bottom of the pane is for.
+enum Bar {
+    NewFolder,
+    /// Copying or moving `sources` to the path typed.
+    Transfer {
+        how: Transfer,
+        sources: Vec<PathBuf>,
+    },
+}
+
+/// Folders whose contents a file operation in a pane changed.
+pub struct Changed(pub Vec<PathBuf>);
+
+/// Where a finished file operation leaves the pane.
+#[derive(Default)]
+struct Outcome {
+    /// The entry for the cursor; it goes to the first row when that's gone.
+    select: Option<PathBuf>,
+    /// Entries to mark again.
+    mark: HashSet<PathBuf>,
+    error: Option<String>,
+}
+
+impl Outcome {
+    /// The cursor on the path `result` gives, or on `fallback` with the error.
+    fn landing(result: std::io::Result<PathBuf>, fallback: Option<PathBuf>) -> Self {
+        match result {
+            Ok(path) => Self {
+                select: Some(path),
+                ..Self::default()
+            },
+            Err(e) => Self {
+                select: fallback,
+                error: Some(e.to_string()),
+                ..Self::default()
+            },
+        }
+    }
+}
+
 pub struct Pane {
     dir: PathBuf,
     table: Entity<TableState<Files>>,
@@ -272,8 +318,8 @@ pub struct Pane {
     last_key: Instant,
     prompt: Option<Prompt>,
     prompt_focus: FocusHandle,
-    /// The field in the bottom bar holding the name of a folder to create.
-    new_folder: Option<Entity<InputState>>,
+    /// The text field in the bottom bar and what it's for.
+    bar: Option<(Bar, Entity<InputState>)>,
     _load: Task<()>,
     _prompt_blur: Subscription,
 }
@@ -320,17 +366,44 @@ impl Pane {
             last_key: Instant::now(),
             prompt: None,
             prompt_focus,
-            new_folder: None,
+            bar: None,
             _load: Task::ready(()),
             _prompt_blur: prompt_blur,
         };
-        this.navigate(dir, None, cx);
+        this.navigate(dir, None, HashSet::new(), cx);
         this
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Lists the folder again, keeping the cursor and the marks on the same names.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let table = self.table.read(cx);
+        let files = table.delegate();
+        let select = table
+            .selected_row()
+            .and_then(|ix| files.entries.get(ix))
+            .map(|e| e.path.clone());
+        let mark = files
+            .marks
+            .marked()
+            .map(|ix| files.entries[ix].path.clone())
+            .collect();
+        let dir = self.dir.clone();
+        self.navigate(dir, select, mark, cx);
+    }
+
     /// Lists `dir` on a background thread, then selects the entry at `select`
-    /// (or the first row) once the listing arrives.
-    fn navigate(&mut self, dir: PathBuf, select: Option<PathBuf>, cx: &mut Context<Self>) {
+    /// (or the first row) and marks the entries at `mark` once the listing arrives.
+    fn navigate(
+        &mut self,
+        dir: PathBuf,
+        select: Option<PathBuf>,
+        mark: HashSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         self.dir = dir.clone();
         self.find.clear();
         self.listed_in = None;
@@ -365,6 +438,16 @@ impl Pane {
                 this.table.update(cx, |t, cx| {
                     let files = t.delegate_mut();
                     files.marks = Marks::new(entries.len());
+                    for (ix, entry) in entries.iter().enumerate() {
+                        if mark.contains(&entry.path) {
+                            files.marks.toggle(ix);
+                        }
+                    }
+                    // A rename in progress follows its entry to its new row, or ends if it's gone.
+                    files.rename = files.rename.take().and_then(|(row, input)| {
+                        let path = &files.entries.get(row)?.path;
+                        Some((entries.iter().position(|e| &e.path == path)?, input))
+                    });
                     files.entries = entries;
                     files.loading = false;
                     t.refresh(cx);
@@ -390,7 +473,7 @@ impl Pane {
         };
         let (path, is_dir) = (entry.path.clone(), entry.is_dir);
         if is_dir {
-            self.navigate(path, None, cx);
+            self.navigate(path, None, HashSet::new(), cx);
         } else {
             cx.open_with_system(&path);
         }
@@ -520,41 +603,132 @@ impl Pane {
         let next = self.nearest_survivor(&paths, cx);
         let items = if paths.len() == 1 { "item" } else { "items" };
         let busy = format!("Deleting {} {items}...", paths.len());
-        self.run_op(busy, next, cx, move || {
-            ops::delete(&paths, how)
-                .map(|()| None)
-                .map_err(|e| e.to_string())
+        self.run_op(busy, Vec::new(), cx, move || Outcome {
+            select: next,
+            error: ops::delete(&paths, how).err().map(|e| e.to_string()),
+            ..Outcome::default()
         });
     }
 
     /// Runs `op` off the UI thread with `busy` in the status bar, then reloads
-    /// the folder with the cursor on the path `op` returns, or on `select` when
-    /// it returns none or fails, and shows its error.
+    /// the folder as its [`Outcome`] says and announces that the folder and
+    /// `elsewhere` changed.
     fn run_op(
         &mut self,
         busy: String,
-        select: Option<PathBuf>,
+        elsewhere: Vec<PathBuf>,
         cx: &mut Context<Self>,
-        op: impl FnOnce() -> Result<Option<PathBuf>, String> + Send + 'static,
+        op: impl FnOnce() -> Outcome + Send + 'static,
     ) {
         self.busy = Some(busy.into());
         self.op_error = None;
         cx.notify();
         let running = cx.background_executor().spawn(async move { op() });
         cx.spawn(async move |this, cx| {
-            let result = running.await;
+            let outcome = running.await;
             this.update(cx, |this, cx| {
                 this.busy = None;
-                let (select, error) = match result {
-                    Ok(path) => (path.or(select), None),
-                    Err(e) => (select, Some(e.into())),
-                };
                 let dir = this.dir.clone();
-                this.navigate(dir, select, cx);
-                this.op_error = error;
+                let mut changed = elsewhere;
+                changed.push(dir.clone());
+                this.navigate(dir, outcome.select, outcome.mark, cx);
+                this.op_error = outcome.error.map(Into::into);
+                cx.emit(Changed(changed));
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the bar for copying or moving the targets to `to`, with the name
+    /// selected after it when there's a single target.
+    pub fn open_transfer(
+        &mut self,
+        how: Transfer,
+        to: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sources = self.targets(cx);
+        if self.busy.is_some() || sources.is_empty() {
+            return;
+        }
+        let mut text = to.display().to_string();
+        if !text.ends_with(std::path::is_separator) {
+            text.push(MAIN_SEPARATOR);
+        }
+        let start = text.len();
+        if let [one] = sources.as_slice()
+            && let Some(name) = one.file_name()
+        {
+            text.push_str(&name.to_string_lossy());
+        }
+        let input = self.open_field(&text, start..text.len(), window, cx);
+        self.bar = Some((Bar::Transfer { how, sources }, input));
+        cx.notify();
+    }
+
+    /// Copies or moves `sources` to `dests` off the UI thread with its progress
+    /// in the status bar. Afterwards marked sources that didn't fully make it
+    /// stay marked.
+    fn run_transfer(
+        &mut self,
+        how: Transfer,
+        sources: Vec<PathBuf>,
+        dests: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let table = self.table.read(cx);
+        let marked = table.delegate().marks.count() > 0;
+        let select = match how {
+            Transfer::Copy => table
+                .selected_row()
+                .and_then(|ix| table.delegate().entries.get(ix))
+                .map(|e| e.path.clone()),
+            Transfer::Move => self.nearest_survivor(&sources, cx),
+        };
+        let verb = match how {
+            Transfer::Copy => "Copying",
+            Transfer::Move => "Moving",
+        };
+        let progress = Arc::new(Progress::default());
+        let mut elsewhere: Vec<PathBuf> = dests
+            .iter()
+            .filter_map(|d| d.parent().map(Path::to_path_buf))
+            .collect();
+        elsewhere.dedup();
+        let running = progress.clone();
+        self.run_op(format!("{verb}..."), elsewhere, cx, move || {
+            let report = transfer::run(&sources, &dests, how, &running);
+            let left = sources.into_iter().filter(|s| !report.completed(s));
+            Outcome {
+                select,
+                mark: if marked {
+                    left.collect()
+                } else {
+                    HashSet::new()
+                },
+                error: (!report.is_empty()).then(|| report.to_string()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let running = this.update(cx, |this, cx| {
+                    if this.busy.is_none() {
+                        return false;
+                    }
+                    this.busy = Some(progress_text(verb, &progress).into());
+                    cx.notify();
+                    true
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -585,7 +759,7 @@ impl Pane {
     }
 
     fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_folder = Some(self.open_field("", 0..0, window, cx));
+        self.bar = Some((Bar::NewFolder, self.open_field("", 0..0, window, cx)));
         cx.notify();
     }
 
@@ -614,21 +788,34 @@ impl Pane {
         input
     }
 
-    /// Creates the folder or renames the file named in the open field, unless
-    /// the name is empty or can't be used.
+    /// Does what the open field is for with the text typed in it, unless it's
+    /// empty or can't be used.
     fn confirm_field(&mut self, _: &ConfirmField, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(input) = &self.new_folder {
-            let dir = self.dir.clone();
-            let Some(name) = usable(input, cx, |name| ops::new_folder_problem(&dir, name)) else {
+        let dir = self.dir.clone();
+        match &self.bar {
+            Some((Bar::NewFolder, input)) => {
+                let Some(name) = usable(input, cx, |name| ops::new_folder_problem(&dir, name))
+                else {
+                    return;
+                };
+                self.cancel_field(&CancelField, window, cx);
+                self.run_op("Creating folder...".into(), Vec::new(), cx, move || {
+                    Outcome::landing(ops::new_folder(&dir, &name), None)
+                });
                 return;
-            };
-            self.cancel_field(&CancelField, window, cx);
-            self.run_op("Creating folder...".into(), None, cx, move || {
-                ops::new_folder(&dir, &name)
-                    .map(Some)
-                    .map_err(|e| e.to_string())
-            });
-            return;
+            }
+            Some((Bar::Transfer { how, sources }, input)) => {
+                let to = input.read(cx).value();
+                let dests = transfer::destinations(sources, &dir, &to);
+                if to.is_empty() || transfer::check(sources, &dests).is_err() {
+                    return;
+                }
+                let (how, sources) = (*how, sources.clone());
+                self.cancel_field(&CancelField, window, cx);
+                self.run_transfer(how, sources, dests, cx);
+                return;
+            }
+            None => {}
         }
         let files = self.table.read(cx).delegate();
         let Some((row, input)) = &files.rename else {
@@ -639,10 +826,8 @@ impl Pane {
             return;
         };
         self.cancel_field(&CancelField, window, cx);
-        self.run_op("Renaming...".into(), Some(path.clone()), cx, move || {
-            ops::rename(&path, &name)
-                .map(Some)
-                .map_err(|e| e.to_string())
+        self.run_op("Renaming...".into(), Vec::new(), cx, move || {
+            Outcome::landing(ops::rename(&path, &name), Some(path))
         });
     }
 
@@ -652,7 +837,7 @@ impl Pane {
     }
 
     fn close_fields(&mut self, cx: &mut Context<Self>) {
-        self.new_folder = None;
+        self.bar = None;
         self.table.update(cx, |t, cx| {
             t.delegate_mut().rename = None;
             cx.notify();
@@ -677,7 +862,7 @@ impl Pane {
     fn parent(&mut self, _: &Parent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(parent) = self.dir.parent().map(Path::to_path_buf) {
             let from = self.dir.clone();
-            self.navigate(parent, Some(from), cx);
+            self.navigate(parent, Some(from), HashSet::new(), cx);
         }
     }
 
@@ -723,6 +908,8 @@ impl Pane {
         cx.notify();
     }
 }
+
+impl EventEmitter<Changed> for Pane {}
 
 impl Focusable for Pane {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -818,17 +1005,26 @@ impl Render for Pane {
                     .bg(theme.danger.opacity(0.12))
                     .text_color(theme.danger)
                     .child(prompt_text(prompt)),
-                None => match &self.new_folder {
-                    Some(input) => {
-                        let problem =
-                            problem(input, cx, |name| ops::new_folder_problem(&self.dir, name));
+                None => match &self.bar {
+                    Some((bar, input)) => {
+                        let (label, message) = match bar {
+                            Bar::NewFolder => (
+                                "New folder".to_string(),
+                                problem(input, cx, |name| ops::new_folder_problem(&self.dir, name))
+                                    .map(Message::Problem),
+                            ),
+                            Bar::Transfer { how, sources } => (
+                                transfer_label(*how, sources),
+                                transfer_message(input, sources, &self.dir, cx),
+                            ),
+                        };
                         h_flex()
                             .px_3()
                             .py_1()
                             .gap_2()
                             .text_sm()
-                            .child("New folder")
-                            .child(name_field(input, problem, cx))
+                            .child(label)
+                            .child(name_field(input, message, cx))
                     }
                     None => div()
                         .px_3()
@@ -862,21 +1058,85 @@ fn usable(
     (!name.is_empty() && check(&name).is_none()).then(|| name.to_string())
 }
 
-/// A text field for a file or folder name, with why the typed name can't be used next to it.
-fn name_field(input: &Entity<InputState>, problem: Option<String>, cx: &App) -> Div {
+/// What a text field says next to it about the text typed.
+enum Message {
+    /// Why Enter won't act on it.
+    Problem(String),
+    /// Something worth knowing before pressing Enter.
+    Note(String),
+}
+
+/// A text field for a file or folder name or a path, with `message` next to it.
+fn name_field(input: &Entity<InputState>, message: Option<Message>, cx: &App) -> Div {
+    let theme = cx.theme();
     h_flex()
         .key_context(FIELD)
         .flex_1()
         .gap_2()
         .child(div().flex_1().child(Input::new(input).small()))
-        .children(problem.map(|problem| {
+        .children(message.map(|message| {
+            let (id, color, text) = match message {
+                Message::Problem(text) => ("name-problem", theme.danger, text),
+                Message::Note(text) => ("field-note", theme.muted_foreground, text),
+            };
             div()
-                .id("name-problem")
+                .id(id)
                 .flex_none()
-                .text_color(cx.theme().danger)
-                .child(problem)
+                .text_color(color)
+                .child(text)
                 .test_support()
         }))
+}
+
+/// The label in front of the copy or move bar, such as "Copy 3 items to".
+fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
+    let verb = match how {
+        Transfer::Copy => "Copy",
+        Transfer::Move => "Move",
+    };
+    match sources {
+        [one] => format!(
+            "{verb} {} to",
+            one.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        many => format!("{verb} {} items to", many.len()),
+    }
+}
+
+/// What the copy or move bar says about the path typed in `input`.
+fn transfer_message(
+    input: &Entity<InputState>,
+    sources: &[PathBuf],
+    dir: &Path,
+    cx: &App,
+) -> Option<Message> {
+    let to = input.read(cx).value();
+    if to.is_empty() {
+        return None;
+    }
+    match transfer::check(sources, &transfer::destinations(sources, dir, &to)) {
+        Err(problem) => Some(Message::Problem(problem)),
+        Ok(note) => note.map(Message::Note),
+    }
+}
+
+/// The status bar text for a running copy or move, such as "Copying 40% · 2.0 MB of 5.0 MB · a.iso".
+fn progress_text(verb: &str, progress: &Progress) -> String {
+    let (done, total) = (progress.done.load(Relaxed), progress.total.load(Relaxed));
+    let current = progress
+        .current
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    if total == 0 {
+        return format!("{verb} {current}");
+    }
+    format!(
+        "{verb} {}% · {} of {} · {current}",
+        done * 100 / total,
+        format_size(done),
+        format_size(total)
+    )
 }
 
 fn prompt_text(prompt: &Prompt) -> String {
@@ -900,6 +1160,7 @@ mod tests {
     use super::*;
     // `gpui_kit::*` brings GPUI's `test` macro into scope; the expansion of
     // `#[gpui_kit::test]` needs the built-in `#[test]` instead.
+    use crate::workspace::Workspace;
     use core::prelude::v1::test;
     use gpui_kit::test::TestWindowExt;
     use std::fs;
@@ -916,11 +1177,15 @@ mod tests {
         root
     }
 
+    /// A workspace window whose left pane, focused, is the one under test.
     struct Ui<'a> {
         cx: &'a mut TestAppContext,
         window: AnyWindowHandle,
         pane: Entity<Pane>,
         dir: PathBuf,
+        /// The right pane, the default destination of copies and moves.
+        other_pane: Entity<Pane>,
+        other: PathBuf,
     }
 
     /// Empties the Recycle Bin of items deleted from one test folder, even when the test fails.
@@ -947,31 +1212,44 @@ mod tests {
         }
 
         /// Opens a focused pane on `dir` and waits for its listing.
+        /// Opens a focused pane on `dir`, with an empty folder in the right pane.
         fn open_in(cx: &'a mut TestAppContext, dir: PathBuf) -> Self {
-            let pane_dir = dir.clone();
-            let (window, pane) = cx.update(|cx| {
+            let mut other = dir.clone().into_os_string();
+            other.push("-to");
+            let other = PathBuf::from(other);
+            let _ = fs::remove_dir_all(&other);
+            fs::create_dir_all(&other).unwrap();
+            Self::open_pair(cx, dir, other)
+        }
+
+        /// Opens a workspace on `dir` and `other`, focuses `dir`'s pane and waits for the listings.
+        fn open_pair(cx: &'a mut TestAppContext, dir: PathBuf, other: PathBuf) -> Self {
+            let dirs = [dir.clone(), other.clone()];
+            let (window, workspace) = cx.update(|cx| {
                 gpui_kit::init(cx);
                 bind_keys(cx);
+                crate::workspace::bind_keys(cx);
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
-                        size: size(px(600.), px(400.)),
+                        size: size(px(1000.), px(400.)),
                     })),
                     ..Default::default()
                 };
                 gpui_kit::open_window(options, cx, |window, cx| {
-                    let pane = cx.new(|cx| Pane::new(pane_dir, window, cx));
-                    pane.focus_handle(cx).focus(window, cx);
-                    pane
+                    cx.new(|cx| Workspace::new(dirs, window, cx))
                 })
                 .unwrap()
             });
             cx.run_until_parked();
+            let [pane, other_pane] = cx.read(|cx| workspace.read(cx).panes.clone());
             Self {
                 cx,
                 window,
                 pane,
                 dir,
+                other_pane,
+                other,
             }
         }
 
@@ -1019,6 +1297,36 @@ mod tests {
                     window.try_find("name-problem").is_some()
                 })
                 .unwrap()
+        }
+
+        /// Whether a name field is showing a note about what Enter will do.
+        fn shows_note(&mut self) -> bool {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.try_find("field-note").is_some()
+                })
+                .unwrap()
+        }
+
+        /// File names an operation in the right pane would act on right now.
+        fn other_targets(&mut self) -> Vec<String> {
+            self.cx.update(|cx| {
+                self.other_pane
+                    .read(cx)
+                    .targets(cx)
+                    .iter()
+                    .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect()
+            })
+        }
+
+        /// `parts` joined into a path inside the right pane's folder, ending in a separator.
+        fn other_folder(&self, parts: &[&str]) -> String {
+            let path = parts
+                .iter()
+                .fold(self.other.clone(), |p, part| p.join(part));
+            format!("{}{}", path.display(), std::path::MAIN_SEPARATOR)
         }
 
         /// Names in the pane's folder as they are on disk, sorted.
@@ -1402,5 +1710,120 @@ mod tests {
             .targets();
         assert!(!ui.exists("q"));
         assert_eq!(targets, ["a.txt"], "keys reach the file list again");
+    }
+
+    #[gpui_kit::test]
+    fn alt_c_copies_the_cursor_file_to_the_other_pane(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "copy");
+        ui.press("down alt-c enter");
+        assert!(ui.exists("a.txt"));
+        assert!(ui.other.join("a.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn the_other_pane_shows_what_was_copied_into_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "copy-refresh");
+        ui.press("down alt-c enter");
+        assert_eq!(ui.other_targets(), ["a.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn alt_c_copies_every_marked_item_with_folder_contents(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "copy-marked");
+        ui.press("insert insert alt-c enter");
+        assert!(ui.other.join("dir").join("inner.txt").is_file());
+        assert!(ui.other.join("a.txt").is_file());
+        assert!(!ui.other.join("b.txt").exists());
+    }
+
+    #[gpui_kit::test]
+    fn typing_a_name_copies_under_that_name(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "copy-name");
+        ui.press("down alt-c").type_text("x.txt").press("enter");
+        assert!(ui.other.join("x.txt").is_file());
+        assert!(!ui.other.join("a.txt").exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_missing_destination_folder_is_created(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "copy-mkdir");
+        let to = ui.other_folder(&["new", "deep"]);
+        ui.press("down alt-c ctrl-a").type_text(&to);
+        assert!(ui.shows_note(), "the bar says the folder will be created");
+        ui.press("enter");
+        assert!(ui.other.join("new").join("deep").join("a.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn a_copy_never_replaces_an_existing_file(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "copy-skip");
+        fs::write(ui.other.join("a.txt"), "keep me").unwrap();
+        ui.press("down alt-c enter");
+        let kept = fs::read_to_string(ui.other.join("a.txt")).unwrap();
+        assert_eq!(kept, "keep me");
+    }
+
+    #[gpui_kit::test]
+    fn copied_items_are_unmarked_and_skipped_ones_stay_marked(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "copy-marks");
+        fs::write(ui.other.join("b.txt"), "").unwrap();
+        let targets = ui.press("down insert insert alt-c enter").targets();
+        assert_eq!(targets, ["b.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn copying_into_the_same_folder_needs_a_new_name(cx: &mut TestAppContext) {
+        let dir = sample_dir("copy-dup");
+        let mut ui = Ui::open_pair(cx, dir.clone(), dir);
+        ui.press("down alt-c");
+        assert!(ui.shows_problem());
+        ui.press("enter").type_text("a copy.txt").press("enter");
+        assert!(ui.exists("a.txt"));
+        assert!(ui.exists("a copy.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_cannot_be_copied_into_itself(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "copy-self");
+        let inside = format!(
+            "{}{sep}inside{sep}",
+            ui.dir.join("dir").display(),
+            sep = std::path::MAIN_SEPARATOR
+        );
+        ui.press("alt-c ctrl-a").type_text(&inside);
+        assert!(ui.shows_problem());
+        ui.press("enter");
+        assert!(!ui.dir.join("dir").join("inside").exists());
+    }
+
+    #[gpui_kit::test]
+    fn alt_m_moves_the_marked_files(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "move");
+        ui.press("down insert insert alt-m enter");
+        assert!(!ui.exists("a.txt"));
+        assert!(!ui.exists("b.txt"));
+        assert!(ui.other.join("a.txt").is_file());
+        assert!(ui.other.join("b.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn moving_a_folder_onto_an_existing_one_merges_them(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "move-merge");
+        fs::create_dir(ui.other.join("dir")).unwrap();
+        fs::write(ui.other.join("dir").join("theirs.txt"), "").unwrap();
+        ui.press("alt-m enter");
+        assert!(!ui.exists("dir"));
+        assert!(ui.other.join("dir").join("inner.txt").is_file());
+        assert!(ui.other.join("dir").join("theirs.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn a_move_never_replaces_an_existing_file(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "move-skip");
+        fs::write(ui.other.join("a.txt"), "keep me").unwrap();
+        ui.press("down alt-m enter");
+        assert!(ui.exists("a.txt"), "the skipped file stays where it was");
+        let kept = fs::read_to_string(ui.other.join("a.txt")).unwrap();
+        assert_eq!(kept, "keep me");
     }
 }
