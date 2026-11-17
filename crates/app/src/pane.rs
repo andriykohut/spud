@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashSet,
+    ops::Range,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -10,7 +11,8 @@ use std::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::{
-        ActiveTheme as _,
+        ActiveTheme as _, Sizable as _, h_flex,
+        input::{Input, InputEvent, InputState},
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_flex,
     },
@@ -35,7 +37,11 @@ actions!(
         Delete,
         DeletePermanently,
         ConfirmPrompt,
-        CancelPrompt
+        CancelPrompt,
+        Rename,
+        NewFolder,
+        ConfirmField,
+        CancelField
     ]
 );
 
@@ -45,6 +51,8 @@ const CONTEXT: &str = "Pane";
 /// which would clear the cursor row.
 const LIST: &str = "Pane > DataTable";
 const PROMPT: &str = "Prompt";
+/// A text field for a file or folder name: the rename field in a row, or the new-folder bar.
+const FIELD: &str = "NameField";
 /// Characters typed within this gap extend the type-to-find prefix; a longer pause starts a new one.
 const FIND_RESET: Duration = Duration::from_millis(800);
 /// Distance in pixels the mouse must travel with the button held before a press becomes a drag.
@@ -68,6 +76,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CancelPrompt, Some(PROMPT)),
         // While a prompt is open, Tab must not move focus to the other pane and leave it dangling.
         KeyBinding::new("tab", NoAction, Some(PROMPT)),
+        KeyBinding::new("f2", Rename, Some(LIST)),
+        KeyBinding::new("ctrl-shift-n", NewFolder, Some(LIST)),
+        KeyBinding::new("enter", ConfirmField, Some(FIELD)),
+        KeyBinding::new("escape", CancelField, Some(FIELD)),
+        // The text field passes on keys it has no use for, such as Backspace at the start of the
+        // text; they would reach the file list and the workspace, so they stop here.
+        KeyBinding::new("tab", NoAction, Some(FIELD)),
+        KeyBinding::new("backspace", NoAction, Some(FIELD)),
+        KeyBinding::new("left", NoAction, Some(FIELD)),
+        KeyBinding::new("right", NoAction, Some(FIELD)),
+        KeyBinding::new("insert", NoAction, Some(FIELD)),
+        KeyBinding::new("*", NoAction, Some(FIELD)),
+        KeyBinding::new("f2", NoAction, Some(FIELD)),
+        KeyBinding::new("ctrl-shift-n", NoAction, Some(FIELD)),
     ]);
 }
 
@@ -78,6 +100,8 @@ struct Files {
     /// Row and position of a left-button press that may turn into a drag out of the window.
     press: Option<(usize, Point<Pixels>)>,
     last_drag: SharedString,
+    /// The row being renamed and the field holding its new name.
+    rename: Option<(usize, Entity<InputState>)>,
 }
 
 impl TableDelegate for Files {
@@ -101,13 +125,17 @@ impl TableDelegate for Files {
         row_ix: usize,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let e = &self.entries[row_ix];
-        match col_ix {
-            0 => SharedString::from(e.name.clone()),
-            _ if e.is_dir => "<DIR>".into(),
-            _ => format_size(e.size).into(),
+        match (col_ix, &self.rename) {
+            (0, Some((row, input))) if *row == row_ix => {
+                let problem = problem(input, cx, |name| ops::rename_problem(&e.path, name));
+                name_field(input, problem, cx).into_any_element()
+            }
+            (0, _) => SharedString::from(e.name.clone()).into_any_element(),
+            _ if e.is_dir => "<DIR>".into_any_element(),
+            _ => format_size(e.size).into_any_element(),
         }
     }
 
@@ -118,7 +146,8 @@ impl TableDelegate for Files {
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
         let accent = cx.theme().blue;
-        div()
+        let renaming = self.rename.as_ref().is_some_and(|(row, _)| *row == row_ix);
+        let row = div()
             .id(("row", row_ix))
             .when(self.marks.is_marked(row_ix), |row| {
                 row.relative().bg(accent.opacity(0.12)).child(
@@ -130,66 +159,70 @@ impl TableDelegate for Files {
                         .w(px(2.))
                         .bg(accent),
                 )
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
-                    // The table moves the cursor on mouse up, so here it is still the Shift+click anchor.
-                    let anchor = table.selected_row().unwrap_or(row_ix);
-                    let files = table.delegate_mut();
-                    files.press = Some((row_ix, ev.position));
-                    if ev.modifiers.secondary(cx) {
-                        files.marks.toggle(row_ix);
-                    } else if ev.modifiers.shift {
-                        files
-                            .marks
-                            .set_range(anchor.min(row_ix)..=anchor.max(row_ix), true);
-                    } else if !files.marks.is_marked(row_ix) {
-                        files.marks.set_all(false);
-                    }
-                    cx.notify();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|table, ev: &MouseUpEvent, _, cx| {
-                    // A plain click on a marked row keeps the marks until release, so they can be
-                    // dragged; released without dragging, it leaves only the cursor row, as in Explorer.
-                    let files = table.delegate_mut();
-                    if files.press.take().is_some()
-                        && !ev.modifiers.secondary(cx)
-                        && !ev.modifiers.shift
-                    {
-                        files.marks.set_all(false);
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_move(cx.listener(|table, ev: &MouseMoveEvent, window, cx| {
-                let Some((row, start)) = table.delegate().press else {
-                    return;
-                };
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    table.delegate_mut().press = None;
-                    return;
-                }
-                let moved = ev.position - start;
-                if moved.x.abs() + moved.y.abs() < px(DRAG_THRESHOLD) {
-                    return;
-                }
-                table.delegate_mut().press = None;
-                let files = table.delegate();
-                let paths = if files.marks.is_marked(row) {
+            });
+        // Clicks and drags in the rename field edit the name, not the marks.
+        if renaming {
+            return row;
+        }
+        row.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
+                // The table moves the cursor on mouse up, so here it is still the Shift+click anchor.
+                let anchor = table.selected_row().unwrap_or(row_ix);
+                let files = table.delegate_mut();
+                files.press = Some((row_ix, ev.position));
+                if ev.modifiers.secondary(cx) {
+                    files.marks.toggle(row_ix);
+                } else if ev.modifiers.shift {
                     files
                         .marks
-                        .marked()
-                        .map(|ix| files.entries[ix].path.clone())
-                        .collect()
-                } else {
-                    vec![files.entries[row].path.clone()]
-                };
-                start_drag_out(paths, window, cx);
-            }))
+                        .set_range(anchor.min(row_ix)..=anchor.max(row_ix), true);
+                } else if !files.marks.is_marked(row_ix) {
+                    files.marks.set_all(false);
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|table, ev: &MouseUpEvent, _, cx| {
+                // A plain click on a marked row keeps the marks until release, so they can be
+                // dragged; released without dragging, it leaves only the cursor row, as in Explorer.
+                let files = table.delegate_mut();
+                if files.press.take().is_some()
+                    && !ev.modifiers.secondary(cx)
+                    && !ev.modifiers.shift
+                {
+                    files.marks.set_all(false);
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener(|table, ev: &MouseMoveEvent, window, cx| {
+            let Some((row, start)) = table.delegate().press else {
+                return;
+            };
+            if ev.pressed_button != Some(MouseButton::Left) {
+                table.delegate_mut().press = None;
+                return;
+            }
+            let moved = ev.position - start;
+            if moved.x.abs() + moved.y.abs() < px(DRAG_THRESHOLD) {
+                return;
+            }
+            table.delegate_mut().press = None;
+            let files = table.delegate();
+            let paths = if files.marks.is_marked(row) {
+                files
+                    .marks
+                    .marked()
+                    .map(|ix| files.entries[ix].path.clone())
+                    .collect()
+            } else {
+                vec![files.entries[row].path.clone()]
+            };
+            start_drag_out(paths, window, cx);
+        }))
     }
 
     fn loading(&self, _: &App) -> bool {
@@ -239,6 +272,8 @@ pub struct Pane {
     last_key: Instant,
     prompt: Option<Prompt>,
     prompt_focus: FocusHandle,
+    /// The field in the bottom bar holding the name of a folder to create.
+    new_folder: Option<Entity<InputState>>,
     _load: Task<()>,
     _prompt_blur: Subscription,
 }
@@ -251,13 +286,20 @@ impl Pane {
             loading: true,
             press: None,
             last_drag: "-".into(),
+            rename: None,
         };
         let table = cx.new(|cx| TableState::new(files, window, cx));
-        cx.subscribe_in(&table, window, |this, _, ev: &TableEvent, window, cx| {
-            if let TableEvent::DoubleClickedRow(_) = ev {
-                this.open(&Open, window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &table,
+            window,
+            |this, table, ev: &TableEvent, window, cx| {
+                if let TableEvent::DoubleClickedRow(_) = ev
+                    && table.read(cx).delegate().rename.is_none()
+                {
+                    this.open(&Open, window, cx);
+                }
+            },
+        )
         .detach();
         cx.observe(&table, |_, _, cx| cx.notify()).detach();
         let prompt_focus = cx.focus_handle();
@@ -278,6 +320,7 @@ impl Pane {
             last_key: Instant::now(),
             prompt: None,
             prompt_focus,
+            new_folder: None,
             _load: Task::ready(()),
             _prompt_blur: prompt_blur,
         };
@@ -476,24 +519,145 @@ impl Pane {
         }
         let next = self.nearest_survivor(&paths, cx);
         let items = if paths.len() == 1 { "item" } else { "items" };
-        self.busy = Some(format!("Deleting {} {items}...", paths.len()).into());
+        let busy = format!("Deleting {} {items}...", paths.len());
+        self.run_op(busy, next, cx, move || {
+            ops::delete(&paths, how)
+                .map(|()| None)
+                .map_err(|e| e.to_string())
+        });
+    }
+
+    /// Runs `op` off the UI thread with `busy` in the status bar, then reloads
+    /// the folder with the cursor on the path `op` returns, or on `select` when
+    /// it returns none or fails, and shows its error.
+    fn run_op(
+        &mut self,
+        busy: String,
+        select: Option<PathBuf>,
+        cx: &mut Context<Self>,
+        op: impl FnOnce() -> Result<Option<PathBuf>, String> + Send + 'static,
+    ) {
+        self.busy = Some(busy.into());
         self.op_error = None;
         cx.notify();
-        let deleting = cx
-            .background_executor()
-            .spawn(async move { ops::delete(&paths, how) });
+        let running = cx.background_executor().spawn(async move { op() });
         cx.spawn(async move |this, cx| {
-            let result = deleting.await;
+            let result = running.await;
             this.update(cx, |this, cx| {
                 this.busy = None;
+                let (select, error) = match result {
+                    Ok(path) => (path.or(select), None),
+                    Err(e) => (select, Some(e.into())),
+                };
                 let dir = this.dir.clone();
-                this.navigate(dir, next, cx);
-                this.op_error = result.err().map(|e| e.to_string().into());
+                this.navigate(dir, select, cx);
+                this.op_error = error;
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Opens the rename field in the cursor row with the name selected up to its extension.
+    fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+        // A running operation reloads the rows when it finishes, which would move the field.
+        if self.busy.is_some() {
+            return;
+        }
+        let table = self.table.read(cx);
+        let Some((row, entry)) = table
+            .selected_row()
+            .and_then(|ix| Some((ix, table.delegate().entries.get(ix)?)))
+        else {
+            return;
+        };
+        let name = entry.name.clone();
+        let stem = match name.rfind('.') {
+            Some(dot) if dot > 0 && !entry.is_dir => dot,
+            _ => name.len(),
+        };
+        let input = self.open_field(&name, 0..stem, window, cx);
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().rename = Some((row, input));
+            cx.notify();
+        });
+    }
+
+    fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_folder = Some(self.open_field("", 0..0, window, cx));
+        cx.notify();
+    }
+
+    /// A focused text field holding `text` with `selected` selected. Focus
+    /// leaving it, such as a click elsewhere, closes it.
+    fn open_field(
+        &mut self,
+        text: &str,
+        selected: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            input.set_value(text.to_string(), window, cx);
+            input.set_selected_range(selected, cx);
+            input
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::Blur = ev {
+                this.close_fields(cx);
+            }
+        })
+        .detach();
+        input
+    }
+
+    /// Creates the folder or renames the file named in the open field, unless
+    /// the name is empty or can't be used.
+    fn confirm_field(&mut self, _: &ConfirmField, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.new_folder {
+            let dir = self.dir.clone();
+            let Some(name) = usable(input, cx, |name| ops::new_folder_problem(&dir, name)) else {
+                return;
+            };
+            self.cancel_field(&CancelField, window, cx);
+            self.run_op("Creating folder...".into(), None, cx, move || {
+                ops::new_folder(&dir, &name)
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            });
+            return;
+        }
+        let files = self.table.read(cx).delegate();
+        let Some((row, input)) = &files.rename else {
+            return;
+        };
+        let path = files.entries[*row].path.clone();
+        let Some(name) = usable(input, cx, |name| ops::rename_problem(&path, name)) else {
+            return;
+        };
+        self.cancel_field(&CancelField, window, cx);
+        self.run_op("Renaming...".into(), Some(path.clone()), cx, move || {
+            ops::rename(&path, &name)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        });
+    }
+
+    fn cancel_field(&mut self, _: &CancelField, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_fields(cx);
+        self.focus_handle(cx).focus(window, cx);
+    }
+
+    fn close_fields(&mut self, cx: &mut Context<Self>) {
+        self.new_folder = None;
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().rename = None;
+            cx.notify();
+        });
+        cx.notify();
     }
 
     /// The entry the cursor should land on once `deleted` are gone.
@@ -519,9 +683,10 @@ impl Pane {
 
     /// Type-to-find: typed characters build a prefix (reset after a pause)
     /// and select the first entry whose name starts with it.
-    fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        if self.prompt.is_some()
+        // Keys typed into a prompt or a name field aren't searches.
+        if !self.focus_handle(cx).is_focused(window)
             || ks.modifiers.control
             || ks.modifiers.alt
             || ks.modifiers.platform
@@ -617,6 +782,10 @@ impl Render for Pane {
             .on_action(cx.listener(Self::delete_permanently))
             .on_action(cx.listener(Self::confirm_prompt))
             .on_action(cx.listener(Self::cancel_prompt))
+            .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::new_folder))
+            .on_action(cx.listener(Self::confirm_field))
+            .on_action(cx.listener(Self::cancel_field))
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .child(
@@ -649,14 +818,65 @@ impl Render for Pane {
                     .bg(theme.danger.opacity(0.12))
                     .text_color(theme.danger)
                     .child(prompt_text(prompt)),
-                None => div()
-                    .px_3()
-                    .py_1()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(status),
+                None => match &self.new_folder {
+                    Some(input) => {
+                        let problem =
+                            problem(input, cx, |name| ops::new_folder_problem(&self.dir, name));
+                        h_flex()
+                            .px_3()
+                            .py_1()
+                            .gap_2()
+                            .text_sm()
+                            .child("New folder")
+                            .child(name_field(input, problem, cx))
+                    }
+                    None => div()
+                        .px_3()
+                        .py_1()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(status),
+                },
             })
     }
+}
+
+/// Why the name typed in `input` can't be used, according to `check`; `None`
+/// while nothing is typed.
+fn problem(
+    input: &Entity<InputState>,
+    cx: &App,
+    check: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let name = input.read(cx).value();
+    if name.is_empty() { None } else { check(&name) }
+}
+
+/// The name typed in `input` if it isn't empty and `check` finds no problem with it.
+fn usable(
+    input: &Entity<InputState>,
+    cx: &App,
+    check: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let name = input.read(cx).value();
+    (!name.is_empty() && check(&name).is_none()).then(|| name.to_string())
+}
+
+/// A text field for a file or folder name, with why the typed name can't be used next to it.
+fn name_field(input: &Entity<InputState>, problem: Option<String>, cx: &App) -> Div {
+    h_flex()
+        .key_context(FIELD)
+        .flex_1()
+        .gap_2()
+        .child(div().flex_1().child(Input::new(input).small()))
+        .children(problem.map(|problem| {
+            div()
+                .id("name-problem")
+                .flex_none()
+                .text_color(cx.theme().danger)
+                .child(problem)
+                .test_support()
+        }))
 }
 
 fn prompt_text(prompt: &Prompt) -> String {
@@ -780,6 +1000,35 @@ mod tests {
                 .unwrap();
             self.cx.run_until_parked();
             self
+        }
+
+        /// Types `text` into whatever has focus.
+        fn type_text(&mut self, text: &str) -> &mut Self {
+            self.cx
+                .update_window(self.window, |_, window, cx| window.input(text, cx))
+                .unwrap();
+            self.cx.run_until_parked();
+            self
+        }
+
+        /// Whether a name field is showing why the typed name can't be used.
+        fn shows_problem(&mut self) -> bool {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.try_find("name-problem").is_some()
+                })
+                .unwrap()
+        }
+
+        /// Names in the pane's folder as they are on disk, sorted.
+        fn names_on_disk(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
         }
 
         /// Clicks row `ix` while holding `modifiers`.
@@ -1015,5 +1264,143 @@ mod tests {
         ui.press("shift-delete enter");
         assert!(!ui.exists("dir"));
         assert!(ui.exists("a.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn rename_replaces_the_name_and_keeps_the_extension(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "ren");
+        ui.press("down f2").type_text("x").press("enter");
+        assert!(ui.exists("x.txt"));
+        assert!(!ui.exists("a.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn after_a_rename_the_cursor_is_on_the_renamed_file(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "ren-cursor");
+        let targets = ui.press("down f2").type_text("z").press("enter").targets();
+        assert_eq!(targets, ["z.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn renaming_a_folder_replaces_its_whole_name(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("spud-pane-{}-ren-dir", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("v1.2")).unwrap();
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("f2").type_text("v2").press("enter");
+        assert_eq!(ui.names_on_disk(), ["v2"]);
+    }
+
+    #[gpui_kit::test]
+    fn escape_cancels_a_rename(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "ren-cancel");
+        let targets = ui
+            .press("down f2")
+            .type_text("x")
+            .press("escape down")
+            .targets();
+        assert!(ui.exists("a.txt"));
+        assert!(!ui.exists("x.txt"));
+        assert_eq!(targets, ["b.txt"], "keys reach the file list again");
+    }
+
+    #[gpui_kit::test]
+    fn a_rename_never_replaces_an_existing_file(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "ren-clash");
+        ui.press("down f2").type_text("b");
+        assert!(ui.shows_problem());
+        ui.press("enter");
+        assert!(
+            ui.exists("a.txt"),
+            "Enter does nothing while the name is taken"
+        );
+        ui.type_text("2").press("enter");
+        assert!(!ui.exists("a.txt"));
+        assert!(ui.exists("b.txt"));
+        assert!(ui.exists("b2.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn changing_only_the_case_of_a_name_renames_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "ren-case");
+        ui.press("down f2 ctrl-a").type_text("A.TXT");
+        assert!(!ui.shows_problem());
+        ui.press("enter");
+        assert!(ui.names_on_disk().contains(&"A.TXT".to_string()));
+    }
+
+    #[gpui_kit::test]
+    fn keys_pressed_in_the_rename_field_stay_in_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "ren-keys");
+        // Backspace at the start of the text would otherwise open the parent
+        // folder, and Insert would mark the row.
+        let targets = ui
+            .press("down f2 home backspace insert left escape down")
+            .targets();
+        assert_eq!(targets, ["b.txt"]);
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn names_windows_cannot_store_are_refused(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "ren-invalid");
+        ui.press("down f2").type_text("what?");
+        assert!(ui.shows_problem());
+        ui.press("enter ctrl-a").type_text("con.txt");
+        assert!(ui.shows_problem());
+        ui.press("enter");
+        assert!(ui.exists("a.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_shift_n_creates_a_folder_with_the_cursor_on_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "mkdir");
+        let targets = ui
+            .press("ctrl-shift-n")
+            .type_text("new")
+            .press("enter")
+            .targets();
+        assert!(ui.dir.join("new").is_dir());
+        assert_eq!(targets, ["new"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_new_folder_path_creates_nested_folders(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "mkdir-nested");
+        let targets = ui
+            .press("ctrl-shift-n")
+            .type_text("x/y/z")
+            .press("enter")
+            .targets();
+        assert!(ui.dir.join("x").join("y").join("z").is_dir());
+        assert_eq!(targets, ["x"]);
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_an_empty_new_folder_name_does_nothing(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "mkdir-empty");
+        ui.press("ctrl-shift-n enter").type_text("n").press("enter");
+        assert!(ui.dir.join("n").is_dir(), "the field stayed open");
+    }
+
+    #[gpui_kit::test]
+    fn a_new_folder_cannot_take_an_existing_name(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "mkdir-clash");
+        ui.press("ctrl-shift-n").type_text("dir");
+        assert!(ui.shows_problem());
+        ui.press("enter").type_text("2").press("enter");
+        assert!(ui.dir.join("dir2").is_dir());
+    }
+
+    #[gpui_kit::test]
+    fn escape_cancels_a_new_folder(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "mkdir-cancel");
+        let targets = ui
+            .press("ctrl-shift-n")
+            .type_text("q")
+            .press("escape down")
+            .targets();
+        assert!(!ui.exists("q"));
+        assert_eq!(targets, ["a.txt"], "keys reach the file list again");
     }
 }
