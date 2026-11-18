@@ -18,8 +18,11 @@ use std::{
 
 use crate::{
     ops::{invalid_name, remove},
-    recycle::{self, NotBinned},
+    recycle::{self, BIN, NotBinned},
 };
+
+#[cfg(target_os = "macos")]
+pub(crate) use os::rename_no_replace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {
@@ -411,10 +414,7 @@ impl Copier<'_> {
             }
             Some(NotBinned::Failed(e)) => {
                 put_back();
-                return self.fail(
-                    src,
-                    format!("can't put the old one in the Recycle Bin: {e}"),
-                );
+                return self.fail(src, format!("can't put the old one in the {BIN}: {e}"));
             }
         }
         if let Err(e) = os::rename_no_replace(&temp, dst) {

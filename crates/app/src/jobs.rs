@@ -23,6 +23,7 @@ use gpui_kit::{
 };
 use spud_core::{
     format_size, format_time,
+    recycle::BIN,
     transfer::{self, Clash, Conflict, Progress, Report, Transfer},
     undo::{self, Done},
 };
@@ -790,7 +791,7 @@ impl Jobs {
                 };
                 let no_bin = c
                     .no_bin
-                    .then_some("no Recycle Bin: o deletes the old one for good");
+                    .then(|| format!("no {BIN}: o deletes the old one for good"));
                 h_flex()
                     .id(("conflict", i))
                     .aria_label(format!(
@@ -799,7 +800,9 @@ impl Jobs {
                         new.1,
                         existing.0,
                         existing.1,
-                        no_bin.map_or(String::new(), |tag| format!(" ({tag})"))
+                        no_bin
+                            .as_ref()
+                            .map_or(String::new(), |tag| format!(" ({tag})"))
                     ))
                     .w_full()
                     .h(px(CONFLICT_ROW))

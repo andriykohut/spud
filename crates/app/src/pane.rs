@@ -21,6 +21,7 @@ use gpui_kit::{
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
     Entry, Marks, find_prefix, format_size, list_dir, ops,
+    recycle::BIN,
     transfer::{self, Clash, Transfer},
     undo::Done,
 };
@@ -1306,11 +1307,11 @@ fn prompt_text(prompt: &Prompt) -> String {
     };
     match prompt {
         Prompt::DeletePermanently(paths) => format!(
-            "Permanently delete {}? It won't go to the Recycle Bin.   Enter delete · Esc cancel",
+            "Permanently delete {}? It won't go to the {BIN}.   Enter delete · Esc cancel",
             what(paths)
         ),
         Prompt::NoBin { paths, .. } => format!(
-            "{} can't go to the Recycle Bin. Delete for good?   Enter delete · Esc keep",
+            "{} can't go to the {BIN}. Delete for good?   Enter delete · Esc keep",
             what(paths)
         ),
     }
@@ -1326,9 +1327,22 @@ mod tests {
     use gpui_kit::test::TestWindowExt;
     use std::fs;
 
+    /// What the UI should call the place deleted items go to here.
+    #[cfg(any(windows, target_os = "linux"))]
+    const BIN: &str = if cfg!(windows) {
+        "Recycle Bin"
+    } else {
+        "Trash"
+    };
+
     /// A folder whose listing is `dir`, `a.txt` .. `e.txt` (rows 0..=5); `dir` holds `inner.txt`.
     fn sample_dir(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("spud-pane-{}-{name}", std::process::id()));
+        sample_dir_in(&std::env::temp_dir(), name)
+    }
+
+    /// A fresh [`sample_dir`] in `parent`.
+    fn sample_dir_in(parent: &Path, name: &str) -> PathBuf {
+        let root = parent.join(format!("spud-pane-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("dir")).unwrap();
         fs::write(root.join("dir").join("inner.txt"), "").unwrap();
@@ -1357,12 +1371,35 @@ mod tests {
         }
     }
 
-    /// `path`, a local path, as reached through its drive's admin share: a
-    /// network path, which has no Recycle Bin.
+    /// A fresh [`sample_dir`] on a drive without a Recycle Bin: the temp
+    /// folder reached through its drive's admin share, a network path.
     #[cfg(windows)]
-    fn without_bin(path: &Path) -> PathBuf {
+    fn without_bin(name: &str) -> PathBuf {
+        let path = sample_dir(name);
         let path = path.to_str().unwrap();
         PathBuf::from(format!(r"\\localhost\{}${}", &path[..1], &path[2..]))
+    }
+
+    /// A fresh [`sample_dir`] on a mount without a trash of its own.
+    #[cfg(target_os = "linux")]
+    fn without_bin(name: &str) -> PathBuf {
+        sample_dir_in(&no_trash_scratch(), name)
+    }
+
+    /// A folder the user owns on a mount whose root only root can write, so
+    /// it has no trash of its own; the tests that need it fail without it.
+    #[cfg(target_os = "linux")]
+    fn no_trash_scratch() -> PathBuf {
+        let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let scratch = PathBuf::from("/srv/spud-notrash/scratch");
+        assert!(
+            mounts.contains(" /srv/spud-notrash ") && scratch.is_dir(),
+            "missing test fixture /srv/spud-notrash, a mount without a trash; make it once with:\n\
+             sudo mkdir -p /srv/spud-notrash/scratch && sudo chown $USER: /srv/spud-notrash/scratch \
+             && echo '/srv/spud-notrash /srv/spud-notrash none bind 0 0' | sudo tee -a /etc/fstab \
+             && sudo systemctl daemon-reload && sudo mount /srv/spud-notrash"
+        );
+        scratch
     }
 
     /// An empty sparse file of 15 TiB at `path`: bigger than any Recycle Bin
@@ -1396,18 +1433,56 @@ mod tests {
     /// Empties the Recycle Bin of items deleted from one test folder, even when the test fails.
     struct BinCleanup(PathBuf);
 
+    #[cfg(not(target_os = "macos"))]
     impl Drop for BinCleanup {
         fn drop(&mut self) {
             let _ = trash::os_limited::purge_all(binned_items(&self.0));
         }
     }
 
+    #[cfg(target_os = "macos")]
+    impl Drop for BinCleanup {
+        fn drop(&mut self) {
+            for (_, at) in binned_items(&self.0) {
+                let _ = fs::remove_dir_all(&at).or_else(|_| fs::remove_file(&at));
+            }
+        }
+    }
+
+    /// The bin's items deleted from a folder named like `dir`.
+    #[cfg(not(target_os = "macos"))]
     fn binned_items(dir: &Path) -> Vec<trash::TrashItem> {
         trash::os_limited::list()
             .unwrap()
             .into_iter()
             .filter(|item| item.original_parent.file_name() == dir.file_name())
             .collect()
+    }
+
+    /// The Trash's items deleted from a folder named like `dir`, by this
+    /// process (macOS has no API to list the Trash): each one's old path and
+    /// its path in the Trash.
+    #[cfg(target_os = "macos")]
+    fn binned_items(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+        spud_core::recycle::trashed()
+            .into_iter()
+            .filter(|(from, _)| from.parent().and_then(Path::file_name) == dir.file_name())
+            .collect()
+    }
+
+    /// The names of the bin's items deleted from a folder named like `dir`, sorted.
+    fn binned_names(dir: &Path) -> Vec<String> {
+        #[cfg(not(target_os = "macos"))]
+        let names = binned_items(dir).into_iter().map(|item| item.name);
+        #[cfg(target_os = "macos")]
+        let names = binned_items(dir)
+            .into_iter()
+            .filter_map(|(from, _)| from.file_name().map(ToOwned::to_owned));
+        let mut names: Vec<String> = names
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     impl<'a> Ui<'a> {
@@ -1465,12 +1540,7 @@ mod tests {
 
         /// Names of the items from this folder that are in the Recycle Bin, sorted.
         fn binned(&self) -> Vec<String> {
-            let mut names: Vec<String> = binned_items(&self.dir)
-                .into_iter()
-                .map(|item| item.name.to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
+            binned_names(&self.dir)
         }
 
         /// Presses each space-separated key in turn.
@@ -1566,6 +1636,7 @@ mod tests {
         }
 
         /// The question in the pane's bottom bar; empty if there is none.
+        #[cfg(any(windows, target_os = "linux"))]
         fn prompt(&mut self) -> String {
             self.cx
                 .update_window(self.window, |_, window, cx| {
@@ -1876,25 +1947,25 @@ mod tests {
         assert!(ui.exists("a.txt"));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[gpui_kit::test]
     fn delete_asks_before_deleting_for_good_what_cant_go_to_the_bin(cx: &mut TestAppContext) {
-        let mut ui = Ui::open_in(cx, without_bin(&sample_dir("del-no-bin")));
+        let mut ui = Ui::open_in(cx, without_bin("del-no-bin"));
         ui.press("down delete");
         assert!(ui.exists("a.txt"), "nothing is deleted before confirming");
         assert_eq!(
             ui.prompt(),
-            "a.txt can't go to the Recycle Bin. Delete for good?   Enter delete · Esc keep"
+            format!("a.txt can't go to the {BIN}. Delete for good?   Enter delete · Esc keep")
         );
         ui.press("enter");
         assert!(!ui.exists("a.txt"));
         assert_eq!(ui.press("ctrl-z").note(), "Can't undo a permanent delete");
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[gpui_kit::test]
     fn escape_keeps_what_cant_go_to_the_bin(cx: &mut TestAppContext) {
-        let mut ui = Ui::open_in(cx, without_bin(&sample_dir("del-no-bin-keep")));
+        let mut ui = Ui::open_in(cx, without_bin("del-no-bin-keep"));
         ui.press("down delete");
         assert!(!ui.prompt().is_empty());
         let targets = ui.press("escape").targets();
@@ -2286,11 +2357,7 @@ mod tests {
         let _cleanup = BinCleanup(ui.other.clone());
         ui.press("down alt-c enter").press("ctrl-j o");
         assert_eq!(ui.other_says("a.txt"), "new");
-        let binned: Vec<_> = binned_items(&ui.other)
-            .into_iter()
-            .map(|item| item.name.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(binned, ["a.txt"]);
+        assert_eq!(binned_names(&ui.other), ["a.txt"]);
         assert_eq!(
             fs::read_dir(&ui.other).unwrap().count(),
             1,
@@ -2299,19 +2366,19 @@ mod tests {
         assert!(!ui.shows("jobs-strip"), "nothing left to decide");
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[gpui_kit::test]
     fn an_old_file_that_cant_go_to_the_bin_is_replaced_for_good_after_a_second_o(
         cx: &mut TestAppContext,
     ) {
-        let mut ui = Ui::open_in(cx, without_bin(&sample_dir("conflict-no-bin")));
+        let mut ui = Ui::open_in(cx, without_bin("conflict-no-bin"));
         fs::write(ui.dir.join("a.txt"), "new").unwrap();
         fs::write(ui.other.join("a.txt"), "old file").unwrap();
         ui.press("down alt-c enter").press("ctrl-j o");
         assert_eq!(ui.other_says("a.txt"), "old file");
         let row = ui.conflict(0).unwrap_or_default();
         assert!(
-            row.ends_with("(no Recycle Bin: o deletes the old one for good)"),
+            row.ends_with(&format!("(no {BIN}: o deletes the old one for good)")),
             "{row}"
         );
         ui.press("o");
@@ -2442,6 +2509,25 @@ mod tests {
         assert_eq!(ui.note(), "Undid delete of a.txt");
     }
 
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn ctrl_z_brings_back_a_file_deleted_in_a_folder_opened_through_a_link(
+        cx: &mut TestAppContext,
+    ) {
+        let real = sample_dir("undo-delete-linked");
+        let link = real.with_file_name(format!("spud-pane-{}-link", std::process::id()));
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // The right pane shows the real folder, so both get removed afterwards.
+        let mut ui = Ui::open_pair(cx, link, real.clone());
+        let _cleanup = BinCleanup(real.clone());
+        ui.press("down delete");
+        assert!(!real.join("a.txt").exists());
+        ui.press("ctrl-z");
+        assert!(real.join("a.txt").exists());
+        assert_eq!(ui.note(), "Undid delete of a.txt");
+    }
+
     #[gpui_kit::test]
     fn ctrl_z_renames_back(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "undo-rename");
@@ -2481,12 +2567,11 @@ mod tests {
         assert!(!ui.other.join("dir").exists());
         assert_eq!(ui.other_says("z.txt"), "theirs");
         assert!(ui.exists("a.txt"), "the original stays");
-        let mut binned: Vec<_> = binned_items(&ui.other)
-            .into_iter()
-            .map(|item| item.name.to_string_lossy().into_owned())
-            .collect();
-        binned.sort();
-        assert_eq!(binned, ["a.txt", "dir"], "a copied folder goes as one item");
+        assert_eq!(
+            binned_names(&ui.other),
+            ["a.txt", "dir"],
+            "a copied folder goes as one item"
+        );
     }
 
     #[gpui_kit::test]
@@ -2506,22 +2591,22 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[gpui_kit::test]
     fn ctrl_z_deletes_for_good_a_copy_that_cant_go_to_the_bin(cx: &mut TestAppContext) {
-        let mut ui = Ui::open_in(cx, without_bin(&sample_dir("undo-copy-no-bin")));
+        let mut ui = Ui::open_in(cx, without_bin("undo-copy-no-bin"));
         ui.press("down alt-c enter").press("ctrl-z");
         assert!(!ui.other.join("a.txt").exists());
         assert!(ui.exists("a.txt"), "the original stays");
         assert!(ui.note().starts_with("Undid copy of a.txt"));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[gpui_kit::test]
     fn ctrl_z_keeps_a_copy_that_cant_go_to_the_bin_once_its_original_is_gone(
         cx: &mut TestAppContext,
     ) {
-        let mut ui = Ui::open_in(cx, without_bin(&sample_dir("undo-copy-no-bin-orphan")));
+        let mut ui = Ui::open_in(cx, without_bin("undo-copy-no-bin-orphan"));
         ui.press("down alt-c enter");
         fs::remove_file(ui.dir.join("a.txt")).unwrap();
         ui.press("ctrl-z");

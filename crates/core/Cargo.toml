@@ -4,13 +4,22 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-trash.workspace = true
 jiff.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+trash.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
 windows = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell"] }
 windows-core.workspace = true
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["std", "FoundationErrors", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

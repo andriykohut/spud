@@ -7083,6 +7083,9 @@ name = "spud-core"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "rustix",
  "trash",
  "windows 0.62.2",
  "windows-core 0.62.2",

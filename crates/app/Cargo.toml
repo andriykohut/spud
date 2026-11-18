@@ -11,6 +11,8 @@ raw-window-handle.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(not(target_os = "macos"))'.dev-dependencies]
 trash.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]

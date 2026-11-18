@@ -29,7 +29,14 @@ pub const LIST: &[Entry] = &[
     ("Move to the other pane", &workspace::MoveTo),
     ("Rename", &pane::Rename),
     ("New folder", &pane::NewFolder),
-    ("Delete to the Recycle Bin", &pane::Delete),
+    (
+        if cfg!(windows) {
+            "Delete to the Recycle Bin"
+        } else {
+            "Delete to the Trash"
+        },
+        &pane::Delete,
+    ),
     ("Delete permanently", &pane::DeletePermanently),
     ("Undo", &workspace::Undo),
     ("Mark or unmark", &pane::ToggleMark),

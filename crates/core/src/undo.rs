@@ -243,9 +243,11 @@ fn changed_since(path: &Path, at: SystemTime) -> bool {
     changed(path, limit)
 }
 
-#[cfg(windows)]
+/// The Recycle Bin and the freedesktop trash, which list their items with
+/// where each came from.
+#[cfg(not(target_os = "macos"))]
 mod bin {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     pub type Item = trash::TrashItem;
 
@@ -258,13 +260,25 @@ mod bin {
         Ok(paths
             .iter()
             .map(|path| {
+                let path = recorded(path);
                 items
                     .iter()
-                    .filter(|i| i.original_parent.join(&i.name) == *path)
+                    .filter(|i| i.original_parent.join(&i.name) == path)
                     .max_by_key(|i| i.time_deleted)
                     .cloned()
             })
             .collect())
+    }
+
+    /// `path` as the bin records it: the freedesktop trash resolves links in
+    /// the item's folder.
+    fn recorded(path: &Path) -> PathBuf {
+        let resolved = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+        if cfg!(windows) {
+            path.to_path_buf()
+        } else {
+            resolved().unwrap_or_else(|| path.to_path_buf())
+        }
     }
 
     pub fn restore(items: Vec<Item>) -> Result<(), String> {
@@ -275,22 +289,33 @@ mod bin {
     }
 }
 
-// shortcut: restoring from the trash is only wired up on Windows; use trash::os_limited on
-// freedesktop Linux and find a macOS API when porting.
-#[cfg(not(windows))]
+/// The macOS Trash, which has no API to list it: an item comes back from
+/// where this process saw it go.
+#[cfg(target_os = "macos")]
 mod bin {
-    use std::path::PathBuf;
+    use std::{collections::HashMap, fs, path::PathBuf};
 
-    pub type Item = ();
+    use crate::{recycle, transfer};
 
+    /// An item's old path and its path in the Trash.
+    pub type Item = (PathBuf, PathBuf);
+
+    /// The Trash item this process last sent there from each of `paths`.
     pub fn latest(paths: &[PathBuf]) -> Result<Vec<Option<Item>>, String> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        Err("restoring from the trash isn't supported here yet".into())
+        let trashed: HashMap<PathBuf, PathBuf> = recycle::trashed().into_iter().collect();
+        Ok(paths
+            .iter()
+            .map(|path| Some((path.clone(), trashed.get(path)?.clone())))
+            .collect())
     }
 
-    pub fn restore(_: Vec<Item>) -> Result<(), String> {
+    pub fn restore(items: Vec<Item>) -> Result<(), String> {
+        for (path, at) in items {
+            path.parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| transfer::rename_no_replace(&at, &path))
+                .map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 }

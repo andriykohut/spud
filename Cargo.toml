@@ -20,3 +20,6 @@ windows-sys = "0.61.2"
 # The `windows` 0.62 line pairs with windows-core 0.62; its #[implement] macro names windows_core.
 windows = "0.62.2"
 windows-core = "0.62.2"
+rustix = "1.1.6"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false }
