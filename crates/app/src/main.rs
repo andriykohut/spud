@@ -1,4 +1,5 @@
 mod jobs;
+mod palette;
 mod pane;
 mod workspace;
 

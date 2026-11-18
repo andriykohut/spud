@@ -51,7 +51,7 @@ actions!(
     ]
 );
 
-const CONTEXT: &str = "Jobs";
+pub(crate) const CONTEXT: &str = "Jobs";
 const QUIT: &str = "QuitPrompt";
 /// How often running jobs' progress is read for the strip and the drawer.
 const TICK: Duration = Duration::from_millis(250);
@@ -1052,6 +1052,12 @@ fn clock(seconds: f64) -> String {
     match s / 3600 {
         0 => format!("{}:{:02}", s / 60, s % 60),
         h => format!("{h}:{:02}:{:02}", s / 60 % 60, s % 60),
+    }
+}
+
+impl Focusable for Jobs {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
     }
 }
 

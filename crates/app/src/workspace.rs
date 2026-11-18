@@ -1,7 +1,7 @@
 //! The window's root view: two panes side by side above the jobs strip. It
 //! owns what spans both panes: moving focus between them, copying and moving
-//! from one to the other, undoing the last operation, and keeping each up to
-//! date with changes made from elsewhere.
+//! from one to the other, undoing the last operation, the command palette,
+//! and keeping each pane up to date with changes made from elsewhere.
 
 use std::path::PathBuf;
 
@@ -13,11 +13,12 @@ use gpui_kit::{
 use spud_core::transfer::Transfer;
 
 use crate::{
-    jobs::{JobDone, Jobs, ToggleJobs},
+    jobs::{self, JobDone, Jobs, ToggleJobs},
+    palette::{self, Palette},
     pane::{self, Changed, Pane},
 };
 
-actions!(workspace, [SwitchPane, CopyTo, MoveTo, Undo]);
+actions!(workspace, [SwitchPane, CopyTo, MoveTo, Undo, OpenPalette]);
 
 pub(crate) const CONTEXT: &str = "Workspace";
 
@@ -28,12 +29,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-m", MoveTo, Some(pane::LIST)),
         // Text fields bind Ctrl+Z deeper, so typing undoes text, not files.
         KeyBinding::new("ctrl-z", Undo, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-p", OpenPalette, Some(pane::LIST)),
+        KeyBinding::new("ctrl-shift-p", OpenPalette, Some(jobs::CONTEXT)),
     ]);
 }
 
 pub struct Workspace {
     pub panes: [Entity<Pane>; 2],
     jobs: Entity<Jobs>,
+    pub palette: Option<Palette>,
+    /// Names of the commands run from the palette, most recent first.
+    recent: Vec<&'static str>,
 }
 
 impl Workspace {
@@ -50,7 +56,50 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             closing.update(cx, |jobs, cx| jobs.allow_close(window, cx))
         });
-        Self { panes, jobs }
+        Self {
+            panes,
+            jobs,
+            palette: None,
+            recent: Vec::new(),
+        }
+    }
+
+    /// Opens the palette over the commands that apply where focus is.
+    fn open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(origin) = window.focused(cx) else {
+            return;
+        };
+        let entries = if self.jobs.focus_handle(cx).is_focused(window) {
+            palette::JOBS
+        } else {
+            palette::LIST
+        };
+        self.palette = Some(Palette::open(entries, origin, window, cx));
+        cx.notify();
+    }
+
+    /// Closes the palette and runs the command in its `row` where focus was.
+    pub fn run_command(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.take() else {
+            return;
+        };
+        let Some((name, action)) = palette.picked(row) else {
+            return;
+        };
+        self.recent.retain(|r| *r != name);
+        self.recent.insert(0, name);
+        palette.origin.focus(window, cx);
+        let action = action.boxed_clone();
+        // Dispatched once focus is back, so the action starts where focus was.
+        window.defer(cx, move |window, cx| window.dispatch_action(action, cx));
+        cx.notify();
+    }
+
+    /// Closes the palette, leaving focus where it is.
+    pub fn close_palette(&mut self, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Reloads the pane `from` didn't change if it shows one of the changed
@@ -129,7 +178,12 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let recent = &self.recent;
+        let palette = self
+            .palette
+            .as_mut()
+            .map(|palette| palette.render(recent, window, cx));
         let theme = cx.theme();
         v_flex()
             .key_context(CONTEXT)
@@ -138,6 +192,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::move_to))
             .on_action(cx.listener(Self::toggle_jobs))
             .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::open_palette))
+            .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -163,5 +219,6 @@ impl Render for Workspace {
                     ),
             )
             .child(self.jobs.clone())
+            .children(palette)
     }
 }

@@ -1,0 +1,211 @@
+//! The command palette. Ctrl+Shift+P opens a search over the commands that
+//! apply where focus was, the file list or the jobs drawer, each with its
+//! key; picking one runs it there, as if its key had been pressed. Typing
+//! matches letters in order with gaps allowed, so "nf" finds New folder; with
+//! nothing typed, the commands run most recently come first.
+
+use std::cmp::Reverse;
+
+use gpui_kit::{
+    component::{
+        ActiveTheme as _,
+        command::{Command, CommandItem, CommandState},
+        h_flex,
+        kbd::Kbd,
+    },
+    *,
+};
+
+use crate::{jobs, pane, workspace};
+
+/// A command as the palette lists it: its name and the action it runs.
+pub type Entry = (&'static str, &'static dyn Action);
+
+/// What the palette offers from a file list.
+pub const LIST: &[Entry] = &[
+    ("Open", &pane::Open),
+    ("Go to the parent folder", &pane::Parent),
+    ("Copy to the other pane", &workspace::CopyTo),
+    ("Move to the other pane", &workspace::MoveTo),
+    ("Rename", &pane::Rename),
+    ("New folder", &pane::NewFolder),
+    ("Delete to the Recycle Bin", &pane::Delete),
+    ("Delete permanently", &pane::DeletePermanently),
+    ("Undo", &workspace::Undo),
+    ("Mark or unmark", &pane::ToggleMark),
+    ("Mark all", &pane::MarkAll),
+    ("Invert marks", &pane::InvertMarks),
+    ("Clear marks", &pane::ClearMarks),
+    ("Mark and move up", &pane::MarkUp),
+    ("Mark and move down", &pane::MarkDown),
+    ("Mark to the top", &pane::MarkToStart),
+    ("Mark to the bottom", &pane::MarkToEnd),
+    ("Switch to the other pane", &workspace::SwitchPane),
+    ("Show jobs", &jobs::ToggleJobs),
+];
+
+/// What the palette offers from the jobs drawer.
+pub const JOBS: &[Entry] = &[
+    ("Pause or resume the job", &jobs::PauseJob),
+    ("Cancel or dismiss the job", &jobs::CancelJob),
+    ("Overwrite", &jobs::Overwrite),
+    ("Overwrite if newer", &jobs::OverwriteOlder),
+    ("Keep both", &jobs::KeepBoth),
+    ("Skip", &jobs::Skip),
+    ("Overwrite all", &jobs::OverwriteAll),
+    ("Overwrite all if newer", &jobs::OverwriteOlderAll),
+    ("Keep both for all", &jobs::KeepBothAll),
+    ("Skip all", &jobs::SkipAll),
+    ("Undo", &workspace::Undo),
+    ("Close jobs", &jobs::CloseJobs),
+];
+
+/// An open palette.
+pub struct Palette {
+    state: Entity<CommandState>,
+    /// Where focus was when it opened; the picked command runs there.
+    pub origin: FocusHandle,
+    entries: &'static [Entry],
+    query: String,
+    /// The commands as last listed, so a picked row maps back to its command.
+    shown: Vec<Entry>,
+    _focus_out: Subscription,
+}
+
+impl Palette {
+    /// Opens a palette over `entries`, focused, that runs commands at
+    /// `origin`; it closes itself when focus moves elsewhere, such as on a click.
+    pub fn open(
+        entries: &'static [Entry],
+        origin: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<workspace::Workspace>,
+    ) -> Self {
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        let field = state.focus_handle(cx);
+        field.focus(window, cx);
+        let focus_out = cx.on_focus_out(&field, window, |this, _, _, cx| this.close_palette(cx));
+        Self {
+            state,
+            origin,
+            entries,
+            query: String::new(),
+            shown: Vec::new(),
+            _focus_out: focus_out,
+        }
+    }
+
+    /// The command listed in `row`.
+    pub fn picked(&self, row: usize) -> Option<Entry> {
+        self.shown.get(row).copied()
+    }
+
+    /// The palette, listing the commands matching what's typed, best first,
+    /// with ties going to the most recent of `recent`.
+    pub fn render(
+        &mut self,
+        recent: &[&str],
+        window: &Window,
+        cx: &mut Context<workspace::Workspace>,
+    ) -> impl IntoElement + use<> {
+        self.shown = ranked(self.entries, &self.query, recent);
+        let items = self.shown.iter().enumerate().map(|(i, &(name, action))| {
+            let stroke = window
+                .highest_precedence_binding_for_action_in(action, &self.origin)
+                .and_then(|b| b.keystrokes().first().map(|k| k.as_keystroke().clone()));
+            let key = stroke.as_ref().map(Kbd::format).unwrap_or_default();
+            CommandItem::new().label(name).child(move |_, _| {
+                h_flex()
+                    .id(("command", i))
+                    .aria_label(format!("{name} {key}"))
+                    .w_full()
+                    .justify_between()
+                    .child(name)
+                    .children(stroke.clone().map(Kbd::new))
+                    .test_support()
+            })
+        });
+        let this = cx.entity().downgrade();
+        let (on_query, on_confirm, on_cancel) = (this.clone(), this.clone(), this);
+        let origin = self.origin.clone();
+        let theme = cx.theme();
+        div()
+            .absolute()
+            .top(px(48.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .occlude()
+                    .w(px(560.))
+                    .bg(theme.popover)
+                    .shadow_lg()
+                    .child(
+                        Command::new(&self.state)
+                            .filterable(false)
+                            .placeholder("Run a command")
+                            .items(items)
+                            .on_query(move |query, _, cx| {
+                                let query = query.to_string();
+                                on_query
+                                    .update(cx, |this, cx| {
+                                        if let Some(palette) = &mut this.palette {
+                                            palette.query = query;
+                                            cx.notify();
+                                        }
+                                    })
+                                    .ok();
+                            })
+                            .on_confirm(move |picked, window, cx| {
+                                on_confirm
+                                    .update(cx, |this, cx| this.run_command(picked.row, window, cx))
+                                    .ok();
+                            })
+                            .on_cancel(move |window, cx| {
+                                origin.focus(window, cx);
+                                let this = on_cancel.clone();
+                                // The palette is mid-update here; it goes once that's over.
+                                window.defer(cx, move |_, cx| {
+                                    this.update(cx, |this, cx| this.close_palette(cx)).ok();
+                                });
+                            }),
+                    ),
+            )
+    }
+}
+
+/// The entries matching `query`, best match first; equal matches go in the
+/// order of `recent`, most recent first, then in their own order.
+fn ranked(entries: &[Entry], query: &str, recent: &[&str]) -> Vec<Entry> {
+    let mut ranked: Vec<(i32, usize, Entry)> = entries
+        .iter()
+        .filter_map(|&entry| {
+            let recency = recent.iter().position(|r| *r == entry.0);
+            Some((score(query, entry.0)?, recency.unwrap_or(usize::MAX), entry))
+        })
+        .collect();
+    ranked.sort_by_key(|&(score, recency, _)| (Reverse(score), recency));
+    ranked.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
+/// How well `query` matches `name`, higher being better, or `None` unless
+/// its letters appear in `name` in order, ignoring case and spaces. Letters
+/// at the start of a word and letters right after the previous one count more.
+fn score(query: &str, name: &str) -> Option<i32> {
+    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut score, mut from, mut last) = (0, 0, None);
+    for wanted in query.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
+        let at = (from..name.len()).find(|&i| name[i] == wanted)?;
+        score += 1;
+        if at == 0 || name[at - 1] == ' ' {
+            score += 8;
+        }
+        if last.is_some_and(|last| last + 1 == at) {
+            score += 4;
+        }
+        (from, last) = (at + 1, Some(at));
+    }
+    Some(score)
+}
