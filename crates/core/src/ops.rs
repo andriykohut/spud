@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::recycle::{self, NotBinned};
+
 /// Where a delete sends files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delete {
@@ -15,11 +17,15 @@ pub enum Delete {
     Permanently,
 }
 
-/// The paths a delete left behind, with the first reason the OS gave.
+/// The paths a delete left behind: those it failed on, with the first reason
+/// the OS gave, and those that can't go to the Recycle Bin.
 #[derive(Debug)]
 pub struct DeleteFailed {
     pub paths: Vec<PathBuf>,
     pub reason: String,
+    /// Items left as they were because they can't go to the Recycle Bin (see
+    /// [`NotBinned::CantGo`]); they aren't among `paths`.
+    pub no_bin: Vec<PathBuf>,
 }
 
 impl fmt::Display for DeleteFailed {
@@ -30,16 +36,24 @@ impl fmt::Display for DeleteFailed {
     }
 }
 
-/// Deletes `paths` the way `how` says.
+/// Deletes `paths` the way `how` says. None of them may be inside another.
 ///
 /// Every path is attempted even when some fail; the error lists the paths
-/// still present afterwards. Links are deleted themselves, never followed.
+/// still present afterwards. An item that can't go to the Recycle Bin is
+/// never deleted for good in its place. Links are deleted themselves, never
+/// followed.
 pub fn delete(paths: &[PathBuf], how: Delete) -> Result<(), DeleteFailed> {
     let mut reason = None;
+    let mut no_bin = Vec::new();
     match how {
         Delete::ToTrash => {
-            if let Err(e) = trash::delete_all(paths) {
-                reason = Some(e.to_string());
+            for (path, why) in recycle::to_bin(paths) {
+                match why {
+                    NotBinned::CantGo => no_bin.push(path),
+                    NotBinned::Failed(e) => {
+                        reason.get_or_insert(e);
+                    }
+                }
             }
         }
         Delete::Permanently => {
@@ -52,15 +66,16 @@ pub fn delete(paths: &[PathBuf], how: Delete) -> Result<(), DeleteFailed> {
     }
     let left: Vec<PathBuf> = paths
         .iter()
-        .filter(|p| p.symlink_metadata().is_ok())
+        .filter(|p| p.symlink_metadata().is_ok() && !no_bin.contains(p))
         .cloned()
         .collect();
-    if left.is_empty() {
+    if left.is_empty() && no_bin.is_empty() {
         Ok(())
     } else {
         Err(DeleteFailed {
             paths: left,
             reason: reason.unwrap_or_else(|| "the files are still there".into()),
+            no_bin,
         })
     }
 }

@@ -4,6 +4,7 @@
 
 mod marks;
 pub mod ops;
+pub mod recycle;
 pub mod transfer;
 pub mod undo;
 

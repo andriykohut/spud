@@ -11,6 +11,7 @@ use std::{
 
 use crate::{
     ops,
+    recycle::{self, NotBinned},
     transfer::{self, Clash, Placed, Progress, Report, Transfer},
 };
 
@@ -138,21 +139,27 @@ fn put_back(items: Vec<(PathBuf, bin::Item)>, report: &mut Report) {
 }
 
 /// Sends the copies in `placed` to the Recycle Bin unless they changed since
-/// `at`, and brings back from the bin the items they replaced.
+/// `at`, and brings back from the bin the items they replaced. A copy that
+/// can't go to the bin is deleted for good while its original is still there.
 fn uncopy(placed: &[Placed], at: SystemTime, report: &mut Report) {
     let (undo, left): (Vec<&Placed>, Vec<&Placed>) =
         placed.iter().partition(|p| !changed_since(&p.dest, at));
     report.left.extend(left.into_iter().map(|p| p.dest.clone()));
     // Looked up before the copies join them in the bin under the same names.
     let replaced = old_items(&undo, report);
-    let dests: Vec<&PathBuf> = undo.iter().map(|p| &p.dest).collect();
-    if let Err(e) = trash::delete_all(&dests) {
-        report.failed.extend(
-            dests
-                .into_iter()
-                .filter(|d| d.symlink_metadata().is_ok())
-                .map(|d| (d.clone(), e.to_string())),
-        );
+    let dests: Vec<PathBuf> = undo.iter().map(|p| p.dest.clone()).collect();
+    for (dest, why) in recycle::to_bin(&dests) {
+        match why {
+            NotBinned::CantGo => match undo.iter().find(|p| p.dest == dest) {
+                Some(p) if p.source.symlink_metadata().is_ok() => {
+                    if let Err(e) = ops::remove(&dest) {
+                        report.failed.push((dest, e.to_string()));
+                    }
+                }
+                _ => report.left.push(dest),
+            },
+            NotBinned::Failed(e) => report.failed.push((dest, e)),
+        }
     }
     put_back(free(replaced), report);
 }
@@ -168,7 +175,14 @@ fn unmove(placed: &[Placed], progress: &Progress, report: &mut Report) {
     let replaced = old_items(&back, report);
     let sources: Vec<PathBuf> = back.iter().map(|p| p.dest.clone()).collect();
     let dests: Vec<PathBuf> = back.iter().map(|p| p.source.clone()).collect();
-    let moved = transfer::run(&sources, &dests, Transfer::Move, Clash::Skip, progress);
+    let moved = transfer::run(
+        &sources,
+        &dests,
+        Transfer::Move,
+        Clash::Skip,
+        false,
+        progress,
+    );
     report.failed.extend(moved.failed);
     put_back(free(replaced), report);
 }

@@ -272,6 +272,12 @@ fn start_drag_out(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Tab
 /// A question in the bar at the bottom of the pane, answered with Enter or Esc.
 enum Prompt {
     DeletePermanently(Vec<PathBuf>),
+    /// Deleting for good the items a delete couldn't send to the Recycle
+    /// Bin; `binned_some` when it sent others there, which Ctrl+Z keeps undoing.
+    NoBin {
+        paths: Vec<PathBuf>,
+        binned_some: bool,
+    },
 }
 
 /// What the text field in the bar at the bottom of the pane is for.
@@ -299,6 +305,8 @@ struct Outcome {
     error: Option<String>,
     /// What Ctrl+Z will undo, if the operation changed what it undoes.
     last: Option<Last>,
+    /// A question to ask about what's left.
+    prompt: Option<Prompt>,
 }
 
 impl Outcome {
@@ -606,9 +614,9 @@ impl Pane {
         self.update_marks(cx, |marks| marks.set_all(false));
     }
 
-    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.targets(cx);
-        self.run_delete(paths, ops::Delete::ToTrash, cx);
+        self.run_delete(paths, ops::Delete::ToTrash, false, window, cx);
     }
 
     fn delete_permanently(
@@ -633,7 +641,10 @@ impl Pane {
         self.focus_handle(cx).focus(window, cx);
         match prompt {
             Prompt::DeletePermanently(paths) => {
-                self.run_delete(paths, ops::Delete::Permanently, cx)
+                self.run_delete(paths, ops::Delete::Permanently, false, window, cx)
+            }
+            Prompt::NoBin { paths, binned_some } => {
+                self.run_delete(paths, ops::Delete::Permanently, binned_some, window, cx)
             }
         }
     }
@@ -645,34 +656,58 @@ impl Pane {
     }
 
     /// Deletes `paths` off the UI thread, then reloads the folder with the
-    /// cursor on the nearest entry that wasn't deleted, preferring the ones after it.
-    fn run_delete(&mut self, paths: Vec<PathBuf>, how: ops::Delete, cx: &mut Context<Self>) {
+    /// cursor on the nearest entry that wasn't deleted, preferring the ones
+    /// after it, and asks about deleting for good those that can't go to the
+    /// Recycle Bin. With `keep_last`, Ctrl+Z still undoes what it did before.
+    fn run_delete(
+        &mut self,
+        paths: Vec<PathBuf>,
+        how: ops::Delete,
+        keep_last: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
         let next = self.nearest_survivor(&paths, cx);
         let items = if paths.len() == 1 { "item" } else { "items" };
         let busy = format!("Deleting {} {items}...", paths.len());
-        let what = match paths.as_slice() {
-            [one] => format!("delete of {}", file_name(one)),
-            many => format!("delete of {} items", many.len()),
-        };
-        self.run_op(busy, Vec::new(), cx, move || {
-            let failed = ops::delete(&paths, how).err();
+        self.run_op(busy, Vec::new(), window, cx, move || {
+            let (failed, no_bin) = match ops::delete(&paths, how) {
+                Ok(()) => (None, Vec::new()),
+                Err(mut e) => {
+                    let no_bin = std::mem::take(&mut e.no_bin);
+                    ((!e.paths.is_empty()).then_some(e), no_bin)
+                }
+            };
             let still_there = failed.as_ref().map_or(&[][..], |e| &e.paths[..]);
             let binned: Vec<PathBuf> = paths
                 .into_iter()
-                .filter(|p| !still_there.contains(p))
+                .filter(|p| !still_there.contains(p) && !no_bin.contains(p))
                 .collect();
+            let binned_some = !binned.is_empty();
+            let what = match binned.as_slice() {
+                [one] => format!("delete of {}", file_name(one)),
+                many => format!("delete of {} items", many.len()),
+            };
             let last = match how {
+                _ if keep_last => None,
                 ops::Delete::Permanently => Some(Last::Permanent),
-                ops::Delete::ToTrash if binned.is_empty() => None,
+                ops::Delete::ToTrash if !binned_some => None,
                 ops::Delete::ToTrash => Some(Last::Did(Done::Binned(binned), what)),
             };
+            // The cursor waits on what the question is about, so Esc leaves it there.
+            let select = no_bin.first().cloned().or(next);
+            let prompt = (!no_bin.is_empty()).then_some(Prompt::NoBin {
+                paths: no_bin,
+                binned_some,
+            });
             Outcome {
-                select: next,
+                select,
                 error: failed.map(|e| e.to_string()),
                 last,
+                prompt,
                 ..Outcome::default()
             }
         });
@@ -685,6 +720,7 @@ impl Pane {
         &mut self,
         busy: String,
         elsewhere: Vec<PathBuf>,
+        window: &Window,
         cx: &mut Context<Self>,
         op: impl FnOnce() -> Outcome + Send + 'static,
     ) {
@@ -693,9 +729,9 @@ impl Pane {
         self.note = None;
         cx.notify();
         let running = cx.background_executor().spawn(async move { op() });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let outcome = running.await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 let dir = this.dir.clone();
                 let mut changed = elsewhere;
@@ -704,6 +740,10 @@ impl Pane {
                 this.op_error = outcome.error.map(Into::into);
                 if let Some(last) = outcome.last {
                     this.jobs.update(cx, |jobs, _| jobs.remember(last));
+                }
+                if let Some(prompt) = outcome.prompt {
+                    this.prompt = Some(prompt);
+                    this.prompt_focus.focus(window, cx);
                 }
                 cx.emit(Changed(changed));
                 cx.notify();
@@ -821,19 +861,25 @@ impl Pane {
                     return;
                 };
                 self.cancel_field(&CancelField, window, cx);
-                self.run_op("Creating folder...".into(), Vec::new(), cx, move || {
-                    let made = ops::new_folder(&dir, &name);
-                    let last = made.as_ref().ok().map(|(_, made)| {
-                        Last::Did(
-                            Done::MadeFolders(made.clone()),
-                            format!("new folder {name}"),
-                        )
-                    });
-                    Outcome {
-                        last,
-                        ..Outcome::landing(made.map(|(listed, _)| listed), None)
-                    }
-                });
+                self.run_op(
+                    "Creating folder...".into(),
+                    Vec::new(),
+                    window,
+                    cx,
+                    move || {
+                        let made = ops::new_folder(&dir, &name);
+                        let last = made.as_ref().ok().map(|(_, made)| {
+                            Last::Did(
+                                Done::MadeFolders(made.clone()),
+                                format!("new folder {name}"),
+                            )
+                        });
+                        Outcome {
+                            last,
+                            ..Outcome::landing(made.map(|(listed, _)| listed), None)
+                        }
+                    },
+                );
                 return;
             }
             Some((
@@ -868,7 +914,7 @@ impl Pane {
             return;
         };
         self.cancel_field(&CancelField, window, cx);
-        self.run_op("Renaming...".into(), Vec::new(), cx, move || {
+        self.run_op("Renaming...".into(), Vec::new(), window, cx, move || {
             let renamed = ops::rename(&path, &name);
             let last = renamed.as_ref().ok().map(|to| {
                 let what = format!("rename of {} to {name}", file_name(&path));
@@ -1071,15 +1117,23 @@ impl Render for Pane {
                     .child(DataTable::new(&self.table).stripe(true)),
             )
             .child(match &self.prompt {
-                Some(prompt) => div()
-                    .track_focus(&self.prompt_focus)
-                    .key_context(PROMPT)
-                    .px_3()
-                    .py_1()
-                    .text_sm()
-                    .bg(theme.danger.opacity(0.12))
-                    .text_color(theme.danger)
-                    .child(prompt_text(prompt)),
+                Some(prompt) => {
+                    let text = prompt_text(prompt);
+                    div().child(
+                        div()
+                            .id("pane-prompt")
+                            .aria_label(text.clone())
+                            .track_focus(&self.prompt_focus)
+                            .key_context(PROMPT)
+                            .px_3()
+                            .py_1()
+                            .text_sm()
+                            .bg(theme.danger.opacity(0.12))
+                            .text_color(theme.danger)
+                            .child(text)
+                            .test_support(),
+                    )
+                }
                 None => match &self.bar {
                     Some((bar, input)) => {
                         let (label, message, on_clash) = match bar {
@@ -1244,18 +1298,21 @@ fn transfer_message(
 }
 
 fn prompt_text(prompt: &Prompt) -> String {
+    let what = |paths: &[PathBuf]| match paths {
+        [one] => one
+            .file_name()
+            .map_or("1 item".into(), |n| n.to_string_lossy().into_owned()),
+        many => format!("{} items", many.len()),
+    };
     match prompt {
-        Prompt::DeletePermanently(paths) => {
-            let what = match paths.as_slice() {
-                [one] => one
-                    .file_name()
-                    .map_or("1 item".into(), |n| n.to_string_lossy().into_owned()),
-                many => format!("{} items", many.len()),
-            };
-            format!(
-                "Permanently delete {what}? It won't go to the Recycle Bin.   Enter delete · Esc cancel"
-            )
-        }
+        Prompt::DeletePermanently(paths) => format!(
+            "Permanently delete {}? It won't go to the Recycle Bin.   Enter delete · Esc cancel",
+            what(paths)
+        ),
+        Prompt::NoBin { paths, .. } => format!(
+            "{} can't go to the Recycle Bin. Delete for good?   Enter delete · Esc keep",
+            what(paths)
+        ),
     }
 }
 
@@ -1282,6 +1339,7 @@ mod tests {
     }
 
     /// A workspace window whose left pane, focused, is the one under test.
+    /// Both panes' folders are removed when it's dropped.
     struct Ui<'a> {
         cx: &'a mut TestAppContext,
         window: AnyWindowHandle,
@@ -1290,6 +1348,49 @@ mod tests {
         /// The right pane, the default destination of copies and moves.
         other_pane: Entity<Pane>,
         other: PathBuf,
+    }
+
+    impl Drop for Ui<'_> {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+            let _ = fs::remove_dir_all(&self.other);
+        }
+    }
+
+    /// `path`, a local path, as reached through its drive's admin share: a
+    /// network path, which has no Recycle Bin.
+    #[cfg(windows)]
+    fn without_bin(path: &Path) -> PathBuf {
+        let path = path.to_str().unwrap();
+        PathBuf::from(format!(r"\\localhost\{}${}", &path[..1], &path[2..]))
+    }
+
+    /// An empty sparse file of 15 TiB at `path`: bigger than any Recycle Bin
+    /// on a drive up to that size, yet taking no space.
+    #[cfg(windows)]
+    fn huge_file(path: &Path) {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::{System::IO::DeviceIoControl, System::Ioctl::FSCTL_SET_SPARSE};
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut 0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        file.set_len(15 << 40).unwrap();
     }
 
     /// Empties the Recycle Bin of items deleted from one test folder, even when the test fails.
@@ -1448,6 +1549,18 @@ mod tests {
                     window.render_frame(cx);
                     let note = window.try_find("pane-note")?;
                     Some(note.label().unwrap_or_default().to_string())
+                })
+                .unwrap()
+                .unwrap_or_default()
+        }
+
+        /// The question in the pane's bottom bar; empty if there is none.
+        fn prompt(&mut self) -> String {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let prompt = window.try_find("pane-prompt")?;
+                    Some(prompt.label().unwrap_or_default().to_string())
                 })
                 .unwrap()
                 .unwrap_or_default()
@@ -1750,6 +1863,55 @@ mod tests {
         ui.press("shift-delete enter");
         assert!(!ui.exists("dir"));
         assert!(ui.exists("a.txt"));
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn delete_asks_before_deleting_for_good_what_cant_go_to_the_bin(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, without_bin(&sample_dir("del-no-bin")));
+        ui.press("down delete");
+        assert!(ui.exists("a.txt"), "nothing is deleted before confirming");
+        assert_eq!(
+            ui.prompt(),
+            "a.txt can't go to the Recycle Bin. Delete for good?   Enter delete · Esc keep"
+        );
+        ui.press("enter");
+        assert!(!ui.exists("a.txt"));
+        assert_eq!(ui.press("ctrl-z").note(), "Can't undo a permanent delete");
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn escape_keeps_what_cant_go_to_the_bin(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, without_bin(&sample_dir("del-no-bin-keep")));
+        ui.press("down delete");
+        assert!(!ui.prompt().is_empty());
+        let targets = ui.press("escape").targets();
+        assert!(ui.exists("a.txt"));
+        assert_eq!(targets, ["a.txt"], "the cursor stays on it");
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn ctrl_z_brings_back_what_went_to_the_bin_after_the_rest_was_deleted_for_good(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = sample_dir("del-no-bin-mixed");
+        huge_file(&dir.join("big.bin"));
+        let mut ui = Ui::open_in(cx, dir);
+        let _bin = BinCleanup(ui.dir.clone());
+        // Rows: dir, a.txt, b.txt, big.bin.
+        ui.press("down insert down insert delete");
+        assert!(!ui.exists("a.txt"));
+        assert_eq!(
+            ui.prompt(),
+            "big.bin can't go to the Recycle Bin. Delete for good?   Enter delete · Esc keep"
+        );
+        ui.press("enter");
+        assert!(!ui.exists("big.bin"));
+        ui.press("ctrl-z");
+        assert!(ui.exists("a.txt"));
+        assert_eq!(ui.note(), "Undid delete of a.txt");
     }
 
     #[gpui_kit::test]
@@ -2126,6 +2288,31 @@ mod tests {
         assert!(!ui.shows("jobs-strip"), "nothing left to decide");
     }
 
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn an_old_file_that_cant_go_to_the_bin_is_replaced_for_good_after_a_second_o(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open_in(cx, without_bin(&sample_dir("conflict-no-bin")));
+        fs::write(ui.dir.join("a.txt"), "new").unwrap();
+        fs::write(ui.other.join("a.txt"), "old file").unwrap();
+        ui.press("down alt-c enter").press("ctrl-j o");
+        assert_eq!(ui.other_says("a.txt"), "old file");
+        let row = ui.conflict(0).unwrap_or_default();
+        assert!(
+            row.ends_with("(no Recycle Bin: o deletes the old one for good)"),
+            "{row}"
+        );
+        ui.press("o");
+        assert_eq!(ui.other_says("a.txt"), "new");
+        assert_eq!(
+            fs::read_dir(&ui.other).unwrap().count(),
+            1,
+            "no temp file left"
+        );
+        assert!(!ui.shows("jobs-strip"), "nothing left to decide");
+    }
+
     #[gpui_kit::test]
     fn k_keeps_both_with_a_numbered_name(cx: &mut TestAppContext) {
         let mut ui = clash(cx, "conflict-keep");
@@ -2306,6 +2493,30 @@ mod tests {
             note.ends_with("1 changed since, left alone: a.txt"),
             "{note}"
         );
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn ctrl_z_deletes_for_good_a_copy_that_cant_go_to_the_bin(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, without_bin(&sample_dir("undo-copy-no-bin")));
+        ui.press("down alt-c enter").press("ctrl-z");
+        assert!(!ui.other.join("a.txt").exists());
+        assert!(ui.exists("a.txt"), "the original stays");
+        assert!(ui.note().starts_with("Undid copy of a.txt"));
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn ctrl_z_keeps_a_copy_that_cant_go_to_the_bin_once_its_original_is_gone(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open_in(cx, without_bin(&sample_dir("undo-copy-no-bin-orphan")));
+        ui.press("down alt-c enter");
+        fs::remove_file(ui.dir.join("a.txt")).unwrap();
+        ui.press("ctrl-z");
+        assert!(ui.other.join("a.txt").exists(), "it's the only one left");
+        let note = ui.note();
+        assert!(note.ends_with("left alone: a.txt"), "{note}");
     }
 
     #[gpui_kit::test]

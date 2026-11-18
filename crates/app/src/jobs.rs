@@ -114,6 +114,9 @@ struct Job {
     sources: Vec<PathBuf>,
     dests: Vec<PathBuf>,
     on_clash: Clash,
+    /// Whether an item being replaced that can't go to the Recycle Bin is
+    /// deleted for good; the user agreed to that for the job's items.
+    for_good: bool,
     /// For a job that undoes an operation: what the operation did, and the
     /// operation in words. Such a job does only that.
     undo: Option<(Done, String)>,
@@ -282,14 +285,15 @@ impl Jobs {
         let job = &mut self.list[ix];
         job.state = State::Running;
         let (sources, dests, how) = (job.sources.clone(), job.dests.clone(), job.how);
-        let (on_clash, within) = (job.on_clash, job.within.clone());
+        let (on_clash, for_good, within) = (job.on_clash, job.for_good, job.within.clone());
         let undoing = job.undo.as_ref().map(|(done, _)| done.clone());
         let progress = job.progress.clone();
         let running = cx.background_executor().spawn(async move {
             let report = match &undoing {
                 Some(done) => undo::undo(done, &progress),
                 None => {
-                    let report = transfer::run(&sources, &dests, how, on_clash, &progress);
+                    let report =
+                        transfer::run(&sources, &dests, how, on_clash, for_good, &progress);
                     if how == Transfer::Move {
                         for source in &report.finished {
                             transfer::remove_empty_parents(source, &within);
@@ -502,7 +506,9 @@ impl Jobs {
 
     /// Settles the conflict under the cursor, or with `all` every conflict of
     /// the selected job, the way `clash` says, as a new job; skipping just
-    /// drops them from the list. A job with nothing left to show goes away.
+    /// drops them from the list. Replacing a conflict whose existing item
+    /// can't go to the Recycle Bin deletes that item for good, in a job of
+    /// its own. A job with nothing left to show goes away.
     fn resolve(&mut self, clash: Clash, all: bool, cx: &mut Context<Self>) {
         let ix = self.selected;
         let Some(Job {
@@ -528,9 +534,18 @@ impl Jobs {
         if settled {
             self.remove(ix);
         }
-        if clash != Clash::Skip && !picked.is_empty() {
-            let (sources, dests) = picked.into_iter().map(|c| (c.source, c.dest)).unzip();
-            self.queue(Job::new(how, sources, dests, clash, origin, within), cx);
+        if clash != Clash::Skip {
+            let (no_bin, binnable): (Vec<Conflict>, Vec<Conflict>) =
+                picked.into_iter().partition(|c| c.no_bin);
+            for (picked, for_good) in [(binnable, false), (no_bin, true)] {
+                if picked.is_empty() {
+                    continue;
+                }
+                let (sources, dests) = picked.into_iter().map(|c| (c.source, c.dest)).unzip();
+                let mut job = Job::new(how, sources, dests, clash, origin.clone(), within.clone());
+                job.for_good = for_good;
+                self.queue(job, cx);
+            }
         }
         cx.notify();
     }
@@ -773,11 +788,18 @@ impl Jobs {
                         .child(div().w(px(64.)).flex().justify_end().child(size))
                         .child(date)
                 };
+                let no_bin = c
+                    .no_bin
+                    .then_some("no Recycle Bin: o deletes the old one for good");
                 h_flex()
                     .id(("conflict", i))
                     .aria_label(format!(
-                        "{name}: new {} {}, existing {} {}",
-                        new.0, new.1, existing.0, existing.1
+                        "{name}: new {} {}, existing {} {}{}",
+                        new.0,
+                        new.1,
+                        existing.0,
+                        existing.1,
+                        no_bin.map_or(String::new(), |tag| format!(" ({tag})"))
                     ))
                     .w_full()
                     .h(px(CONFLICT_ROW))
@@ -796,6 +818,9 @@ impl Jobs {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .child(name),
+                    )
+                    .children(
+                        no_bin.map(|tag| div().flex_none().text_color(theme.warning).child(tag)),
                     )
                     .child(side(new))
                     .child(side(existing))
@@ -920,6 +945,7 @@ impl Job {
             sources,
             dests,
             on_clash,
+            for_good: false,
             undo: None,
             within,
             disks,

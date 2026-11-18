@@ -2,7 +2,8 @@
 //! merged into, item by item; any other item whose destination already exists
 //! is settled by the transfer's [`Clash`] policy. Replacing never loses the old
 //! item: the new one lands under a temporary name first, then the old one goes
-//! to the Recycle Bin and the new one takes its name.
+//! to the Recycle Bin and the new one takes its name. An old item that can't go
+//! to the bin is deleted for good only once the user agreed to that for it.
 
 use std::{
     fmt, fs, io,
@@ -15,7 +16,10 @@ use std::{
     time::Duration,
 };
 
-use crate::ops::{invalid_name, remove};
+use crate::{
+    ops::{invalid_name, remove},
+    recycle::{self, NotBinned},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {
@@ -48,6 +52,9 @@ pub struct Conflict {
     pub new: fs::Metadata,
     /// The existing item's metadata when the clash was found.
     pub existing: fs::Metadata,
+    /// Whether replacing it was tried and it can't go to the Recycle Bin, so
+    /// replacing it deletes it for good.
+    pub no_bin: bool,
 }
 
 /// An item a transfer put in place, and where it came from.
@@ -94,7 +101,8 @@ impl Progress {
 pub struct Report {
     /// Sources transferred with everything in them.
     pub finished: Vec<PathBuf>,
-    /// Items left for the user to decide on, under [`Clash::Ask`].
+    /// Items left for the user to decide on: under [`Clash::Ask`], and items
+    /// to be replaced whose existing item can't go to the Recycle Bin.
     pub conflicts: Vec<Conflict>,
     /// Items that failed, with the reason the OS gave.
     pub failed: Vec<(PathBuf, String)>,
@@ -214,16 +222,20 @@ fn resolve(dir: &Path) -> PathBuf {
 ///
 /// A move within one drive renames; across drives each file is copied, its
 /// size checked against the original, and only then is the original deleted.
+/// An item being replaced that can't go to the Recycle Bin is deleted for good
+/// with `for_good`, and left as a conflict marked [`Conflict::no_bin`] without.
 pub fn run(
     sources: &[PathBuf],
     dests: &[PathBuf],
     how: Transfer,
     on_clash: Clash,
+    for_good: bool,
     progress: &Progress,
 ) -> Report {
     let mut copier = Copier {
         how,
         on_clash,
+        for_good,
         progress,
         done: 0,
         skipped: 0,
@@ -271,6 +283,7 @@ pub fn run(
 struct Copier<'a> {
     how: Transfer,
     on_clash: Clash,
+    for_good: bool,
     progress: &'a Progress,
     /// Bytes of the files finished so far.
     done: u64,
@@ -317,15 +330,7 @@ impl Copier<'_> {
     fn clash(&mut self, src: &Path, dst: &Path) -> bool {
         match self.on_clash {
             Clash::Ask => {
-                match (src.symlink_metadata(), dst.symlink_metadata()) {
-                    (Ok(new), Ok(existing)) => self.report.conflicts.push(Conflict {
-                        source: src.to_path_buf(),
-                        dest: dst.to_path_buf(),
-                        new,
-                        existing,
-                    }),
-                    (Err(e), _) | (_, Err(e)) => self.fail(src, e.to_string()),
-                }
+                self.conflict(src, dst, false);
                 false
             }
             Clash::OverwriteOlder if !newer(src, dst) => {
@@ -347,10 +352,26 @@ impl Copier<'_> {
         }
     }
 
+    /// Leaves `src` for the user to decide on.
+    fn conflict(&mut self, src: &Path, dst: &Path, no_bin: bool) {
+        match (src.symlink_metadata(), dst.symlink_metadata()) {
+            (Ok(new), Ok(existing)) => self.report.conflicts.push(Conflict {
+                source: src.to_path_buf(),
+                dest: dst.to_path_buf(),
+                new,
+                existing,
+                no_bin,
+            }),
+            (Err(e), _) | (_, Err(e)) => self.fail(src, e.to_string()),
+        }
+    }
+
     /// Puts `src` in place of the existing `dst`: `src` lands under a
-    /// temporary name next to `dst`, then `dst` goes to the Recycle Bin and
-    /// `src` takes its name. A copy that fails or is cancelled, or a `dst`
-    /// that can't go to the bin, leaves `dst` as it was.
+    /// temporary name next to `dst`, then `dst` goes to the Recycle Bin, or
+    /// is deleted for good where it can't go there and `for_good` allows it,
+    /// and `src` takes its name. A copy that fails or is cancelled, or a `dst`
+    /// that stays, leaves `dst` as it was; one that can't go to the bin
+    /// without `for_good` makes `src` a conflict.
     fn replace(&mut self, src: &Path, dst: &Path) {
         let temp = format!("{}.spud-tmp", name(dst));
         let temp = free_name(&dst.with_file_name(temp), is_dir(src));
@@ -366,16 +387,35 @@ impl Copier<'_> {
                 return;
             }
         }
-        if let Err(e) = trash::delete(dst) {
+        let put_back = || {
             let _ = if renamed {
                 os::rename_no_replace(&temp, src)
             } else {
                 remove(&temp)
             };
-            return self.fail(
-                src,
-                format!("can't put the old one in the Recycle Bin: {e}"),
-            );
+        };
+        let refused = recycle::to_bin(&[dst.to_path_buf()])
+            .pop()
+            .map(|(_, why)| why);
+        match &refused {
+            None => {}
+            Some(NotBinned::CantGo) if self.for_good => {
+                if let Err(e) = remove(dst) {
+                    put_back();
+                    return self.fail(src, format!("can't delete the old one: {e}"));
+                }
+            }
+            Some(NotBinned::CantGo) => {
+                put_back();
+                return self.conflict(src, dst, true);
+            }
+            Some(NotBinned::Failed(e)) => {
+                put_back();
+                return self.fail(
+                    src,
+                    format!("can't put the old one in the Recycle Bin: {e}"),
+                );
+            }
         }
         if let Err(e) = os::rename_no_replace(&temp, dst) {
             return self.fail(src, format!("{e}; the new one is at {}", temp.display()));
@@ -388,7 +428,7 @@ impl Copier<'_> {
                 return self.fail(src, e.to_string());
             }
         }
-        self.place(src, dst, true);
+        self.place(src, dst, refused.is_none());
     }
 
     /// Waits while paused; false, noting the interruption, once cancelled.
@@ -812,6 +852,7 @@ mod tests {
             &dests,
             Transfer::Copy,
             Clash::KeepBoth,
+            false,
             &Progress::default(),
         );
         assert_eq!(report.finished.len(), 2, "{report:?}");
@@ -820,6 +861,7 @@ mod tests {
             to.join("pics.v2 (2)").is_dir(),
             "a folder is numbered after its whole name"
         );
+        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     #[cfg(windows)]
@@ -833,7 +875,7 @@ mod tests {
         fs::write(pics.join("b.jpg"), "new").unwrap();
         fs::write(to.join("pics"), "old").unwrap();
         // Held open with no sharing, b.jpg can't be read, so the copy fails part way.
-        let _locked = fs::OpenOptions::new()
+        let locked = fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
             .open(pics.join("b.jpg"))
@@ -843,11 +885,14 @@ mod tests {
             &[to.join("pics")],
             Transfer::Copy,
             Clash::Overwrite,
+            false,
             &Progress::default(),
         );
         assert_eq!(report.failed.len(), 1, "{report:?}");
         assert_eq!(fs::read_to_string(to.join("pics")).unwrap(), "old");
         assert_eq!(fs::read_dir(&to).unwrap().count(), 1, "no temp copy left");
+        drop(locked);
+        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     #[test]
