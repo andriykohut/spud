@@ -867,7 +867,9 @@ impl Jobs {
         let failing = self
             .list
             .iter()
-            .filter(|j| matches!(&j.state, State::Finished(r) if !r.failed.is_empty()))
+            .filter(|j| {
+                matches!(&j.state, State::Finished(r) if !r.failed.is_empty() || !r.details_lost.is_empty())
+            })
             .count();
         if failing > 0 {
             let with = if active > 0 {

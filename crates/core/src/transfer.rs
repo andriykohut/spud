@@ -21,7 +21,6 @@ use crate::{
     recycle::{self, BIN, NotBinned},
 };
 
-#[cfg(target_os = "macos")]
 pub(crate) use os::rename_no_replace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +108,11 @@ pub struct Report {
     pub conflicts: Vec<Conflict>,
     /// Items that failed, with the reason the OS gave.
     pub failed: Vec<(PathBuf, String)>,
+    /// Items copied whole whose copy didn't keep all of the original's
+    /// details, with what it lost and why, such as `its dates weren't kept
+    /// (Permission denied)`. What the destination can't store at all, such as
+    /// permissions on FAT, isn't counted.
+    pub details_lost: Vec<(PathBuf, String)>,
     /// Whether it stopped early because it was cancelled.
     pub cancelled: bool,
     /// What it put in place, outermost items only: a folder it created
@@ -121,9 +125,9 @@ pub struct Report {
 }
 
 impl Report {
-    /// Whether anything is left to decide on or failed.
+    /// Whether anything is left to decide on, failed, or lost details.
     pub fn has_problems(&self) -> bool {
-        !self.conflicts.is_empty() || !self.failed.is_empty()
+        !self.conflicts.is_empty() || !self.failed.is_empty() || !self.details_lost.is_empty()
     }
 }
 
@@ -141,6 +145,15 @@ impl fmt::Display for Report {
                 self.failed.len(),
                 name(path)
             ));
+        }
+        match self.details_lost.as_slice() {
+            [] => {}
+            [(path, what)] => parts.push(format!("{} copied, but {what}", name(path))),
+            [(path, what), ..] => parts.push(format!(
+                "{} copied without everything kept, {}: {what}",
+                self.details_lost.len(),
+                name(path)
+            )),
         }
         f.write_str(&parts.join(" · "))
     }
@@ -506,6 +519,10 @@ impl Copier<'_> {
                 }
                 Err(e) => return self.fail(src, e.to_string()),
             }
+            // Once its contents are in, as adding them changes a folder's dates.
+            if new && let Some(what) = os::keep_folder(src, dst) {
+                self.report.details_lost.push((src.to_path_buf(), what));
+            }
             if self.how == Transfer::Move {
                 // Anything skipped or not reached inside keeps the folder.
                 let _ = fs::remove_dir(src);
@@ -516,9 +533,13 @@ impl Copier<'_> {
             *current = name(src);
         }
         match os::copy_file(src, dst, self.progress, self.done) {
-            Ok(()) if self.how == Transfer::Move => {
-                let whole = dst.symlink_metadata().is_ok_and(|m| m.len() == meta.len());
-                if !whole {
+            Ok(lost) => {
+                if let Some(what) = lost {
+                    self.report.details_lost.push((src.to_path_buf(), what));
+                }
+                if self.how == Transfer::Copy {
+                    self.place(src, dst, false);
+                } else if !dst.symlink_metadata().is_ok_and(|m| m.len() == meta.len()) {
                     self.fail(src, "the copy came out a different size".into());
                 } else if let Err(e) = remove(src) {
                     self.fail(src, e.to_string());
@@ -526,7 +547,6 @@ impl Copier<'_> {
                     self.place(src, dst, false);
                 }
             }
-            Ok(()) => self.place(src, dst, false),
             // Something took the name since the check above.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if self.clash(src, dst) {
@@ -673,7 +693,13 @@ mod os {
     /// Copies one file, or a link as a link, keeping its attributes and
     /// timestamps; fails with `AlreadyExists` rather than replace `dst`.
     /// Progress counts on from `base` bytes, and a pause holds it mid-file.
-    pub fn copy_file(src: &Path, dst: &Path, progress: &Progress, base: u64) -> io::Result<()> {
+    /// Never reports lost details: Windows keeps them or fails the copy.
+    pub fn copy_file(
+        src: &Path,
+        dst: &Path,
+        progress: &Progress,
+        base: u64,
+    ) -> io::Result<Option<String>> {
         let tracker = Tracker { progress, base };
         result(unsafe {
             CopyFileExW(
@@ -685,6 +711,12 @@ mod os {
                 COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK,
             )
         })
+        .map(|()| None)
+    }
+
+    /// Keeps nothing of a copied folder's own details, as Explorer doesn't.
+    pub fn keep_folder(_: &Path, _: &Path) -> Option<String> {
+        None
     }
 
     pub fn disks(path: &Path) -> Vec<String> {
@@ -782,43 +814,349 @@ mod os {
     }
 }
 
+/// Linux and macOS. A copy keeps what other file managers there keep: the
+/// dates, the permissions (not the set-user/group-ID bits, as the copy
+/// belongs to whoever makes it) and the extended attributes, all of them on
+/// macOS and the user's own (`user.*`) on Linux; on macOS also the access list
+/// and the creation date. Never the owner, which only root may set.
 #[cfg(unix)]
 mod os {
-    use std::{fs, io, path::Path};
+    use std::{
+        fs::{self, File, FileTimes, Permissions},
+        io::{self, Read, Write},
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        path::Path,
+        sync::atomic::Ordering::Relaxed,
+    };
+
+    use rustix::{
+        fs::{CWD, RenameFlags},
+        io::Errno,
+    };
 
     use super::Progress;
+    use crate::ops::same_item;
 
-    // shortcut: the existence checks and the operations aren't atomic, so an item created in
-    // between gets replaced; use renameat2(RENAME_NOREPLACE) and O_EXCL copies if that bites.
+    /// How much a copy moves between looks at pause, cancel and progress.
+    const CHUNK: usize = 4 << 20;
 
     /// Renames within one drive; fails rather than replace `dst`, and with
     /// `CrossesDevices` rather than copy to another drive.
     pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
-        if dst.symlink_metadata().is_ok() {
-            return Err(io::ErrorKind::AlreadyExists.into());
+        match rustix::fs::renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(()),
+            // `dst` is `src` with its name in another case, on a drive that ignores case.
+            Err(Errno::EXIST) if same_item(src, dst) => fs::rename(src, dst),
+            // shortcut: a drive without no-replace renames (some network shares) gets a check and
+            // then a rename, which replaces an item created in between; fine without concurrent writers.
+            Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
+                if dst.symlink_metadata().is_ok() {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                fs::rename(src, dst)
+            }
+            Err(e) => Err(e.into()),
         }
-        fs::rename(src, dst)
     }
 
     /// Copies one file, or a link as a link; fails with `AlreadyExists`
-    /// rather than replace `dst`. Progress, pause and cancel act a whole file at a time.
-    pub fn copy_file(src: &Path, dst: &Path, _: &Progress, _: u64) -> io::Result<()> {
-        if dst.symlink_metadata().is_ok() {
-            return Err(io::ErrorKind::AlreadyExists.into());
+    /// rather than replace `dst`. A drive that can clones the file at once;
+    /// otherwise it goes a chunk at a time, progress counting on from `base`
+    /// bytes, a pause holding it mid-file and a cancel removing the part
+    /// copied. `Some` says what of the original's details the copy didn't keep.
+    pub fn copy_file(
+        src: &Path,
+        dst: &Path,
+        progress: &Progress,
+        base: u64,
+    ) -> io::Result<Option<String>> {
+        let meta = src.symlink_metadata()?;
+        if meta.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
+            return Ok(None);
         }
-        if src.symlink_metadata()?.is_symlink() {
-            return std::os::unix::fs::symlink(fs::read_link(src)?, dst);
+        let from = File::open(src)?;
+        let (to, cloned) = create(&from, dst)?;
+        if !cloned && let Err(e) = copy_data(&from, &to, progress, base) {
+            drop(to);
+            let _ = fs::remove_file(dst);
+            return Err(e);
         }
-        fs::copy(src, dst).map(drop)
+        Ok(keep(&from, &to, &meta))
     }
 
+    /// Gives the copied folder `dst` what a copy keeps of the original `src`;
+    /// `Some` says what it didn't keep.
+    pub fn keep_folder(src: &Path, dst: &Path) -> Option<String> {
+        let (Ok(from), Ok(to), Ok(meta)) = (File::open(src), File::open(dst), src.metadata())
+        else {
+            return None;
+        };
+        keep(&from, &to, &meta)
+    }
+
+    /// Creates `dst` as a clone of `from` where the drive can, or else empty;
+    /// true for a clone. Fails with `AlreadyExists` if `dst` exists.
+    #[cfg(target_os = "linux")]
+    fn create(from: &File, dst: &Path) -> io::Result<(File, bool)> {
+        let to = File::create_new(dst)?;
+        let cloned = rustix::fs::ioctl_ficlone(&to, from).is_ok();
+        Ok((to, cloned))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create(from: &File, dst: &Path) -> io::Result<(File, bool)> {
+        match rustix::fs::fclonefileat(from, CWD, dst, rustix::fs::CloneFlags::empty()) {
+            Ok(()) => Ok((File::options().write(true).open(dst)?, true)),
+            Err(Errno::EXIST) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(_) => Ok((File::create_new(dst)?, false)),
+        }
+    }
+
+    /// Copies `from` into the empty `to` a chunk at a time, storing the bytes
+    /// done, counted on from `base`, in `progress`; waits between chunks while
+    /// paused and fails with `Interrupted` once cancelled.
+    fn copy_data(from: &File, to: &File, progress: &Progress, base: u64) -> io::Result<()> {
+        let mut buf = Vec::new();
+        let mut done = 0;
+        loop {
+            let n = chunk(from, to, &mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            done += n as u64;
+            progress.done.store(base + done, Relaxed);
+            if !progress.proceed() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
+    }
+
+    /// Copies the next chunk of `from` to `to` inside the kernel, which a
+    /// network share can do on the server; 0 at the end.
+    #[cfg(target_os = "linux")]
+    fn chunk(from: &File, to: &File, buf: &mut Vec<u8>) -> io::Result<usize> {
+        match rustix::fs::copy_file_range(from, None, to, None, CHUNK) {
+            Ok(n) => Ok(n),
+            // Not between these drives, as with older kernels and some file systems.
+            Err(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+                read_write(from, to, buf)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn chunk(from: &File, to: &File, buf: &mut Vec<u8>) -> io::Result<usize> {
+        read_write(from, to, buf)
+    }
+
+    /// Reads the next chunk of `from` into `buf` and writes it to `to`; 0 at the end.
+    fn read_write(mut from: &File, mut to: &File, buf: &mut Vec<u8>) -> io::Result<usize> {
+        buf.resize(CHUNK, 0);
+        let n = loop {
+            match from.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                read => break read?,
+            }
+        };
+        to.write_all(&buf[..n])?;
+        Ok(n)
+    }
+
+    /// Gives the copy `to` what a copy keeps of the original `from` (see the
+    /// module); `Some` names the first thing that didn't stick, and why.
+    fn keep(from: &File, to: &File, meta: &fs::Metadata) -> Option<String> {
+        let mut times = FileTimes::new();
+        if let Ok(t) = meta.accessed() {
+            times = times.set_accessed(t);
+        }
+        if let Ok(t) = meta.modified() {
+            times = times.set_modified(t);
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(t) = meta.created() {
+            times = std::os::macos::fs::FileTimesExt::set_created(times, t);
+        }
+        let mode = Permissions::from_mode(meta.mode() & 0o1777);
+        [
+            ("its extended attributes weren't kept", xattrs(from, to)),
+            #[cfg(target_os = "macos")]
+            (
+                "its access list wasn't kept",
+                fcopyfile(from, to, libc::COPYFILE_ACL),
+            ),
+            ("its permissions weren't kept", to.set_permissions(mode)),
+            // Last, so that nothing set after it changes the dates again.
+            ("its dates weren't kept", to.set_times(times)),
+        ]
+        .into_iter()
+        .find_map(|(what, kept)| match kept {
+            Err(e) if !unstorable(&e) => Some(format!("{what} ({e})")),
+            _ => None,
+        })
+    }
+
+    /// Whether `e` means the drive can't store that at all. On a copy this
+    /// process just made, and so owns, `EPERM` comes from the drive, as FAT
+    /// answers a change of permissions.
+    fn unstorable(e: &io::Error) -> bool {
+        Errno::from_io_error(e)
+            .is_some_and(|e| [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::PERM].contains(&e))
+    }
+
+    /// Copies the user's own (`user.*`) extended attributes, as Linux file managers do.
+    #[cfg(target_os = "linux")]
+    fn xattrs(from: &File, to: &File) -> io::Result<()> {
+        use rustix::fs::{
+            XattrFlags, fgetxattr, fgetxattr_query, flistxattr, flistxattr_query, fsetxattr,
+        };
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let mut names = vec![0; flistxattr_query(from)?];
+        let len = if names.is_empty() {
+            0
+        } else {
+            flistxattr(from, &mut names[..])?
+        };
+        for name in names[..len].split(|&b| b == 0) {
+            if !name.starts_with(b"user.") {
+                continue;
+            }
+            let name = OsStr::from_bytes(name);
+            let mut value = vec![0; fgetxattr_query(from, name)?];
+            let len = if value.is_empty() {
+                0
+            } else {
+                fgetxattr(from, name, &mut value[..])?
+            };
+            fsetxattr(to, name, &value[..len], XattrFlags::empty())?;
+        }
+        Ok(())
+    }
+
+    /// Copies all the extended attributes, Finder's tags, comments and
+    /// resource forks among them.
+    #[cfg(target_os = "macos")]
+    fn xattrs(from: &File, to: &File) -> io::Result<()> {
+        fcopyfile(from, to, libc::COPYFILE_XATTR)
+    }
+
+    /// Copies what `what` names of `from`'s metadata to `to`.
+    #[cfg(target_os = "macos")]
+    fn fcopyfile(from: &File, to: &File, what: libc::copyfile_flags_t) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: both descriptors stay open for the call, and a null state is allowed.
+        let done = unsafe {
+            libc::fcopyfile(from.as_raw_fd(), to.as_raw_fd(), std::ptr::null_mut(), what)
+        };
+        if done == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// The physical disks under the drive `path` is on, named as /sys/block
+    /// does: a partition counts as its disk, an LVM or RAID volume as the
+    /// disks under it. A drive with no disk (a network share, tmpfs) is a disk
+    /// of its own.
+    #[cfg(target_os = "linux")]
     pub fn disks(path: &Path) -> Vec<String> {
-        use std::os::unix::fs::MetadataExt;
-        // shortcut: tells partitions apart, not physical disks; find the parent block device in
-        // /sys/dev/block when two partitions of one disk thrash.
-        let dev = path.ancestors().find_map(|a| a.metadata().ok());
-        dev.map(|m| vec![format!("dev {}", m.dev())])
+        use rustix::fs::{major, minor};
+        let Some(dev) = path
+            .ancestors()
+            .find_map(|a| a.metadata().ok())
+            .map(|m| m.dev())
+        else {
+            return Vec::new();
+        };
+        // btrfs gives its files a device of no disk; its mount names the real one.
+        let block = if major(dev) != 0 {
+            Some(dev)
+        } else {
+            mounted_from(dev)
+        };
+        let disks = block.map_or_else(Vec::new, |b| {
+            let mut disks = under(&format!("/sys/dev/block/{}:{}", major(b), minor(b)));
+            disks.sort();
+            disks.dedup();
+            disks
+        });
+        if disks.is_empty() {
+            vec![format!("dev {}:{}", major(dev), minor(dev))]
+        } else {
+            disks
+        }
+    }
+
+    /// The block device a mount of the device numbered `dev` comes from, as
+    /// /proc/self/mountinfo lists it.
+    #[cfg(target_os = "linux")]
+    fn mounted_from(dev: u64) -> Option<u64> {
+        use rustix::fs::{major, minor};
+        let numbers = format!("{}:{}", major(dev), minor(dev));
+        let info = fs::read_to_string("/proc/self/mountinfo").ok()?;
+        let line = info
+            .lines()
+            .find(|line| line.split(' ').nth(2) == Some(numbers.as_str()))?;
+        // After the optional fields: "-", the file system type, then the source.
+        let source = line.split(" - ").nth(1)?.split(' ').nth(1)?;
+        if !source.starts_with("/dev/") {
+            return None;
+        }
+        Some(fs::metadata(source).ok()?.rdev())
+    }
+
+    /// The disks under the block device at `sys`, a /sys/block or
+    /// /sys/dev/block entry: itself, the disk of a partition, or the disks
+    /// under a device-mapper or RAID device.
+    #[cfg(target_os = "linux")]
+    fn under(sys: &str) -> Vec<String> {
+        let Ok(dir) = fs::canonicalize(sys) else {
+            return Vec::new();
+        };
+        let slaves: Vec<String> = fs::read_dir(dir.join("slaves"))
+            .into_iter()
+            .flatten()
+            .filter_map(|e| Some(e.ok()?.path().to_str()?.to_owned()))
+            .collect();
+        if !slaves.is_empty() {
+            return slaves.iter().flat_map(|s| under(s)).collect();
+        }
+        let disk = if dir.join("partition").exists() {
+            dir.parent()
+        } else {
+            Some(dir.as_path())
+        };
+        disk.and_then(Path::file_name)
+            .map(|n| vec![n.to_string_lossy().into_owned()])
             .unwrap_or_default()
+    }
+
+    /// The disk the volume `path` is on, `diskN`, which all the APFS volumes
+    /// of one container share; a network share or disk image is a disk of its own.
+    #[cfg(target_os = "macos")]
+    pub fn disks(path: &Path) -> Vec<String> {
+        // shortcut: two APFS containers on one physical disk count as two disks; ask IOKit for the
+        // physical store if that makes jobs on one disk run side by side.
+        let Some(stat) = path.ancestors().find_map(|a| rustix::fs::statfs(a).ok()) else {
+            return Vec::new();
+        };
+        let from: Vec<u8> = stat
+            .f_mntfromname
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        let from = String::from_utf8_lossy(&from);
+        let disk = match from.strip_prefix("/dev/disk") {
+            Some(rest) => {
+                let number: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                format!("disk{number}")
+            }
+            None => from.into_owned(),
+        };
+        vec![disk]
     }
 }
 
@@ -893,6 +1231,157 @@ mod tests {
         assert_eq!(fs::read_dir(&to).unwrap().count(), 1, "no temp copy left");
         drop(locked);
         fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    /// Copies `sources` from `from` into `to` with nothing in the way.
+    fn copy_into(from: &Path, to: &Path, names: &[&str]) -> Report {
+        let sources: Vec<PathBuf> = names.iter().map(|n| from.join(n)).collect();
+        let dests: Vec<PathBuf> = names.iter().map(|n| to.join(n)).collect();
+        run(
+            &sources,
+            &dests,
+            Transfer::Copy,
+            Clash::Ask,
+            false,
+            &Progress::default(),
+        )
+    }
+
+    /// 2001-09-09, a date no file gets by being written now.
+    fn long_ago() -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+    }
+
+    fn modified(path: &Path) -> std::time::SystemTime {
+        path.metadata().unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn a_copy_keeps_the_modified_date() {
+        let (from, to) = scratch("keep-date");
+        fs::write(from.join("a.txt"), "x").unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .open(from.join("a.txt"))
+            .unwrap();
+        file.set_modified(long_ago()).unwrap();
+        drop(file);
+        let report = copy_into(&from, &to, &["a.txt"]);
+        assert!(!report.has_problems(), "{report:?}");
+        assert_eq!(modified(&to.join("a.txt")), long_ago());
+        fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_keeps_permissions_extended_attributes_and_folder_dates() {
+        use std::os::unix::fs::PermissionsExt;
+        let (from, to) = scratch("keep-details");
+        let dir = from.join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "x").unwrap();
+        fs::set_permissions(dir.join("a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+        rustix::fs::setxattr(
+            dir.join("a.txt"),
+            "user.spud",
+            b"tag",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        fs::File::open(&dir)
+            .unwrap()
+            .set_modified(long_ago())
+            .unwrap();
+        let report = copy_into(&from, &to, &["dir"]);
+        assert!(!report.has_problems(), "{report:?}");
+        let copy = to.join("dir").join("a.txt");
+        assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        let mut tag = [0; 3];
+        rustix::fs::getxattr(&copy, "user.spud", &mut tag[..]).unwrap();
+        assert_eq!(&tag, b"tag");
+        assert_eq!(
+            modified(&to.join("dir")),
+            long_ago(),
+            "set after its contents"
+        );
+        fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    // macOS clones a file copied within one volume at once, so there is no middle to pause in.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_pause_holds_a_copy_mid_file_and_a_cancel_removes_the_part_copied() {
+        use std::sync::Arc;
+        let (from, to) = scratch("pause");
+        let size = 256 << 20;
+        // Sparse where the drive allows; the cancel comes long before the end.
+        fs::File::create(from.join("big.bin"))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let progress = Arc::new(Progress::default());
+        let copy = {
+            let (from, to, progress) = (from.clone(), to.clone(), progress.clone());
+            thread::spawn(move || {
+                run(
+                    &[from.join("big.bin")],
+                    &[to.join("big.bin")],
+                    Transfer::Copy,
+                    Clash::Ask,
+                    false,
+                    &progress,
+                )
+            })
+        };
+        let start = std::time::Instant::now();
+        while progress.done.load(Relaxed) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "no progress");
+            thread::yield_now();
+        }
+        progress.paused.store(true, Relaxed);
+        thread::sleep(Duration::from_millis(200));
+        let held = progress.done.load(Relaxed);
+        thread::sleep(Duration::from_millis(200));
+        assert!(held < size, "it paused before the end");
+        assert_eq!(
+            progress.done.load(Relaxed),
+            held,
+            "nothing moves while paused"
+        );
+        assert!(
+            to.join("big.bin").exists(),
+            "the part copied stays while paused"
+        );
+        progress.cancelled.store(true, Relaxed);
+        let report = copy.join().unwrap();
+        assert!(report.cancelled);
+        assert!(
+            !to.join("big.bin").exists(),
+            "a cancel removes the part copied"
+        );
+        fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disks_are_whole_disks_the_system_lists() {
+        let home = std::env::home_dir().unwrap();
+        for disk in disks(&home).iter().chain(&disks(&std::env::temp_dir())) {
+            assert!(
+                disk.starts_with("dev ") || Path::new("/sys/block").join(disk).exists(),
+                "{disk}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disks_are_whole_disks_the_system_lists() {
+        let home = std::env::home_dir().unwrap();
+        for disk in disks(&home) {
+            assert!(disk.starts_with("disk"), "{disk}");
+            assert!(Path::new("/dev").join(&disk).exists(), "{disk}");
+        }
     }
 
     #[test]

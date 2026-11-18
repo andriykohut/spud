@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::recycle::{self, NotBinned};
+use crate::{
+    recycle::{self, NotBinned},
+    transfer::rename_no_replace,
+};
 
 /// Where a delete sends files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,9 +101,7 @@ pub fn rename(path: &Path, name: &str) -> io::Result<PathBuf> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
     }
     let target = path.with_file_name(name);
-    // shortcut: an item created between the check and the rename gets replaced; switch to
-    // MoveFileExW without MOVEFILE_REPLACE_EXISTING / renameat2(RENAME_NOREPLACE) if that bites.
-    std::fs::rename(path, &target)?;
+    rename_no_replace(path, &target)?;
     Ok(target)
 }
 
@@ -189,7 +190,7 @@ pub(crate) fn invalid_name(name: &str) -> Option<String> {
 /// Whether `a` and `b` are one item, such as two spellings of a name on a
 /// case-insensitive file system. Links are compared themselves, not followed.
 #[cfg(unix)]
-fn same_item(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_item(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (a.symlink_metadata(), b.symlink_metadata()) {
         (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
