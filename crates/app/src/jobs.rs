@@ -68,7 +68,7 @@ const CONFLICT_SIDE: f32 = 190.;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-j", ToggleJobs, Some(crate::workspace::CONTEXT)),
+        KeyBinding::new(secondary!("j"), ToggleJobs, Some(crate::workspace::CONTEXT)),
         KeyBinding::new("up", PreviousJob, Some(CONTEXT)),
         KeyBinding::new("down", NextJob, Some(CONTEXT)),
         KeyBinding::new("space", PauseJob, Some(CONTEXT)),
@@ -86,6 +86,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", StayOpen, Some(QUIT)),
         KeyBinding::new("tab", NoAction, Some(QUIT)),
     ]);
+    if cfg!(target_os = "macos") {
+        // The Mac's key for Del in the file list, bound after it so that the palette shows it.
+        cx.bind_keys([KeyBinding::new("cmd-backspace", CancelJob, Some(CONTEXT))]);
+    }
 }
 
 /// A job ended. `finished` are the sources from `origin`'s folder that made

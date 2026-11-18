@@ -78,7 +78,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-down", MarkDown, Some(LIST)),
         KeyBinding::new("shift-home", MarkToStart, Some(LIST)),
         KeyBinding::new("shift-end", MarkToEnd, Some(LIST)),
-        KeyBinding::new("ctrl-a", MarkAll, Some(LIST)),
+        KeyBinding::new(secondary!("a"), MarkAll, Some(LIST)),
         KeyBinding::new("*", InvertMarks, Some(LIST)),
         KeyBinding::new("escape", ClearMarks, Some(LIST)),
         KeyBinding::new("delete", Delete, Some(LIST)),
@@ -88,7 +88,7 @@ pub fn bind_keys(cx: &mut App) {
         // While a prompt is open, Tab must not move focus to the other pane and leave it dangling.
         KeyBinding::new("tab", NoAction, Some(PROMPT)),
         KeyBinding::new("f2", Rename, Some(LIST)),
-        KeyBinding::new("ctrl-shift-n", NewFolder, Some(LIST)),
+        KeyBinding::new(secondary!("shift-n"), NewFolder, Some(LIST)),
         KeyBinding::new("enter", ConfirmField, Some(FIELD)),
         KeyBinding::new("escape", CancelField, Some(FIELD)),
         // The text field passes on keys it has no use for, such as Backspace at the start of the
@@ -100,14 +100,27 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("insert", NoAction, Some(FIELD)),
         KeyBinding::new("*", NoAction, Some(FIELD)),
         KeyBinding::new("f2", NoAction, Some(FIELD)),
-        KeyBinding::new("ctrl-shift-n", NoAction, Some(FIELD)),
+        KeyBinding::new(secondary!("shift-n"), NoAction, Some(FIELD)),
         KeyBinding::new("alt-c", NoAction, Some(FIELD)),
         KeyBinding::new("alt-m", NoAction, Some(FIELD)),
-        KeyBinding::new("ctrl-j", NoAction, Some(FIELD)),
+        KeyBinding::new(secondary!("j"), NoAction, Some(FIELD)),
         // Bound after Tab's NoAction above so that, matching at the same depth, these win.
         KeyBinding::new("tab", NextClash, Some("TransferBar > NameField")),
         KeyBinding::new("shift-tab", PreviousClash, Some("TransferBar > NameField")),
     ]);
+    // Mac keyboards have no Insert, and Finder's keys for these; bound after the ones above so
+    // that the palette shows them.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("shift-space", ToggleMark, Some(LIST)),
+            KeyBinding::new("cmd-backspace", Delete, Some(LIST)),
+            KeyBinding::new("cmd-alt-backspace", DeletePermanently, Some(LIST)),
+            KeyBinding::new("cmd-down", Open, Some(LIST)),
+            KeyBinding::new("cmd-up", Parent, Some(LIST)),
+            KeyBinding::new("shift-space", NoAction, Some(FIELD)),
+            KeyBinding::new("cmd-alt-backspace", NoAction, Some(FIELD)),
+        ]);
+    }
 }
 
 struct Files {
@@ -1636,7 +1649,6 @@ mod tests {
         }
 
         /// The question in the pane's bottom bar; empty if there is none.
-        #[cfg(any(windows, target_os = "linux"))]
         fn prompt(&mut self) -> String {
             self.cx
                 .update_window(self.window, |_, window, cx| {
@@ -1736,11 +1748,12 @@ mod tests {
         }
     }
 
-    const CTRL: Modifiers = Modifiers {
-        control: true,
+    /// Cmd on a Mac, Ctrl elsewhere.
+    const SECONDARY: Modifiers = Modifiers {
+        control: !cfg!(target_os = "macos"),
         alt: false,
         shift: false,
-        platform: false,
+        platform: cfg!(target_os = "macos"),
         function: false,
     };
     const SHIFT: Modifiers = Modifiers {
@@ -1767,6 +1780,46 @@ mod tests {
     fn insert_marks_the_cursor_row_and_moves_down(cx: &mut TestAppContext) {
         let targets = Ui::open(cx, "insert").press("insert down insert").targets();
         assert_eq!(targets, ["dir", "b.txt"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn shift_space_marks_the_cursor_row_and_moves_down(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "mac-mark")
+            .press("shift-space down shift-space")
+            .targets();
+        assert_eq!(targets, ["dir", "b.txt"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn shift_space_in_a_name_types_a_space(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "mac-field-space");
+        ui.press("down f2")
+            .type_text("x")
+            .press("shift-space")
+            .type_text("y")
+            .press("enter");
+        assert!(ui.exists("x y.txt"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn mac_file_keys_in_a_name_stay_in_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "mac-field-keys");
+        ui.press("f2 cmd-backspace cmd-alt-backspace cmd-up cmd-down");
+        assert_eq!(ui.prompt(), "", "no delete was asked for");
+        let targets = ui.press("escape").targets();
+        assert!(ui.exists("dir"));
+        assert_eq!(targets, ["dir"], "still in the same folder");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn cmd_down_opens_a_folder_and_cmd_up_goes_back(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "mac-nav");
+        assert_eq!(ui.press("cmd-down").targets(), ["inner.txt"]);
+        assert_eq!(ui.press("cmd-up").targets(), ["dir"]);
     }
 
     #[gpui_kit::test]
@@ -1858,9 +1911,9 @@ mod tests {
 
     #[gpui_kit::test]
     fn ctrl_click_toggles_marks_without_clearing_others(cx: &mut TestAppContext) {
-        let targets = Ui::open(cx, "ctrl-click")
-            .click(1, CTRL)
-            .click(3, CTRL)
+        let targets = Ui::open(cx, "secondary-click")
+            .click(1, SECONDARY)
+            .click(3, SECONDARY)
             .targets();
         assert_eq!(targets, ["a.txt", "c.txt"]);
     }
@@ -1895,6 +1948,26 @@ mod tests {
         ui.press("down delete");
         assert!(!ui.exists("a.txt"));
         assert_eq!(ui.binned(), ["a.txt"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn cmd_backspace_bins_and_cmd_option_backspace_asks_to_delete_for_good(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "mac-del");
+        let _bin = BinCleanup(ui.dir.clone());
+        ui.press("down cmd-backspace");
+        assert_eq!(ui.binned(), ["a.txt"]);
+        ui.press("cmd-alt-backspace");
+        assert!(ui.exists("b.txt"), "nothing is deleted before confirming");
+        ui.press("enter");
+        assert!(!ui.exists("b.txt"));
+        assert_eq!(
+            ui.binned(),
+            ["a.txt"],
+            "a permanent delete bypasses the Trash"
+        );
     }
 
     #[gpui_kit::test]
@@ -1959,7 +2032,10 @@ mod tests {
         );
         ui.press("enter");
         assert!(!ui.exists("a.txt"));
-        assert_eq!(ui.press("ctrl-z").note(), "Can't undo a permanent delete");
+        assert_eq!(
+            ui.press("secondary-z").note(),
+            "Can't undo a permanent delete"
+        );
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -1991,7 +2067,7 @@ mod tests {
         );
         ui.press("enter");
         assert!(!ui.exists("big.bin"));
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert!(ui.exists("a.txt"));
         assert_eq!(ui.note(), "Undid delete of a.txt");
     }
@@ -2053,7 +2129,7 @@ mod tests {
     #[gpui_kit::test]
     fn changing_only_the_case_of_a_name_renames_it(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "ren-case");
-        ui.press("down f2 ctrl-a").type_text("A.TXT");
+        ui.press("down f2 secondary-a").type_text("A.TXT");
         assert!(!ui.shows_problem());
         ui.press("enter");
         assert!(ui.names_on_disk().contains(&"A.TXT".to_string()));
@@ -2076,7 +2152,7 @@ mod tests {
         let mut ui = Ui::open(cx, "ren-invalid");
         ui.press("down f2").type_text("what?");
         assert!(ui.shows_problem());
-        ui.press("enter ctrl-a").type_text("con.txt");
+        ui.press("enter secondary-a").type_text("con.txt");
         assert!(ui.shows_problem());
         ui.press("enter");
         assert!(ui.exists("a.txt"));
@@ -2086,7 +2162,7 @@ mod tests {
     fn ctrl_shift_n_creates_a_folder_with_the_cursor_on_it(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "mkdir");
         let targets = ui
-            .press("ctrl-shift-n")
+            .press("secondary-shift-n")
             .type_text("new")
             .press("enter")
             .targets();
@@ -2098,7 +2174,7 @@ mod tests {
     fn a_new_folder_path_creates_nested_folders(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "mkdir-nested");
         let targets = ui
-            .press("ctrl-shift-n")
+            .press("secondary-shift-n")
             .type_text("x/y/z")
             .press("enter")
             .targets();
@@ -2109,14 +2185,16 @@ mod tests {
     #[gpui_kit::test]
     fn enter_on_an_empty_new_folder_name_does_nothing(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "mkdir-empty");
-        ui.press("ctrl-shift-n enter").type_text("n").press("enter");
+        ui.press("secondary-shift-n enter")
+            .type_text("n")
+            .press("enter");
         assert!(ui.dir.join("n").is_dir(), "the field stayed open");
     }
 
     #[gpui_kit::test]
     fn a_new_folder_cannot_take_an_existing_name(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "mkdir-clash");
-        ui.press("ctrl-shift-n").type_text("dir");
+        ui.press("secondary-shift-n").type_text("dir");
         assert!(ui.shows_problem());
         ui.press("enter").type_text("2").press("enter");
         assert!(ui.dir.join("dir2").is_dir());
@@ -2126,7 +2204,7 @@ mod tests {
     fn escape_cancels_a_new_folder(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "mkdir-cancel");
         let targets = ui
-            .press("ctrl-shift-n")
+            .press("secondary-shift-n")
             .type_text("q")
             .press("escape down")
             .targets();
@@ -2170,7 +2248,7 @@ mod tests {
     fn a_missing_destination_folder_is_created(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "copy-mkdir");
         let to = ui.other_folder(&["new", "deep"]);
-        ui.press("down alt-c ctrl-a").type_text(&to);
+        ui.press("down alt-c secondary-a").type_text(&to);
         assert!(ui.shows_note(), "the bar says the folder will be created");
         ui.press("enter");
         assert!(ui.other.join("new").join("deep").join("a.txt").is_file());
@@ -2212,7 +2290,7 @@ mod tests {
             ui.dir.join("dir").display(),
             sep = std::path::MAIN_SEPARATOR
         );
-        ui.press("alt-c ctrl-a").type_text(&inside);
+        ui.press("alt-c secondary-a").type_text(&inside);
         assert!(ui.shows_problem());
         ui.press("enter");
         assert!(!ui.dir.join("dir").join("inside").exists());
@@ -2263,14 +2341,24 @@ mod tests {
         fs::write(ui.other.join("a.txt"), "").unwrap();
         ui.press("down alt-c enter");
         assert!(ui.shows("jobs-strip"));
-        ui.press("ctrl-j delete");
+        ui.press("secondary-j delete");
+        assert!(!ui.shows("jobs-strip"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn cmd_backspace_in_the_jobs_drawer_cancels_or_dismisses(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "mac-job-dismiss");
+        fs::write(ui.other.join("a.txt"), "").unwrap();
+        ui.press("down alt-c enter");
+        ui.press("cmd-j cmd-backspace");
         assert!(!ui.shows("jobs-strip"));
     }
 
     #[gpui_kit::test]
     fn jobs_on_one_disk_run_one_after_another(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "job-queue");
-        ui.press_now("down alt-c enter down alt-c enter ctrl-j");
+        ui.press_now("down alt-c enter down alt-c enter secondary-j");
         assert!(!ui.job(0).contains("waiting"), "{}", ui.job(0));
         assert!(ui.job(1).contains("waiting for the disk"), "{}", ui.job(1));
         ui.wait();
@@ -2281,7 +2369,7 @@ mod tests {
     #[gpui_kit::test]
     fn cancelling_a_waiting_job_copies_nothing(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "job-cancel");
-        ui.press_now("down alt-c enter down alt-c enter ctrl-j down delete")
+        ui.press_now("down alt-c enter down alt-c enter secondary-j down delete")
             .wait();
         assert!(ui.other.join("a.txt").is_file());
         assert!(!ui.other.join("b.txt").exists());
@@ -2290,7 +2378,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_paused_job_waits_until_resumed(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "job-pause");
-        ui.press_now("down alt-c enter down alt-c enter ctrl-j down space")
+        ui.press_now("down alt-c enter down alt-c enter secondary-j down space")
             .wait();
         assert!(ui.other.join("a.txt").is_file());
         assert!(!ui.other.join("b.txt").exists(), "paused");
@@ -2301,7 +2389,7 @@ mod tests {
     #[gpui_kit::test]
     fn escape_closes_the_jobs_drawer_and_returns_to_the_pane(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "job-escape");
-        let targets = ui.press("ctrl-j escape down").targets();
+        let targets = ui.press("secondary-j escape down").targets();
         assert!(!ui.shows("jobs-drawer"));
         assert_eq!(targets, ["a.txt"]);
     }
@@ -2343,7 +2431,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_clash_is_listed_once_everything_else_is_copied(cx: &mut TestAppContext) {
         let mut ui = clash(cx, "conflict-list");
-        ui.press("down insert insert alt-c enter ctrl-j");
+        ui.press("down insert insert alt-c enter secondary-j");
         assert!(ui.other.join("b.txt").is_file(), "the rest was copied");
         let row = ui.conflict(0).unwrap_or_default();
         assert!(row.starts_with("a.txt: new 3 B "), "{row}");
@@ -2355,7 +2443,7 @@ mod tests {
     fn o_overwrites_a_conflict_and_bins_the_old_file(cx: &mut TestAppContext) {
         let mut ui = clash(cx, "conflict-overwrite");
         let _cleanup = BinCleanup(ui.other.clone());
-        ui.press("down alt-c enter").press("ctrl-j o");
+        ui.press("down alt-c enter").press("secondary-j o");
         assert_eq!(ui.other_says("a.txt"), "new");
         assert_eq!(binned_names(&ui.other), ["a.txt"]);
         assert_eq!(
@@ -2374,7 +2462,7 @@ mod tests {
         let mut ui = Ui::open_in(cx, without_bin("conflict-no-bin"));
         fs::write(ui.dir.join("a.txt"), "new").unwrap();
         fs::write(ui.other.join("a.txt"), "old file").unwrap();
-        ui.press("down alt-c enter").press("ctrl-j o");
+        ui.press("down alt-c enter").press("secondary-j o");
         assert_eq!(ui.other_says("a.txt"), "old file");
         let row = ui.conflict(0).unwrap_or_default();
         assert!(
@@ -2395,7 +2483,9 @@ mod tests {
     fn k_keeps_both_with_a_numbered_name(cx: &mut TestAppContext) {
         let mut ui = clash(cx, "conflict-keep");
         // The drawer opens while the job runs; the cursor drops into the list when it appears.
-        ui.press_now("down alt-c enter ctrl-j").wait().press("k");
+        ui.press_now("down alt-c enter secondary-j")
+            .wait()
+            .press("k");
         assert_eq!(ui.other_says("a.txt"), "old file");
         assert_eq!(ui.other_says("a (2).txt"), "new");
     }
@@ -2403,7 +2493,7 @@ mod tests {
     #[gpui_kit::test]
     fn s_skips_a_conflict_and_the_job_goes_away(cx: &mut TestAppContext) {
         let mut ui = clash(cx, "conflict-skip");
-        ui.press("down alt-c enter").press("ctrl-j s");
+        ui.press("down alt-c enter").press("secondary-j s");
         assert_eq!(ui.other_says("a.txt"), "old file");
         assert!(!ui.shows("jobs-strip"));
     }
@@ -2414,7 +2504,7 @@ mod tests {
         fs::write(ui.other.join("b.txt"), "old file").unwrap();
         let _cleanup = BinCleanup(ui.other.clone());
         ui.press("down insert insert alt-c enter")
-            .press("ctrl-j down o");
+            .press("secondary-j down o");
         assert_eq!(ui.other_says("b.txt"), "", "b.txt was overwritten");
         assert_eq!(ui.other_says("a.txt"), "old file");
         let row = ui.conflict(0).unwrap_or_default();
@@ -2428,7 +2518,7 @@ mod tests {
         fs::write(ui.other.join("b.txt"), "old file").unwrap();
         let _cleanup = BinCleanup(ui.other.clone());
         ui.press("down insert insert alt-c enter")
-            .press("ctrl-j shift-o");
+            .press("secondary-j shift-o");
         assert_eq!(ui.other_says("a.txt"), "new");
         assert_eq!(ui.other_says("b.txt"), "");
         assert!(!ui.shows("jobs-strip"));
@@ -2444,7 +2534,7 @@ mod tests {
         set_modified(&ui.other.join("b.txt"), tomorrow);
         let _cleanup = BinCleanup(ui.other.clone());
         ui.press("down insert insert alt-c enter")
-            .press("ctrl-j shift-u");
+            .press("secondary-j shift-u");
         assert_eq!(ui.other_says("a.txt"), "new");
         assert_eq!(ui.other_says("b.txt"), "old file");
         assert!(!ui.shows("jobs-strip"), "what's left alone isn't a problem");
@@ -2462,7 +2552,7 @@ mod tests {
         fs::create_dir(&to).unwrap();
         fs::write(to.join("x.txt"), "old file").unwrap();
         let _cleanup = BinCleanup(to.clone());
-        ui.press("down alt-m enter").press("ctrl-j o");
+        ui.press("down alt-m enter").press("secondary-j o");
         assert_eq!(fs::read_to_string(to.join("x.txt")).unwrap(), "new");
         assert!(!ui.exists(&name), "the emptied folder is gone");
         assert!(ui.dir.is_dir(), "the pane's own folder stays");
@@ -2503,7 +2593,7 @@ mod tests {
         let _cleanup = BinCleanup(ui.dir.clone());
         ui.press("down delete");
         assert!(!ui.exists("a.txt"));
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert!(ui.exists("a.txt"));
         assert!(ui.binned().is_empty(), "it left the Recycle Bin");
         assert_eq!(ui.note(), "Undid delete of a.txt");
@@ -2523,7 +2613,7 @@ mod tests {
         let _cleanup = BinCleanup(real.clone());
         ui.press("down delete");
         assert!(!real.join("a.txt").exists());
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert!(real.join("a.txt").exists());
         assert_eq!(ui.note(), "Undid delete of a.txt");
     }
@@ -2533,7 +2623,7 @@ mod tests {
         let mut ui = Ui::open(cx, "undo-rename");
         ui.press("down f2").type_text("x").press("enter");
         assert!(ui.exists("x.txt"));
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert!(ui.exists("a.txt"));
         assert!(!ui.exists("x.txt"));
     }
@@ -2541,18 +2631,20 @@ mod tests {
     #[gpui_kit::test]
     fn ctrl_z_removes_a_new_folder_with_the_folders_made_for_it(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "undo-mkdir");
-        ui.press("ctrl-shift-n").type_text("n1/n2").press("enter");
+        ui.press("secondary-shift-n")
+            .type_text("n1/n2")
+            .press("enter");
         assert!(ui.dir.join("n1").join("n2").is_dir());
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert!(!ui.exists("n1"));
     }
 
     #[gpui_kit::test]
     fn ctrl_z_leaves_a_new_folder_that_got_something_in_it(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "undo-mkdir-used");
-        ui.press("ctrl-shift-n").type_text("n1").press("enter");
+        ui.press("secondary-shift-n").type_text("n1").press("enter");
         fs::write(ui.dir.join("n1").join("mine.txt"), "").unwrap();
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert!(ui.dir.join("n1").join("mine.txt").is_file());
         assert!(ui.note().contains("left alone: n1"), "{}", ui.note());
     }
@@ -2562,7 +2654,7 @@ mod tests {
         let mut ui = Ui::open(cx, "undo-copy");
         fs::write(ui.other.join("z.txt"), "theirs").unwrap();
         let _cleanup = BinCleanup(ui.other.clone());
-        ui.press("insert insert alt-c enter").press("ctrl-z");
+        ui.press("insert insert alt-c enter").press("secondary-z");
         assert!(!ui.other.join("a.txt").exists());
         assert!(!ui.other.join("dir").exists());
         assert_eq!(ui.other_says("z.txt"), "theirs");
@@ -2581,7 +2673,7 @@ mod tests {
         ui.press("down insert insert alt-c enter");
         let tomorrow = std::time::SystemTime::now() + Duration::from_secs(86_400);
         set_modified(&ui.other.join("a.txt"), tomorrow);
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert!(ui.other.join("a.txt").exists(), "edited since, so kept");
         assert!(!ui.other.join("b.txt").exists());
         let note = ui.note();
@@ -2595,7 +2687,7 @@ mod tests {
     #[gpui_kit::test]
     fn ctrl_z_deletes_for_good_a_copy_that_cant_go_to_the_bin(cx: &mut TestAppContext) {
         let mut ui = Ui::open_in(cx, without_bin("undo-copy-no-bin"));
-        ui.press("down alt-c enter").press("ctrl-z");
+        ui.press("down alt-c enter").press("secondary-z");
         assert!(!ui.other.join("a.txt").exists());
         assert!(ui.exists("a.txt"), "the original stays");
         assert!(ui.note().starts_with("Undid copy of a.txt"));
@@ -2609,7 +2701,7 @@ mod tests {
         let mut ui = Ui::open_in(cx, without_bin("undo-copy-no-bin-orphan"));
         ui.press("down alt-c enter");
         fs::remove_file(ui.dir.join("a.txt")).unwrap();
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert!(ui.other.join("a.txt").exists(), "it's the only one left");
         let note = ui.note();
         assert!(note.ends_with("left alone: a.txt"), "{note}");
@@ -2622,7 +2714,7 @@ mod tests {
         fs::write(ui.other.join("dir").join("theirs.txt"), "").unwrap();
         ui.press("alt-m enter");
         assert!(!ui.exists("dir"));
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert!(ui.dir.join("dir").join("inner.txt").is_file());
         assert!(!ui.other.join("dir").join("inner.txt").exists());
         assert!(ui.other.join("dir").join("theirs.txt").is_file());
@@ -2634,7 +2726,7 @@ mod tests {
         let _cleanup = BinCleanup(ui.other.clone());
         ui.press("down alt-c tab tab enter");
         assert_eq!(ui.other_says("a.txt"), "new");
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert_eq!(ui.other_says("a.txt"), "old file");
     }
 
@@ -2645,9 +2737,11 @@ mod tests {
         let deep = format!("spud-{}-deep", std::process::id());
         let _cleanup = BinCleanup(ui.other.join("new").join(&deep));
         let to = ui.other_folder(&["new", &deep]);
-        ui.press("down alt-c ctrl-a").type_text(&to).press("enter");
+        ui.press("down alt-c secondary-a")
+            .type_text(&to)
+            .press("enter");
         assert!(ui.other.join("new").join(&deep).join("a.txt").is_file());
-        ui.press("ctrl-z");
+        ui.press("secondary-z");
         assert!(!ui.other.join("new").exists());
     }
 
@@ -2655,7 +2749,7 @@ mod tests {
     fn a_second_ctrl_z_has_nothing_to_undo(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "undo-twice");
         ui.press("down f2").type_text("x").press("enter");
-        ui.press("ctrl-z").press("ctrl-z");
+        ui.press("secondary-z").press("secondary-z");
         assert_eq!(ui.note(), "Nothing to undo");
         assert!(ui.exists("a.txt"));
     }
@@ -2666,7 +2760,7 @@ mod tests {
         let _cleanup = BinCleanup(ui.dir.clone());
         ui.press("down delete")
             .press("shift-delete enter")
-            .press("ctrl-z");
+            .press("secondary-z");
         assert_eq!(ui.note(), "Can't undo a permanent delete");
         assert!(!ui.exists("a.txt"), "the delete before it stays done");
     }
@@ -2674,7 +2768,7 @@ mod tests {
     #[gpui_kit::test]
     fn ctrl_z_waits_for_a_running_copy(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "undo-running");
-        ui.press_now("down alt-c enter ctrl-z");
+        ui.press_now("down alt-c enter secondary-z");
         assert_eq!(ui.note(), "The last operation is still running");
         ui.wait();
         assert!(ui.other.join("a.txt").is_file(), "the copy wasn't undone");
@@ -2685,14 +2779,14 @@ mod tests {
         let mut ui = Ui::open(cx, "undo-in-field");
         let _cleanup = BinCleanup(ui.dir.clone());
         ui.press("down delete");
-        ui.press("f2").type_text("x").press("ctrl-z escape");
+        ui.press("f2").type_text("x").press("secondary-z escape");
         assert!(!ui.exists("a.txt"), "the delete wasn't undone");
     }
 
     #[gpui_kit::test]
     fn the_palette_runs_the_command_typed_where_focus_was(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "palette-run");
-        ui.press("ctrl-shift-p").type_text("nf");
+        ui.press("secondary-shift-p").type_text("nf");
         let first = ui.command(0).unwrap_or_default();
         assert!(first.starts_with("New folder"), "{first}");
         ui.press("enter").type_text("made").press("enter");
@@ -2702,21 +2796,25 @@ mod tests {
     #[gpui_kit::test]
     fn the_palette_shows_each_command_with_its_key(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "palette-keys");
-        ui.press("ctrl-shift-p").type_text("delete perm");
+        ui.press("secondary-shift-p").type_text("delete perm");
         assert_eq!(
             ui.command(0).as_deref(),
-            Some("Delete permanently Shift+Delete")
+            Some(if cfg!(target_os = "macos") {
+                "Delete permanently ⌥⌘⌫"
+            } else {
+                "Delete permanently Shift+Delete"
+            })
         );
     }
 
     #[gpui_kit::test]
     fn the_palette_lists_the_last_command_run_first(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "palette-recent");
-        ui.press("ctrl-shift-p")
+        ui.press("secondary-shift-p")
             .type_text("mark all")
             .press("enter");
         assert_eq!(ui.targets().len(), 6, "Mark all ran");
-        ui.press("ctrl-shift-p");
+        ui.press("secondary-shift-p");
         let first = ui.command(0).unwrap_or_default();
         assert!(first.starts_with("Mark all"), "{first}");
     }
@@ -2724,10 +2822,10 @@ mod tests {
     #[gpui_kit::test]
     fn the_palette_offers_the_conflict_keys_only_in_the_jobs_drawer(cx: &mut TestAppContext) {
         let mut ui = clash(cx, "palette-jobs");
-        ui.press("ctrl-shift-p").type_text("keep both");
+        ui.press("secondary-shift-p").type_text("keep both");
         assert_eq!(ui.command(0), None, "not from the file list");
         ui.press("escape escape down alt-c enter")
-            .press("ctrl-j ctrl-shift-p")
+            .press("secondary-j secondary-shift-p")
             .type_text("keep both");
         let first = ui.command(0).unwrap_or_default();
         assert!(first.starts_with("Keep both"), "{first}");
@@ -2738,7 +2836,7 @@ mod tests {
     #[gpui_kit::test]
     fn escape_closes_the_palette_and_keys_reach_the_list_again(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "palette-escape");
-        let targets = ui.press("ctrl-shift-p escape down").targets();
+        let targets = ui.press("secondary-shift-p escape down").targets();
         assert_eq!(ui.command(0), None);
         assert_eq!(targets, ["a.txt"]);
     }

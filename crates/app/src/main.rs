@@ -1,3 +1,15 @@
+/// A key binding's keystroke with the platform's main modifier: `secondary!("z")` is
+/// Cmd+Z on a Mac and Ctrl+Z elsewhere, as Mac shortcuts use Cmd where PC ones use Ctrl.
+macro_rules! secondary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+
 mod jobs;
 mod palette;
 mod pane;

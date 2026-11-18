@@ -28,9 +28,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-c", CopyTo, Some(pane::LIST)),
         KeyBinding::new("alt-m", MoveTo, Some(pane::LIST)),
         // Text fields bind Ctrl+Z deeper, so typing undoes text, not files.
-        KeyBinding::new("ctrl-z", Undo, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-p", OpenPalette, Some(pane::LIST)),
-        KeyBinding::new("ctrl-shift-p", OpenPalette, Some(jobs::CONTEXT)),
+        KeyBinding::new(secondary!("z"), Undo, Some(CONTEXT)),
+        KeyBinding::new(secondary!("shift-p"), OpenPalette, Some(pane::LIST)),
+        KeyBinding::new(secondary!("shift-p"), OpenPalette, Some(jobs::CONTEXT)),
     ]);
 }
 
