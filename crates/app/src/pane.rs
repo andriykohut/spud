@@ -18,6 +18,7 @@ use gpui_kit::{
     },
     *,
 };
+#[cfg(any(windows, target_os = "linux"))]
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
     Entry, Marks, find_prefix, format_size, list_dir, ops,
@@ -25,6 +26,8 @@ use spud_core::{
     transfer::{self, Clash, Transfer},
     undo::Done,
 };
+#[cfg(any(windows, target_os = "linux"))]
+use spud_platform::DragOutcome;
 
 use crate::jobs::{Jobs, Last};
 
@@ -67,6 +70,7 @@ const TRANSFER_BAR: &str = "TransferBar";
 /// Characters typed within this gap extend the type-to-find prefix; a longer pause starts a new one.
 const FIND_RESET: Duration = Duration::from_millis(800);
 /// Distance in pixels the mouse must travel with the button held before a press becomes a drag.
+#[cfg(windows)]
 const DRAG_THRESHOLD: f32 = 6.;
 
 pub fn bind_keys(cx: &mut App) {
@@ -194,41 +198,43 @@ impl TableDelegate for Files {
         if renaming {
             return row;
         }
-        row.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
-                // The table moves the cursor on mouse up, so here it is still the Shift+click anchor.
-                let anchor = table.selected_row().unwrap_or(row_ix);
-                let files = table.delegate_mut();
-                files.press = Some((row_ix, ev.position));
-                if ev.modifiers.secondary(cx) {
-                    files.marks.toggle(row_ix);
-                } else if ev.modifiers.shift {
-                    files
-                        .marks
-                        .set_range(anchor.min(row_ix)..=anchor.max(row_ix), true);
-                } else if !files.marks.is_marked(row_ix) {
-                    files.marks.set_all(false);
-                }
-                cx.notify();
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|table, ev: &MouseUpEvent, _, cx| {
-                // A plain click on a marked row keeps the marks until release, so they can be
-                // dragged; released without dragging, it leaves only the cursor row, as in Explorer.
-                let files = table.delegate_mut();
-                if files.press.take().is_some()
-                    && !ev.modifiers.secondary(cx)
-                    && !ev.modifiers.shift
-                {
-                    files.marks.set_all(false);
+        let row = row
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
+                    // The table moves the cursor on mouse up, so here it is still the Shift+click anchor.
+                    let anchor = table.selected_row().unwrap_or(row_ix);
+                    let files = table.delegate_mut();
+                    files.press = Some((row_ix, ev.position));
+                    if ev.modifiers.secondary(cx) {
+                        files.marks.toggle(row_ix);
+                    } else if ev.modifiers.shift {
+                        files
+                            .marks
+                            .set_range(anchor.min(row_ix)..=anchor.max(row_ix), true);
+                    } else if !files.marks.is_marked(row_ix) {
+                        files.marks.set_all(false);
+                    }
                     cx.notify();
-                }
-            }),
-        )
-        .on_mouse_move(cx.listener(|table, ev: &MouseMoveEvent, window, cx| {
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|table, ev: &MouseUpEvent, _, cx| {
+                    // A plain click on a marked row keeps the marks until release, so they can be
+                    // dragged; released without dragging, it leaves only the cursor row, as in Explorer.
+                    let files = table.delegate_mut();
+                    if files.press.take().is_some()
+                        && !ev.modifiers.secondary(cx)
+                        && !ev.modifiers.shift
+                    {
+                        files.marks.set_all(false);
+                        cx.notify();
+                    }
+                }),
+            );
+        #[cfg(windows)]
+        let row = row.on_mouse_move(cx.listener(|table, ev: &MouseMoveEvent, window, cx| {
             let Some((row, start)) = table.delegate().press else {
                 return;
             };
@@ -241,18 +247,50 @@ impl TableDelegate for Files {
                 return;
             }
             table.delegate_mut().press = None;
-            let files = table.delegate();
-            let paths = if files.marks.is_marked(row) {
-                files
-                    .marks
-                    .marked()
-                    .map(|ix| files.entries[ix].path.clone())
-                    .collect()
-            } else {
-                vec![files.entries[row].path.clone()]
-            };
+            let paths = table
+                .delegate()
+                .dragged(row)
+                .map(|e| e.path.clone())
+                .collect();
             start_drag_out(paths, window, cx);
-        }))
+        }));
+        // Elsewhere GPUI runs the drag and hands the files to macOS or Wayland once it leaves the
+        // window; on X11 the pane takes it from there (see `Pane::drag_out_of_window`).
+        #[cfg(not(windows))]
+        let row = row
+            .on_drag(
+                DraggedRows {
+                    table: cx.entity().downgrade(),
+                    row: row_ix,
+                },
+                |dragged, offset, _, cx| {
+                    let label =
+                        dragged
+                            .table
+                            .upgrade()
+                            .map_or_else(SharedString::default, |table| {
+                                let files = table.read(cx).delegate();
+                                match files.dragged(dragged.row).collect::<Vec<_>>().as_slice() {
+                                    [one] => one.name.clone().into(),
+                                    many => format!("{} items", many.len()).into(),
+                                }
+                            });
+                    // Once dragging, releasing the button leaves the marks as they were.
+                    let _ = dragged
+                        .table
+                        .update(cx, |table, _| table.delegate_mut().press = None);
+                    cx.new(|_| DragLabel { label, offset })
+                },
+            )
+            .external_drag_payload(|dragged: &DraggedRows, _, cx| {
+                let table = dragged.table.upgrade()?;
+                let files = table.read(cx).delegate();
+                let paths = files
+                    .dragged(dragged.row)
+                    .map(|e| (e.path.clone(), e.is_dir));
+                Some(ExternalDragPayload::Files(FileDragPaths::new(paths)))
+            });
+        row
     }
 
     fn loading(&self, _: &App) -> bool {
@@ -260,7 +298,75 @@ impl TableDelegate for Files {
     }
 }
 
+impl Files {
+    /// The items a drag from `row` takes: the marked ones when `row` is
+    /// marked, or else `row` alone.
+    fn dragged(&self, row: usize) -> impl Iterator<Item = &Entry> {
+        let marked = self.marks.is_marked(row);
+        let rows: Vec<usize> = if marked {
+            self.marks.marked().collect()
+        } else {
+            vec![row]
+        };
+        rows.into_iter().filter_map(|ix| self.entries.get(ix))
+    }
+}
+
+/// Rows being dragged out of a file list, by the row the drag started on.
+#[cfg(not(windows))]
+pub(crate) struct DraggedRows {
+    table: WeakEntity<TableState<Files>>,
+    row: usize,
+}
+
+/// What a drag out of a file list shows at the pointer while inside the
+/// window: the file's name, or how many items go.
+#[cfg(not(windows))]
+struct DragLabel {
+    label: SharedString,
+    /// Where the pointer was within the row when the drag started.
+    offset: Point<Pixels>,
+}
+
+#[cfg(not(windows))]
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        // GPUI draws the view where the row was, as grabbed; the padding puts the label just
+        // below and right of the pointer.
+        div()
+            .pl(self.offset.x + px(12.))
+            .pt(self.offset.y + px(12.))
+            .child(
+                div()
+                    .id("drag-label")
+                    .aria_label(self.label.clone())
+                    .test_support()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+/// What the status line says about how a drag out of the window ended.
+#[cfg(any(windows, target_os = "linux"))]
+fn drag_status(outcome: Result<DragOutcome, impl std::fmt::Display>, count: usize) -> SharedString {
+    match outcome {
+        Ok(outcome) => format!("{outcome:?} ({count} items)"),
+        Err(e) => format!("failed: {e}"),
+    }
+    .into()
+}
+
 /// Drags `paths` out of the window and records the outcome in `Files::last_drag`.
+#[cfg(windows)]
 fn start_drag_out(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<TableState<Files>>) {
     let Ok(raw) = window.window_handle().map(|h| h.as_raw()) else {
         return;
@@ -269,13 +375,10 @@ fn start_drag_out(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Tab
     // after GPUI's mouse dispatch returns rather than nested inside it (see zed#66635).
     cx.spawn(async move |table, cx| {
         let count = paths.len();
-        let msg = match spud_platform::drag_files_out(raw, paths) {
-            Ok(outcome) => format!("{outcome:?} ({count} items)"),
-            Err(e) => format!("failed: {e}"),
-        };
+        let status = drag_status(spud_platform::drag_files_out(raw, paths), count);
         table
             .update(cx, |table, cx| {
-                table.delegate_mut().last_drag = msg.into();
+                table.delegate_mut().last_drag = status;
                 cx.notify();
             })
             .ok();
@@ -999,6 +1102,44 @@ impl Pane {
         }
     }
 
+    /// Carries on a drag of rows that leaves the window on X11, where GPUI
+    /// can't hand files to other apps, with spud's own XDND drag; on Wayland
+    /// GPUI does that itself.
+    #[cfg(target_os = "linux")]
+    fn drag_out_of_window(
+        &mut self,
+        ev: &DragMoveEvent<DraggedRows>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use raw_window_handle::RawWindowHandle;
+        if Bounds::new(Point::default(), window.viewport_size()).contains(&ev.event.position) {
+            return;
+        }
+        let own = match window.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Xcb(h)) => h.window.get(),
+            Ok(RawWindowHandle::Xlib(h)) => h.window as u32,
+            _ => return,
+        };
+        let row = ev.drag(cx).row;
+        let files = self.table.read(cx).delegate();
+        let paths: Vec<PathBuf> = files.dragged(row).map(|e| e.path.clone()).collect();
+        cx.stop_active_drag(window);
+        let table = self.table.downgrade();
+        cx.spawn(async move |_, cx| {
+            let count = paths.len();
+            let drag = async move { spud_platform::xdnd::drag_files_out(own, &paths) };
+            let status = drag_status(cx.background_spawn(drag).await, count);
+            table
+                .update(cx, |table, cx| {
+                    table.delegate_mut().last_drag = status;
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
+    }
+
     /// Type-to-find: typed characters build a prefix (reset after a pause)
     /// and select the first entry whose name starts with it.
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1109,6 +1250,11 @@ impl Render for Pane {
             .on_action(cx.listener(|this, _: &NextClash, _, cx| this.cycle_clash(false, cx)))
             .on_action(cx.listener(|this, _: &PreviousClash, _, cx| this.cycle_clash(true, cx)))
             .on_key_down(cx.listener(Self::on_key_down))
+            .map(|root| {
+                #[cfg(target_os = "linux")]
+                let root = root.on_drag_move(cx.listener(Self::drag_out_of_window));
+                root
+            })
             .size_full()
             .child(
                 div()
@@ -1735,6 +1881,54 @@ mod tests {
             self
         }
 
+        /// Starts dragging row `ix` with the mouse and returns the label the
+        /// drag shows at the pointer; then lets go, inside the window.
+        #[cfg(not(windows))]
+        fn drag_label(&mut self, ix: usize) -> String {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let at = window.find(("row", ix)).bounds().center();
+                    let to = at + point(px(40.), px(0.));
+                    let none = Modifiers::default();
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: at,
+                            modifiers: none,
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: to,
+                            pressed_button: Some(MouseButton::Left),
+                            modifiers: none,
+                        }),
+                        cx,
+                    );
+                    window.render_frame(cx);
+                    let label = window
+                        .try_find("drag-label")
+                        .and_then(|l| l.label().map(str::to_owned))
+                        .unwrap_or_default();
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: to,
+                            modifiers: none,
+                            click_count: 1,
+                        }),
+                        cx,
+                    );
+                    window.render_frame(cx);
+                    label
+                })
+                .unwrap()
+        }
+
         /// File names an operation would act on right now.
         fn targets(&mut self) -> Vec<String> {
             self.cx.update(|cx| {
@@ -1901,6 +2095,24 @@ mod tests {
             .press("insert insert escape")
             .targets();
         assert_eq!(targets, ["b.txt"]);
+    }
+
+    // On Windows a drag runs the system's own drag loop, which a test can't drive.
+    #[cfg(not(windows))]
+    #[gpui_kit::test]
+    fn dragging_marked_rows_shows_how_many_go_and_keeps_the_marks(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drag-marked");
+        ui.press("insert insert insert");
+        assert_eq!(ui.drag_label(1), "3 items");
+        assert_eq!(ui.targets(), ["dir", "a.txt", "b.txt"]);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui_kit::test]
+    fn dragging_an_unmarked_row_shows_its_name_and_drags_it_alone(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drag-one");
+        ui.press("insert");
+        assert_eq!(ui.drag_label(4), "d.txt");
     }
 
     #[gpui_kit::test]

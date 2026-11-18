@@ -24,3 +24,4 @@ rustix = "1.1.6"
 libc = "0.2.191"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false }
+x11rb = "0.14.0"

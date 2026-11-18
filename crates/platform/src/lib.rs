@@ -1,8 +1,10 @@
 //! Native OS integration that the GUI toolkit doesn't provide. It takes raw
 //! window handles instead of toolkit types so it survives a toolkit change.
 
+#[cfg(windows)]
 use std::{error::Error, path::PathBuf};
 
+#[cfg(windows)]
 use raw_window_handle::RawWindowHandle;
 
 /// How a drag out of the app ended.
@@ -13,29 +15,22 @@ pub enum DragOutcome {
 }
 
 /// Drags `paths` out of `window` so they can be dropped on another app, such
-/// as Explorer, which copies them.
+/// as Explorer, which copies them. macOS and Wayland drag through GPUI, and
+/// X11 through [`xdnd`].
 ///
 /// Blocks until the user drops or cancels, because Windows runs a modal
 /// message loop for the drag. Call it on the UI thread but outside the
 /// toolkit's input-event dispatch, or that loop re-enters the dispatcher.
-///
-/// Returns an error on platforms other than Windows.
+#[cfg(windows)]
 pub fn drag_files_out(
     window: RawWindowHandle,
     paths: Vec<PathBuf>,
 ) -> Result<DragOutcome, Box<dyn Error>> {
-    #[cfg(windows)]
-    {
-        windows_drag::drag_files_out(window, paths)
-    }
-    // shortcut: Windows only. macOS and Wayland need GPUI's own drag-out (or `drag` driven from a
-    // live mouse event) and X11 needs an XDND source; add them when building on those OSes.
-    #[cfg(not(windows))]
-    {
-        let _ = (window, paths);
-        Err("dragging files out is only implemented on Windows".into())
-    }
+    windows_drag::drag_files_out(window, paths)
 }
+
+#[cfg(target_os = "linux")]
+pub mod xdnd;
 
 #[cfg(windows)]
 mod windows_drag {

@@ -3,9 +3,11 @@ name = "spud-platform"
 version.workspace = true
 edition.workspace = true
 
-[dependencies]
-raw-window-handle.workspace = true
-
 # `drag` needs a GTK window on Linux, so it is only used where it works with any native window.
 [target.'cfg(windows)'.dependencies]
 drag.workspace = true
+raw-window-handle.workspace = true
+
+# GPUI drags files out on macOS and Wayland; on X11 spud speaks XDND itself.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb.workspace = true
