@@ -1,7 +1,7 @@
 //! The window's root view: two panes side by side above the jobs strip. It
 //! owns what spans both panes: moving focus between them, copying and moving
-//! from one to the other, and keeping each up to date with changes made from
-//! elsewhere.
+//! from one to the other, undoing the last operation, and keeping each up to
+//! date with changes made from elsewhere.
 
 use std::path::PathBuf;
 
@@ -17,7 +17,7 @@ use crate::{
     pane::{self, Changed, Pane},
 };
 
-actions!(workspace, [SwitchPane, CopyTo, MoveTo]);
+actions!(workspace, [SwitchPane, CopyTo, MoveTo, Undo]);
 
 pub(crate) const CONTEXT: &str = "Workspace";
 
@@ -26,6 +26,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", SwitchPane, Some(CONTEXT)),
         KeyBinding::new("alt-c", CopyTo, Some(pane::LIST)),
         KeyBinding::new("alt-m", MoveTo, Some(pane::LIST)),
+        // Text fields bind Ctrl+Z deeper, so typing undoes text, not files.
+        KeyBinding::new("ctrl-z", Undo, Some(CONTEXT)),
     ]);
 }
 
@@ -63,7 +65,12 @@ impl Workspace {
     /// the panes that show folders it changed.
     fn on_job_done(&mut self, _: Entity<Jobs>, done: &JobDone, cx: &mut Context<Self>) {
         if let Some(origin) = done.origin.upgrade() {
-            origin.update(cx, |pane, cx| pane.unmark(&done.finished, cx));
+            origin.update(cx, |pane, cx| {
+                pane.unmark(&done.finished, cx);
+                if let Some(message) = &done.message {
+                    pane.set_note(message.clone(), cx);
+                }
+            });
         }
         for pane in &self.panes {
             self.reload_if_shown(pane, &done.changed, cx);
@@ -109,6 +116,16 @@ impl Workspace {
     fn toggle_jobs(&mut self, _: &ToggleJobs, window: &mut Window, cx: &mut Context<Self>) {
         self.jobs.update(cx, |jobs, cx| jobs.toggle(window, cx));
     }
+
+    /// Undoes the last file operation, saying how it went in the focused pane.
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        let (active, _) = self.active_and_other(window, cx);
+        let active = active.clone();
+        let origin = active.downgrade();
+        if let Some(message) = self.jobs.update(cx, |jobs, cx| jobs.undo(origin, cx)) {
+            active.update(cx, |pane, cx| pane.set_note(message, cx));
+        }
+    }
 }
 
 impl Render for Workspace {
@@ -120,6 +137,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_to))
             .on_action(cx.listener(Self::move_to))
             .on_action(cx.listener(Self::toggle_jobs))
+            .on_action(cx.listener(Self::undo))
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)

@@ -109,16 +109,23 @@ pub fn new_folder_problem(dir: &Path, folders: &str) -> Option<String> {
 }
 
 /// Creates `folders` in `dir`, including any missing folders on the way (see
-/// [`new_folder_problem`]), and returns the path of the first one, the one
-/// listed in `dir`.
-pub fn new_folder(dir: &Path, folders: &str) -> io::Result<PathBuf> {
+/// [`new_folder_problem`]). Returns the path of the first one, the one listed
+/// in `dir`, and the folders it created, each inside the one before; folders
+/// on the way that already existed aren't among them.
+pub fn new_folder(dir: &Path, folders: &str) -> io::Result<(PathBuf, Vec<PathBuf>)> {
     if let Some(problem) = new_folder_problem(dir, folders) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
     }
     let path: PathBuf = folder_names(folders).fold(dir.to_path_buf(), |p, n| p.join(n));
+    let mut made: Vec<PathBuf> = path
+        .ancestors()
+        .take_while(|a| a.symlink_metadata().is_err())
+        .map(Path::to_path_buf)
+        .collect();
+    made.reverse();
     std::fs::create_dir_all(&path)?;
     let first = folder_names(folders).next().expect("checked non-empty");
-    Ok(dir.join(first))
+    Ok((dir.join(first), made))
 }
 
 fn folder_names(folders: &str) -> impl Iterator<Item = &str> {

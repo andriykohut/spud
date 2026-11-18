@@ -4,6 +4,8 @@
 //! with one row per job to pause or cancel it. A job that met items already at
 //! their destination finishes everything else first; its row then expands into
 //! a list of those conflicts, each settled with a key that starts a new job.
+//! Jobs also keeps the last file operation, from either pane or a job, for
+//! Ctrl+Z to undo as a job of its own.
 
 use std::{
     collections::VecDeque,
@@ -11,7 +13,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,6 +24,7 @@ use gpui_kit::{
 use spud_core::{
     format_size, format_time,
     transfer::{self, Clash, Conflict, Progress, Report, Transfer},
+    undo::{self, Done},
 };
 
 use crate::pane::Pane;
@@ -85,11 +88,25 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// A job ended. `finished` are the sources from `origin`'s folder that made
-/// it; `changed` are the folders that gained or lost items.
+/// it; `changed` are the folders that gained or lost items; `message` is
+/// what an undo job has to say to `origin`.
 pub struct JobDone {
     pub origin: WeakEntity<Pane>,
     pub finished: Vec<PathBuf>,
     pub changed: Vec<PathBuf>,
+    pub message: Option<String>,
+}
+
+/// The last file operation, the one Ctrl+Z undoes.
+pub enum Last {
+    Nothing,
+    /// A job that hasn't finished, known by its progress.
+    Running(Arc<Progress>),
+    /// What a finished operation did, and the operation in words, such as
+    /// "copy of 3 items to D:\backup".
+    Did(Done, String),
+    /// A permanent delete, which can't be undone.
+    Permanent,
 }
 
 struct Job {
@@ -97,6 +114,9 @@ struct Job {
     sources: Vec<PathBuf>,
     dests: Vec<PathBuf>,
     on_clash: Clash,
+    /// For a job that undoes an operation: what the operation did, and the
+    /// operation in words. Such a job does only that.
+    undo: Option<(Done, String)>,
     /// The folder the job's items were picked in. Settling a conflict inside
     /// a moved folder moves a nested item; the folders it leaves empty are
     /// removed up to here.
@@ -140,6 +160,7 @@ pub struct Jobs {
     quit: Quit,
     quit_focus: FocusHandle,
     ticking: bool,
+    last: Last,
 }
 
 impl EventEmitter<JobDone> for Jobs {}
@@ -157,6 +178,7 @@ impl Jobs {
             quit: Quit::No,
             quit_focus: cx.focus_handle(),
             ticking: false,
+            last: Last::Nothing,
         }
     }
 
@@ -181,9 +203,52 @@ impl Jobs {
     }
 
     fn queue(&mut self, job: Job, cx: &mut Context<Self>) {
+        self.last = Last::Running(job.progress.clone());
         self.list.push(job);
         self.schedule(cx);
         cx.notify();
+    }
+
+    /// Makes `last` the operation Ctrl+Z undoes.
+    pub fn remember(&mut self, last: Last) {
+        self.last = last;
+    }
+
+    /// Starts undoing the last file operation as a job whose outcome goes to
+    /// `origin`, or says why there's nothing to start.
+    pub fn undo(&mut self, origin: WeakEntity<Pane>, cx: &mut Context<Self>) -> Option<String> {
+        match std::mem::replace(&mut self.last, Last::Nothing) {
+            Last::Did(done, what) => {
+                // Where items move back from and to, so the job waits for jobs on the same disks.
+                let (sources, dests) = match &done {
+                    Done::Transferred { placed, .. } => placed
+                        .iter()
+                        .map(|p| (p.dest.clone(), p.source.clone()))
+                        .unzip(),
+                    _ => Default::default(),
+                };
+                let mut job = Job::new(
+                    Transfer::Move,
+                    sources,
+                    dests,
+                    Clash::Skip,
+                    origin,
+                    PathBuf::new(),
+                );
+                job.undo = Some((done, what));
+                self.queue(job, cx);
+                None
+            }
+            Last::Nothing => Some("Nothing to undo".into()),
+            Last::Running(progress) => {
+                self.last = Last::Running(progress);
+                Some("The last operation is still running".into())
+            }
+            Last::Permanent => {
+                self.last = Last::Permanent;
+                Some("Can't undo a permanent delete".into())
+            }
+        }
     }
 
     fn active(&self) -> usize {
@@ -218,20 +283,27 @@ impl Jobs {
         job.state = State::Running;
         let (sources, dests, how) = (job.sources.clone(), job.dests.clone(), job.how);
         let (on_clash, within) = (job.on_clash, job.within.clone());
+        let undoing = job.undo.as_ref().map(|(done, _)| done.clone());
         let progress = job.progress.clone();
         let running = cx.background_executor().spawn(async move {
-            let report = transfer::run(&sources, &dests, how, on_clash, &progress);
-            if how == Transfer::Move {
-                for source in &report.finished {
-                    transfer::remove_empty_parents(source, &within);
+            let report = match &undoing {
+                Some(done) => undo::undo(done, &progress),
+                None => {
+                    let report = transfer::run(&sources, &dests, how, on_clash, &progress);
+                    if how == Transfer::Move {
+                        for source in &report.finished {
+                            transfer::remove_empty_parents(source, &within);
+                        }
+                    }
+                    report
                 }
-            }
-            report
+            };
+            (report, SystemTime::now())
         });
         let progress = job.progress.clone();
         cx.spawn(async move |this, cx| {
-            let report = running.await;
-            this.update(cx, |this, cx| this.finish(&progress, report, cx))
+            let (report, at) = running.await;
+            this.update(cx, |this, cx| this.finish(&progress, report, at, cx))
                 .ok();
         })
         .detach();
@@ -272,7 +344,14 @@ impl Jobs {
         .detach();
     }
 
-    fn finish(&mut self, progress: &Arc<Progress>, report: Report, cx: &mut Context<Self>) {
+    /// Wraps up the job with `progress`, which ended at `at` as `report` says.
+    fn finish(
+        &mut self,
+        progress: &Arc<Progress>,
+        mut report: Report,
+        at: SystemTime,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ix) = self
             .list
             .iter()
@@ -281,22 +360,45 @@ impl Jobs {
             return;
         };
         let job = &self.list[ix];
-        let moved_from = job.sources.iter().filter(|_| job.how == Transfer::Move);
-        let mut changed: Vec<PathBuf> = job
-            .dests
-            .iter()
-            .chain(moved_from)
-            .filter_map(|p| p.parent().map(Path::to_path_buf))
-            .collect();
-        if job.how == Transfer::Move {
-            changed.push(job.within.clone());
+        let (changed, message) = match &job.undo {
+            Some((done, what)) => (done.folders(), Some(undone(what, &report))),
+            None => {
+                let moved_from = job.sources.iter().filter(|_| job.how == Transfer::Move);
+                let mut changed: Vec<PathBuf> = job
+                    .dests
+                    .iter()
+                    .chain(moved_from)
+                    .filter_map(|p| p.parent().map(Path::to_path_buf))
+                    .collect();
+                if job.how == Transfer::Move {
+                    changed.push(job.within.clone());
+                }
+                changed.sort();
+                changed.dedup();
+                (changed, None)
+            }
+        };
+        if matches!(&self.last, Last::Running(p) if Arc::ptr_eq(p, progress)) {
+            let placed = std::mem::take(&mut report.placed);
+            let made = std::mem::take(&mut report.made);
+            self.last = if job.undo.is_none() && !(placed.is_empty() && made.is_empty()) {
+                let (verb, what, to) = job.parts();
+                let done = Done::Transferred {
+                    how: job.how,
+                    placed,
+                    made,
+                    at,
+                };
+                Last::Did(done, format!("{verb} of {what} to {to}"))
+            } else {
+                Last::Nothing
+            };
         }
-        changed.sort();
-        changed.dedup();
         cx.emit(JobDone {
             origin: job.origin.clone(),
             finished: report.finished.clone(),
             changed,
+            message,
         });
         if report.has_problems() {
             // The cursor on the job's row drops into the list as it appears, ready for a key.
@@ -320,7 +422,10 @@ impl Jobs {
 
     /// Removes job `ix`, keeping the cursor on the job it was on.
     fn remove(&mut self, ix: usize) {
-        self.list.remove(ix);
+        let job = self.list.remove(ix);
+        if matches!(&self.last, Last::Running(p) if Arc::ptr_eq(p, &job.progress)) {
+            self.last = Last::Nothing;
+        }
         if ix < self.selected {
             self.selected -= 1;
         } else if ix == self.selected {
@@ -513,23 +618,7 @@ impl Jobs {
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (fraction, status) = job.status();
-        let verb = match job.how {
-            Transfer::Copy => "Copy",
-            Transfer::Move => "Move",
-        };
-        let what = match job.sources.as_slice() {
-            [one] => one
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            many => format!("{} items", many.len()),
-        };
-        let to = job
-            .dests
-            .first()
-            .and_then(|d| d.parent())
-            .map_or(String::new(), |d| d.display().to_string());
+        let (verb, what, to) = job.parts();
         let finished = matches!(job.state, State::Finished(_));
         let fill = if finished || job.progress.paused.load(Relaxed) {
             theme.warning
@@ -553,7 +642,10 @@ impl Jobs {
         };
         let row = h_flex()
             .id(("job", ix))
-            .aria_label(format!("{verb} {what} to {to}: {status}"))
+            .aria_label(match to.as_str() {
+                "" => format!("{verb} {what}: {status}"),
+                to => format!("{verb} {what} to {to}: {status}"),
+            })
             .px_3()
             .py_1()
             .gap_3()
@@ -566,7 +658,7 @@ impl Jobs {
                 div()
                     .w(px(36.))
                     .text_color(theme.muted_foreground)
-                    .child(verb.to_lowercase()),
+                    .child(verb),
             )
             .child(
                 h_flex()
@@ -581,16 +673,18 @@ impl Jobs {
                             .text_ellipsis()
                             .child(what),
                     )
-                    .child("→")
-                    // The end of a path names the folder, so a long one loses its start.
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis_start()
-                            .child(to),
-                    ),
+                    .when(!to.is_empty(), |this| {
+                        this.child("→")
+                            // The end of a path names the folder, so a long one loses its start.
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis_start()
+                                    .child(to),
+                            )
+                    }),
             )
             .child(
                 div()
@@ -759,6 +853,38 @@ impl Jobs {
     }
 }
 
+/// What the status line says after undoing `what`, naming the items left alone.
+fn undone(what: &str, report: &Report) -> String {
+    let verb = if report.cancelled {
+        "Stopped undoing"
+    } else {
+        "Undid"
+    };
+    let mut message = format!("{verb} {what}");
+    if !report.left.is_empty() {
+        let mut names: Vec<String> = report
+            .left
+            .iter()
+            .take(3)
+            .map(|p| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        if report.left.len() > 3 {
+            names.push("...".into());
+        }
+        let count = report.left.len();
+        message.push_str(&format!(
+            " · {count} changed since, left alone: {}",
+            names.join(", ")
+        ));
+    }
+    message
+}
+
 /// The size and the modification time of an item in a conflict list.
 fn describe(meta: &Metadata) -> (String, String) {
     let size = if meta.is_dir() {
@@ -794,6 +920,7 @@ impl Job {
             sources,
             dests,
             on_clash,
+            undo: None,
             within,
             disks,
             origin,
@@ -801,6 +928,32 @@ impl Job {
             state: State::Queued,
             samples: VecDeque::new(),
         }
+    }
+
+    /// The job in words for its row: a verb, what it acts on, and the folder
+    /// it puts things in; for an undo, the operation it undoes and no folder.
+    fn parts(&self) -> (&'static str, String, String) {
+        if let Some((_, what)) = &self.undo {
+            return ("undo", what.clone(), String::new());
+        }
+        let verb = match self.how {
+            Transfer::Copy => "copy",
+            Transfer::Move => "move",
+        };
+        let what = match self.sources.as_slice() {
+            [one] => one
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            many => format!("{} items", many.len()),
+        };
+        let to = self
+            .dests
+            .first()
+            .and_then(|d| d.parent())
+            .map_or(String::new(), |d| d.display().to_string());
+        (verb, what, to)
     }
 
     /// Items it left for the user to decide on, once finished.

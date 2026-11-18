@@ -5,6 +5,7 @@
 mod marks;
 pub mod ops;
 pub mod transfer;
+pub mod undo;
 
 pub use marks::Marks;
 

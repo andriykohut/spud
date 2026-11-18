@@ -50,6 +50,16 @@ pub struct Conflict {
     pub existing: fs::Metadata,
 }
 
+/// An item a transfer put in place, and where it came from.
+#[derive(Debug, Clone)]
+pub struct Placed {
+    /// Where it came from; after a copy it's still there.
+    pub source: PathBuf,
+    pub dest: PathBuf,
+    /// Whether an item already at `dest` went to the Recycle Bin for it.
+    pub replaced: bool,
+}
+
 /// How far a running transfer has got, and requests to pause or cancel it.
 /// The transfer updates and reads it as it goes, so another thread can use it
 /// at any time.
@@ -90,6 +100,13 @@ pub struct Report {
     pub failed: Vec<(PathBuf, String)>,
     /// Whether it stopped early because it was cancelled.
     pub cancelled: bool,
+    /// What it put in place, outermost items only: a folder it created
+    /// stands for everything in it.
+    pub placed: Vec<Placed>,
+    /// Folders it created to hold missing destinations, each inside the one before.
+    pub made: Vec<PathBuf>,
+    /// Items an undo left alone because they changed since the operation.
+    pub left: Vec<PathBuf>,
 }
 
 impl Report {
@@ -211,6 +228,7 @@ pub fn run(
         done: 0,
         skipped: 0,
         interrupted: false,
+        inside_new: false,
         report: Report::default(),
     };
     if let Err(problem) = check(sources, dests) {
@@ -226,11 +244,17 @@ pub fn run(
     for (src, dst) in sources.iter().zip(dests) {
         let problems = copier.problems();
         copier.interrupted = false;
-        if let Some(parent) = dst.parent()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            copier.fail(src, e.to_string());
-            continue;
+        if let Some(parent) = dst.parent() {
+            let missing: Vec<PathBuf> = parent
+                .ancestors()
+                .take_while(|a| !a.as_os_str().is_empty() && a.symlink_metadata().is_err())
+                .map(Path::to_path_buf)
+                .collect();
+            if let Err(e) = fs::create_dir_all(parent) {
+                copier.fail(src, e.to_string());
+                continue;
+            }
+            copier.report.made.extend(missing.into_iter().rev());
         }
         copier.transfer(src, dst);
         if copier.interrupted {
@@ -254,6 +278,9 @@ struct Copier<'a> {
     skipped: usize,
     /// Whether a cancel stopped the current source part way.
     interrupted: bool,
+    /// Whether the item being transferred is inside a folder this transfer
+    /// created, or a temporary copy, so it isn't noted in `report.placed`.
+    inside_new: bool,
     report: Report,
 }
 
@@ -267,6 +294,16 @@ impl Copier<'_> {
         match self.how {
             Transfer::Copy => self.copy(src, dst),
             Transfer::Move => self.move_item(src, dst),
+        }
+    }
+
+    fn place(&mut self, src: &Path, dst: &Path, replaced: bool) {
+        if !self.inside_new {
+            self.report.placed.push(Placed {
+                source: src.to_path_buf(),
+                dest: dst.to_path_buf(),
+                replaced,
+            });
         }
     }
 
@@ -320,10 +357,10 @@ impl Copier<'_> {
         let renamed = self.how == Transfer::Move && os::rename_no_replace(src, &temp).is_ok();
         if !renamed {
             // A move across drives copies, and deletes the original only once the swap is done.
-            let (how, problems) = (self.how, self.problems());
-            self.how = Transfer::Copy;
+            let (how, inside_new, problems) = (self.how, self.inside_new, self.problems());
+            (self.how, self.inside_new) = (Transfer::Copy, true);
             self.copy(src, &temp);
-            self.how = how;
+            (self.how, self.inside_new) = (how, inside_new);
             if self.problems() > problems || self.interrupted {
                 let _ = remove(&temp);
                 return;
@@ -345,11 +382,13 @@ impl Copier<'_> {
         }
         if self.how == Transfer::Move && !renamed {
             if tree_size(dst) != tree_size(src) {
-                self.fail(src, "the copy came out a different size".into());
-            } else if let Err(e) = remove(src) {
-                self.fail(src, e.to_string());
+                return self.fail(src, "the copy came out a different size".into());
+            }
+            if let Err(e) = remove(src) {
+                return self.fail(src, e.to_string());
             }
         }
+        self.place(src, dst, true);
     }
 
     /// Waits while paused; false, noting the interruption, once cancelled.
@@ -366,7 +405,7 @@ impl Copier<'_> {
             return;
         }
         let Err(e) = os::rename_no_replace(src, dst) else {
-            return;
+            return self.place(src, dst, false);
         };
         if e.kind() == io::ErrorKind::CrossesDevices {
             self.progress.total.fetch_add(tree_size(src), Relaxed);
@@ -407,17 +446,23 @@ impl Copier<'_> {
             return;
         }
         if meta.is_dir() {
-            let made = fs::create_dir(dst).or_else(|e| match e.kind() {
-                io::ErrorKind::AlreadyExists if is_dir(dst) => Ok(()),
-                _ => Err(e),
-            });
-            let children = made.and_then(|()| children(src));
-            match children {
+            let new = match fs::create_dir(dst) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_dir(dst) => false,
+                Err(e) => return self.fail(src, e.to_string()),
+            };
+            if new {
+                self.place(src, dst, false);
+            }
+            match children(src) {
                 Ok(children) => {
+                    let inside_new = self.inside_new;
+                    self.inside_new |= new;
                     for child in children {
                         let name = child.file_name().unwrap_or_default();
                         self.copy(&child, &dst.join(name));
                     }
+                    self.inside_new = inside_new;
                 }
                 Err(e) => return self.fail(src, e.to_string()),
             }
@@ -437,9 +482,11 @@ impl Copier<'_> {
                     self.fail(src, "the copy came out a different size".into());
                 } else if let Err(e) = remove(src) {
                     self.fail(src, e.to_string());
+                } else {
+                    self.place(src, dst, false);
                 }
             }
-            Ok(()) => {}
+            Ok(()) => self.place(src, dst, false),
             // Something took the name since the check above.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if self.clash(src, dst) {

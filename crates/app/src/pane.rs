@@ -22,9 +22,10 @@ use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
     Entry, Marks, find_prefix, format_size, list_dir, ops,
     transfer::{self, Clash, Transfer},
+    undo::Done,
 };
 
-use crate::jobs::Jobs;
+use crate::jobs::{Jobs, Last};
 
 actions!(
     pane,
@@ -296,6 +297,8 @@ struct Outcome {
     /// Entries to mark again.
     mark: HashSet<PathBuf>,
     error: Option<String>,
+    /// What Ctrl+Z will undo, if the operation changed what it undoes.
+    last: Option<Last>,
 }
 
 impl Outcome {
@@ -325,6 +328,9 @@ pub struct Pane {
     op_error: Option<SharedString>,
     /// What a running file operation is doing, shown in the status bar.
     busy: Option<SharedString>,
+    /// A word on the last thing done, such as an undo, shown in the status
+    /// bar until the next file operation starts.
+    note: Option<SharedString>,
     find: String,
     last_key: Instant,
     prompt: Option<Prompt>,
@@ -380,6 +386,7 @@ impl Pane {
             error: None,
             op_error: None,
             busy: None,
+            note: None,
             find: String::new(),
             last_key: Instant::now(),
             prompt: None,
@@ -646,10 +653,28 @@ impl Pane {
         let next = self.nearest_survivor(&paths, cx);
         let items = if paths.len() == 1 { "item" } else { "items" };
         let busy = format!("Deleting {} {items}...", paths.len());
-        self.run_op(busy, Vec::new(), cx, move || Outcome {
-            select: next,
-            error: ops::delete(&paths, how).err().map(|e| e.to_string()),
-            ..Outcome::default()
+        let what = match paths.as_slice() {
+            [one] => format!("delete of {}", file_name(one)),
+            many => format!("delete of {} items", many.len()),
+        };
+        self.run_op(busy, Vec::new(), cx, move || {
+            let failed = ops::delete(&paths, how).err();
+            let still_there = failed.as_ref().map_or(&[][..], |e| &e.paths[..]);
+            let binned: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|p| !still_there.contains(p))
+                .collect();
+            let last = match how {
+                ops::Delete::Permanently => Some(Last::Permanent),
+                ops::Delete::ToTrash if binned.is_empty() => None,
+                ops::Delete::ToTrash => Some(Last::Did(Done::Binned(binned), what)),
+            };
+            Outcome {
+                select: next,
+                error: failed.map(|e| e.to_string()),
+                last,
+                ..Outcome::default()
+            }
         });
     }
 
@@ -665,6 +690,7 @@ impl Pane {
     ) {
         self.busy = Some(busy.into());
         self.op_error = None;
+        self.note = None;
         cx.notify();
         let running = cx.background_executor().spawn(async move { op() });
         cx.spawn(async move |this, cx| {
@@ -676,12 +702,21 @@ impl Pane {
                 changed.push(dir.clone());
                 this.navigate(dir, outcome.select, outcome.mark, cx);
                 this.op_error = outcome.error.map(Into::into);
+                if let Some(last) = outcome.last {
+                    this.jobs.update(cx, |jobs, _| jobs.remember(last));
+                }
                 cx.emit(Changed(changed));
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Shows `note` in the status bar until the next file operation starts.
+    pub fn set_note(&mut self, note: String, cx: &mut Context<Self>) {
+        self.note = Some(note.into());
+        cx.notify();
     }
 
     /// Opens the bar for copying or moving the targets to `to`, with the name
@@ -787,7 +822,17 @@ impl Pane {
                 };
                 self.cancel_field(&CancelField, window, cx);
                 self.run_op("Creating folder...".into(), Vec::new(), cx, move || {
-                    Outcome::landing(ops::new_folder(&dir, &name), None)
+                    let made = ops::new_folder(&dir, &name);
+                    let last = made.as_ref().ok().map(|(_, made)| {
+                        Last::Did(
+                            Done::MadeFolders(made.clone()),
+                            format!("new folder {name}"),
+                        )
+                    });
+                    Outcome {
+                        last,
+                        ..Outcome::landing(made.map(|(listed, _)| listed), None)
+                    }
                 });
                 return;
             }
@@ -824,7 +869,21 @@ impl Pane {
         };
         self.cancel_field(&CancelField, window, cx);
         self.run_op("Renaming...".into(), Vec::new(), cx, move || {
-            Outcome::landing(ops::rename(&path, &name), Some(path))
+            let renamed = ops::rename(&path, &name);
+            let last = renamed.as_ref().ok().map(|to| {
+                let what = format!("rename of {} to {name}", file_name(&path));
+                Last::Did(
+                    Done::Renamed {
+                        from: path.clone(),
+                        to: to.clone(),
+                    },
+                    what,
+                )
+            });
+            Outcome {
+                last,
+                ..Outcome::landing(renamed, Some(path))
+            }
         });
     }
 
@@ -1063,11 +1122,21 @@ impl Render for Pane {
                                 )
                             })
                     }
-                    None => div()
+                    None => h_flex()
                         .px_3()
                         .py_1()
+                        .gap_1()
                         .text_sm()
                         .text_color(theme.muted_foreground)
+                        .children(self.note.clone().map(|note| {
+                            div()
+                                .id("pane-note")
+                                .flex_none()
+                                .aria_label(note.clone())
+                                .text_color(theme.foreground)
+                                .child(format!("{note} |"))
+                                .test_support()
+                        }))
                         .child(status),
                 },
             })
@@ -1138,6 +1207,13 @@ fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
         ),
         many => format!("{verb} {} items to", many.len()),
     }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn clash_name(on_clash: Clash) -> &'static str {
@@ -1363,6 +1439,18 @@ mod tests {
         /// The text of `name` in the right pane's folder; empty if it isn't there.
         fn other_says(&self, name: &str) -> String {
             fs::read_to_string(self.other.join(name)).unwrap_or_default()
+        }
+
+        /// What the status bar says about the last thing done; empty if nothing.
+        fn note(&mut self) -> String {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let note = window.try_find("pane-note")?;
+                    Some(note.label().unwrap_or_default().to_string())
+                })
+                .unwrap()
+                .unwrap_or_default()
         }
 
         /// Clicks the window's close button; true if the window closed.
@@ -2142,5 +2230,155 @@ mod tests {
         ui.press("down alt-c tab enter");
         assert_eq!(ui.other_says("a.txt"), "old file");
         assert!(!ui.shows("jobs-strip"));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_brings_back_a_file_deleted_to_the_bin(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-delete");
+        let _cleanup = BinCleanup(ui.dir.clone());
+        ui.press("down delete");
+        assert!(!ui.exists("a.txt"));
+        ui.press("ctrl-z");
+        assert!(ui.exists("a.txt"));
+        assert!(ui.binned().is_empty(), "it left the Recycle Bin");
+        assert_eq!(ui.note(), "Undid delete of a.txt");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_renames_back(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-rename");
+        ui.press("down f2").type_text("x").press("enter");
+        assert!(ui.exists("x.txt"));
+        ui.press("ctrl-z");
+        assert!(ui.exists("a.txt"));
+        assert!(!ui.exists("x.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_removes_a_new_folder_with_the_folders_made_for_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-mkdir");
+        ui.press("ctrl-shift-n").type_text("n1/n2").press("enter");
+        assert!(ui.dir.join("n1").join("n2").is_dir());
+        ui.press("ctrl-z");
+        assert!(!ui.exists("n1"));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_leaves_a_new_folder_that_got_something_in_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-mkdir-used");
+        ui.press("ctrl-shift-n").type_text("n1").press("enter");
+        fs::write(ui.dir.join("n1").join("mine.txt"), "").unwrap();
+        ui.press("ctrl-z");
+        assert!(ui.dir.join("n1").join("mine.txt").is_file());
+        assert!(ui.note().contains("left alone: n1"), "{}", ui.note());
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_bins_the_copies_and_nothing_else(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-copy");
+        fs::write(ui.other.join("z.txt"), "theirs").unwrap();
+        let _cleanup = BinCleanup(ui.other.clone());
+        ui.press("insert insert alt-c enter").press("ctrl-z");
+        assert!(!ui.other.join("a.txt").exists());
+        assert!(!ui.other.join("dir").exists());
+        assert_eq!(ui.other_says("z.txt"), "theirs");
+        assert!(ui.exists("a.txt"), "the original stays");
+        let mut binned: Vec<_> = binned_items(&ui.other)
+            .into_iter()
+            .map(|item| item.name.to_string_lossy().into_owned())
+            .collect();
+        binned.sort();
+        assert_eq!(binned, ["a.txt", "dir"], "a copied folder goes as one item");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_leaves_a_copy_changed_since(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-copy-changed");
+        let _cleanup = BinCleanup(ui.other.clone());
+        ui.press("down insert insert alt-c enter");
+        let tomorrow = std::time::SystemTime::now() + Duration::from_secs(86_400);
+        set_modified(&ui.other.join("a.txt"), tomorrow);
+        ui.press("ctrl-z");
+        assert!(ui.other.join("a.txt").exists(), "edited since, so kept");
+        assert!(!ui.other.join("b.txt").exists());
+        let note = ui.note();
+        assert!(
+            note.ends_with("1 changed since, left alone: a.txt"),
+            "{note}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_moves_a_merged_folder_back(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-move-merge");
+        fs::create_dir(ui.other.join("dir")).unwrap();
+        fs::write(ui.other.join("dir").join("theirs.txt"), "").unwrap();
+        ui.press("alt-m enter");
+        assert!(!ui.exists("dir"));
+        ui.press("ctrl-z");
+        assert!(ui.dir.join("dir").join("inner.txt").is_file());
+        assert!(!ui.other.join("dir").join("inner.txt").exists());
+        assert!(ui.other.join("dir").join("theirs.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_after_an_overwrite_brings_the_old_file_back(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "undo-overwrite");
+        let _cleanup = BinCleanup(ui.other.clone());
+        ui.press("down alt-c tab tab enter");
+        assert_eq!(ui.other_says("a.txt"), "new");
+        ui.press("ctrl-z");
+        assert_eq!(ui.other_says("a.txt"), "old file");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_removes_the_folders_a_copy_made(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-copy-mkdir");
+        // A name of its own, as the Recycle Bin cleanup goes by the folder's name.
+        let deep = format!("spud-{}-deep", std::process::id());
+        let _cleanup = BinCleanup(ui.other.join("new").join(&deep));
+        let to = ui.other_folder(&["new", &deep]);
+        ui.press("down alt-c ctrl-a").type_text(&to).press("enter");
+        assert!(ui.other.join("new").join(&deep).join("a.txt").is_file());
+        ui.press("ctrl-z");
+        assert!(!ui.other.join("new").exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_second_ctrl_z_has_nothing_to_undo(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-twice");
+        ui.press("down f2").type_text("x").press("enter");
+        ui.press("ctrl-z").press("ctrl-z");
+        assert_eq!(ui.note(), "Nothing to undo");
+        assert!(ui.exists("a.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_cant_undo_a_permanent_delete(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-perm");
+        let _cleanup = BinCleanup(ui.dir.clone());
+        ui.press("down delete")
+            .press("shift-delete enter")
+            .press("ctrl-z");
+        assert_eq!(ui.note(), "Can't undo a permanent delete");
+        assert!(!ui.exists("a.txt"), "the delete before it stays done");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_waits_for_a_running_copy(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-running");
+        ui.press_now("down alt-c enter ctrl-z");
+        assert_eq!(ui.note(), "The last operation is still running");
+        ui.wait();
+        assert!(ui.other.join("a.txt").is_file(), "the copy wasn't undone");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_in_a_text_field_undoes_typing_not_files(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "undo-in-field");
+        let _cleanup = BinCleanup(ui.dir.clone());
+        ui.press("down delete");
+        ui.press("f2").type_text("x").press("ctrl-z escape");
+        assert!(!ui.exists("a.txt"), "the delete wasn't undone");
     }
 }
