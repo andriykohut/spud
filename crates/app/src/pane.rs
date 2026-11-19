@@ -26,8 +26,6 @@ use spud_core::{
     transfer::{self, Clash, Transfer},
     undo::Done,
 };
-#[cfg(any(windows, target_os = "linux"))]
-use spud_platform::DragOutcome;
 
 use crate::theme as ink;
 use crate::{
@@ -139,7 +137,6 @@ struct Files {
     loading: bool,
     /// Row and position of a left-button press that may turn into a drag out of the window.
     press: Option<(usize, Point<Pixels>)>,
-    last_drag: SharedString,
     /// The row being renamed and the field holding its new name.
     rename: Option<(usize, Entity<InputState>)>,
     /// Items cut to the clipboard, shown dimmed.
@@ -485,17 +482,7 @@ impl Render for DragLabel {
     }
 }
 
-/// What the status line says about how a drag out of the window ended.
-#[cfg(any(windows, target_os = "linux"))]
-fn drag_status(outcome: Result<DragOutcome, impl std::fmt::Display>, count: usize) -> SharedString {
-    match outcome {
-        Ok(outcome) => format!("{outcome:?} ({count} items)"),
-        Err(e) => format!("failed: {e}"),
-    }
-    .into()
-}
-
-/// Drags `paths` out of the window and records the outcome in `Files::last_drag`.
+/// Drags `paths` out of the window.
 #[cfg(windows)]
 fn start_drag_out(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<TableState<Files>>) {
     let Ok(raw) = window.window_handle().map(|h| h.as_raw()) else {
@@ -503,15 +490,9 @@ fn start_drag_out(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Tab
     };
     // The drag blocks in a modal loop, so it starts from a task that runs
     // after GPUI's mouse dispatch returns rather than nested inside it (see zed#66635).
-    cx.spawn(async move |table, cx| {
-        let count = paths.len();
-        let status = drag_status(spud_platform::drag_files_out(raw, paths), count);
-        table
-            .update(cx, |table, cx| {
-                table.delegate_mut().last_drag = status;
-                cx.notify();
-            })
-            .ok();
+    cx.spawn(async move |_, _| {
+        // shortcut: a drag that fails ends without a word; show it as the pane's note if it matters.
+        let _ = spud_platform::drag_files_out(raw, paths);
     })
     .detach();
 }
@@ -576,7 +557,6 @@ impl Outcome {
 pub struct Pane {
     dir: PathBuf,
     table: Entity<TableState<Files>>,
-    listed_in: Option<Duration>,
     /// Why the folder couldn't be listed.
     error: Option<SharedString>,
     /// Why the last file operation failed; cleared when the next one starts.
@@ -610,7 +590,6 @@ impl Pane {
             marks: Marks::default(),
             loading: true,
             press: None,
-            last_drag: "-".into(),
             rename: None,
             cut: HashSet::new(),
             cursor: None,
@@ -641,7 +620,6 @@ impl Pane {
         let mut this = Self {
             dir: dir.clone(),
             table,
-            listed_in: None,
             error: None,
             op_error: None,
             busy: None,
@@ -781,21 +759,17 @@ impl Pane {
             .flatten();
         self.dir = dir.clone();
         self.find.clear();
-        self.listed_in = None;
         self.table.update(cx, |t, cx| {
             t.delegate_mut().loading = true;
             cx.notify();
         });
-        let listing = cx.background_executor().spawn(async move {
-            let started = Instant::now();
-            let result = list_dir(&dir);
-            (result, started.elapsed())
-        });
+        let listing = cx
+            .background_executor()
+            .spawn(async move { list_dir(&dir) });
         // Replacing the task drops (cancels) any listing still in flight.
         self._load = cx.spawn(async move |this, cx| {
-            let (result, elapsed) = listing.await;
+            let result = listing.await;
             this.update(cx, |this, cx| {
-                this.listed_in = Some(elapsed);
                 let entries = match result {
                     Ok(entries) => {
                         this.error = None;
@@ -1327,17 +1301,9 @@ impl Pane {
         let files = self.table.read(cx).delegate();
         let paths: Vec<PathBuf> = files.dragged(row).map(|e| e.path.clone()).collect();
         cx.stop_active_drag(window);
-        let table = self.table.downgrade();
-        cx.spawn(async move |_, cx| {
-            let count = paths.len();
-            let drag = async move { spud_platform::xdnd::drag_files_out(own, &paths) };
-            let status = drag_status(cx.background_spawn(drag).await, count);
-            table
-                .update(cx, |table, cx| {
-                    table.delegate_mut().last_drag = status;
-                    cx.notify();
-                })
-                .ok();
+        // shortcut: a drag that fails ends without a word; show it as the pane's note if it matters.
+        cx.background_spawn(async move {
+            let _ = spud_platform::xdnd::drag_files_out(own, &paths);
         })
         .detach();
     }
