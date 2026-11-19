@@ -14,6 +14,7 @@ mod clipboard;
 mod jobs;
 mod palette;
 mod pane;
+mod theme;
 mod viewer;
 mod workspace;
 
@@ -34,6 +35,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            theme::init(cx);
             pane::bind_keys(cx);
             workspace::bind_keys(cx);
             jobs::bind_keys(cx);

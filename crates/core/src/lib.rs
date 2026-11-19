@@ -26,6 +26,8 @@ pub struct Entry {
     pub is_dir: bool,
     /// Size in bytes as the OS reports it (0 for folders on Windows).
     pub size: u64,
+    /// When the item was last modified; `None` if the OS doesn't say.
+    pub modified: Option<SystemTime>,
 }
 
 /// Lists `dir` with folders first, then by case-insensitive name.
@@ -43,6 +45,7 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
                 name,
                 path: e.path(),
                 is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
+                modified: meta.as_ref().and_then(|m| m.modified().ok()),
                 size: meta.map_or(0, |m| m.len()),
             }
         })
@@ -58,18 +61,19 @@ pub fn find_prefix(entries: &[Entry], prefix: &str) -> Option<usize> {
     entries.iter().position(|e| e.lower.starts_with(&prefix))
 }
 
-/// Formats a byte count for display, such as `512 B` or `1.5 KB` (1 KB = 1024 B).
+/// Formats a byte count for display in as few characters as it takes, such
+/// as `512`, `1.5k` or `5.0M` (1k = 1024 bytes).
 pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["", "k", "M", "G", "T"];
     let (mut value, mut unit) = (bytes as f64, 0);
     while value >= 1024.0 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
     if unit == 0 {
-        format!("{bytes} B")
+        bytes.to_string()
     } else {
-        format!("{value:.1} {}", UNITS[unit])
+        format!("{value:.1}{}", UNITS[unit])
     }
 }
 
@@ -77,6 +81,20 @@ pub fn format_size(bytes: u64) -> String {
 pub fn format_time(time: SystemTime) -> String {
     jiff::ZonedDateTime::try_from(time)
         .map_or_else(|_| "?".into(), |t| t.strftime("%Y-%m-%d %H:%M").to_string())
+}
+
+/// Formats an item's modified time for a file list, in the local time zone:
+/// `11-17 09:12` for a time in the current year, `2024-03-08` for any other.
+pub fn format_modified(time: SystemTime) -> String {
+    let Ok(time) = jiff::ZonedDateTime::try_from(time) else {
+        return "?".into();
+    };
+    let format = if time.year() == jiff::ZonedDateTime::now().year() {
+        "%m-%d %H:%M"
+    } else {
+        "%Y-%m-%d"
+    };
+    time.strftime(format).to_string()
 }
 
 #[cfg(test)]
@@ -137,9 +155,37 @@ mod tests {
 
     #[test]
     fn formats_sizes_with_binary_units() {
-        assert_eq!(format_size(0), "0 B");
-        assert_eq!(format_size(1023), "1023 B");
-        assert_eq!(format_size(1536), "1.5 KB");
-        assert_eq!(format_size(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_size(0), "0");
+        assert_eq!(format_size(1023), "1023");
+        assert_eq!(format_size(1536), "1.5k");
+        assert_eq!(format_size(5 * 1024 * 1024), "5.0M");
+        assert_eq!(format_size(3 << 40), "3.0T");
+    }
+
+    #[test]
+    fn a_listing_knows_when_each_item_was_modified() {
+        let dir = scratch_dir("modified");
+        let then = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::write(dir.join("old.txt"), "").unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .open(dir.join("old.txt"))
+            .unwrap();
+        file.set_modified(then).unwrap();
+
+        let entries = list_dir(&dir).unwrap();
+
+        assert_eq!(entries[0].modified, Some(then));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn modified_times_show_the_year_only_when_it_is_not_this_one() {
+        let now = SystemTime::now();
+        let this_year = format_modified(now);
+        let long_ago = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+
+        assert_eq!(this_year, format_time(now)[5..]);
+        assert_eq!(format_modified(long_ago), format_time(long_ago)[..10]);
     }
 }

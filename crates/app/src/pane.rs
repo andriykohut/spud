@@ -4,14 +4,14 @@
 use std::{
     collections::HashSet,
     ops::Range,
-    path::{MAIN_SEPARATOR, Path, PathBuf},
+    path::{Component, MAIN_SEPARATOR, Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Sizable as _, h_flex,
+        ActiveTheme as _, FocusableExt as _, Sizable as _, h_flex,
         input::{Input, InputEvent, InputState},
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_flex,
@@ -21,7 +21,7 @@ use gpui_kit::{
 #[cfg(any(windows, target_os = "linux"))]
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
-    Entry, Marks, find_prefix, format_size, list_dir, ops,
+    Entry, Marks, find_prefix, format_modified, format_size, list_dir, ops,
     recycle::BIN,
     transfer::{self, Clash, Transfer},
     undo::Done,
@@ -29,6 +29,7 @@ use spud_core::{
 #[cfg(any(windows, target_os = "linux"))]
 use spud_platform::DragOutcome;
 
+use crate::theme as ink;
 use crate::{
     jobs::{Jobs, Last},
     workspace,
@@ -143,11 +144,21 @@ struct Files {
     rename: Option<(usize, Entity<InputState>)>,
     /// Items cut to the clipboard, shown dimmed.
     cut: HashSet<PathBuf>,
+    /// The cursor's row, whether the pane has the focus, and the width left
+    /// for names: what the pane knows and the rows are drawn from.
+    cursor: Option<usize>,
+    active: bool,
+    name_width: Pixels,
 }
+
+/// The widths of the Size and Modified columns, paddings included.
+const SIZE_WIDTH: Pixels = px(84.);
+const MODIFIED_WIDTH: Pixels = px(124.);
+const ROW_HEIGHT: Pixels = px(22.);
 
 impl TableDelegate for Files {
     fn columns_count(&self, _: &App) -> usize {
-        2
+        3
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -155,10 +166,37 @@ impl TableDelegate for Files {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        match col_ix {
-            0 => Column::new("name", "Name").width(px(360.)),
-            _ => Column::new("size", "Size").width(px(110.)).text_right(),
-        }
+        let edges = |left: f32, right: f32| Edges {
+            left: px(left),
+            right: px(right),
+            ..Default::default()
+        };
+        let column = match col_ix {
+            0 => Column::new("name", "NAME")
+                .width(self.name_width)
+                .paddings(edges(14., 8.)),
+            1 => Column::new("size", "SIZE")
+                .width(SIZE_WIDTH)
+                .paddings(edges(0., 8.))
+                .text_right(),
+            _ => Column::new("modified", "MODIFIED")
+                .width(MODIFIED_WIDTH)
+                .paddings(edges(6., 14.))
+                .text_right(),
+        };
+        column.resizable(false).movable(false)
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .w_full()
+            .text_size(px(10.5))
+            .child(self.column(col_ix, cx).name)
     }
 
     fn render_td(
@@ -169,22 +207,63 @@ impl TableDelegate for Files {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let e = &self.entries[row_ix];
-        match (col_ix, &self.rename) {
-            (0, Some((row, input))) if *row == row_ix => {
-                let problem = problem(input, cx, |name| ops::rename_problem(&e.path, name));
-                name_field(input, problem.map(Message::Problem), cx).into_any_element()
+        let theme = cx.theme();
+        let lit = self.active && self.cursor == Some(row_ix);
+        if col_ix > 0 {
+            let text = match col_ix {
+                1 if e.is_dir => String::new(),
+                1 => format_size(e.size),
+                _ => e.modified.map(format_modified).unwrap_or_default(),
+            };
+            return div()
+                .id((if col_ix == 1 { "size" } else { "modified" }, row_ix))
+                .aria_label(text.clone())
+                .test_support()
+                .font_family(theme.mono_font_family.clone())
+                .text_size(theme.mono_font_size)
+                .text_color(if lit {
+                    rgb(ink::BRIGHT).into()
+                } else {
+                    theme.muted_foreground
+                })
+                .child(text)
+                .into_any_element();
+        }
+        if let Some((row, input)) = &self.rename
+            && *row == row_ix
+        {
+            let problem = problem(input, cx, |name| ops::rename_problem(&e.path, name));
+            return name_field(input, problem.map(Message::Problem), cx).into_any_element();
+        }
+        let color = if self.marks.is_marked(row_ix) {
+            theme.yellow
+        } else {
+            match (lit, self.active, e.is_dir) {
+                (true, ..) => rgb(ink::BRIGHT).into(),
+                (_, true, true) => theme.foreground,
+                (_, true, false) => rgb(ink::FILE).into(),
+                (_, false, true) => rgb(ink::FOLDER_INACTIVE).into(),
+                (_, false, false) => rgb(ink::FILE_INACTIVE).into(),
             }
-            // The row draws dimmed; the label says why.
-            (0, _) if self.cut.contains(&e.path) => div()
+        };
+        let name = h_flex()
+            .whitespace_nowrap()
+            .text_color(color)
+            .child(SharedString::from(e.name.clone()))
+            .when(e.is_dir, |name| {
+                name.font_weight(FontWeight::MEDIUM)
+                    .child(div().text_color(rgb(ink::FAINT)).child("/"))
+            });
+        // The row draws dimmed; the label says why.
+        if self.cut.contains(&e.path) {
+            return div()
                 .id(("cut", row_ix))
                 .aria_label(format!("{} (cut)", e.name))
                 .test_support()
-                .child(e.name.clone())
-                .into_any_element(),
-            (0, _) => SharedString::from(e.name.clone()).into_any_element(),
-            _ if e.is_dir => "<DIR>".into_any_element(),
-            _ => format_size(e.size).into_any_element(),
+                .child(name)
+                .into_any_element();
         }
+        name.into_any_element()
     }
 
     fn render_tr(
@@ -193,25 +272,44 @@ impl TableDelegate for Files {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        let accent = cx.theme().blue;
+        let theme = cx.theme();
+        let (fill, tick) = if self.active {
+            (ink::CURSOR, theme.blue)
+        } else {
+            (ink::CURSOR_INACTIVE, rgb(ink::TICK_INACTIVE).into())
+        };
+        let marked = theme.yellow;
         let renaming = self.rename.as_ref().is_some_and(|(row, _)| *row == row_ix);
         let row = div()
             .id(("row", row_ix))
+            .relative()
             .when(
                 self.entries
                     .get(row_ix)
                     .is_some_and(|e| self.cut.contains(&e.path)),
                 |row| row.opacity(0.5),
             )
-            .when(self.marks.is_marked(row_ix), |row| {
-                row.relative().bg(accent.opacity(0.12)).child(
+            .when(self.cursor == Some(row_ix), |row| {
+                row.child(div().absolute().inset_0().bg(rgb(fill))).child(
                     div()
                         .absolute()
                         .left_0()
-                        .top_0()
-                        .bottom_0()
+                        .top(px(3.))
+                        .bottom(px(3.))
                         .w(px(2.))
-                        .bg(accent),
+                        .rounded(px(1.))
+                        .bg(tick),
+                )
+            })
+            .when(self.marks.is_marked(row_ix), |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .left(px(6.))
+                        .top(px(9.))
+                        .size(px(4.))
+                        .rounded_full()
+                        .bg(marked),
                 )
             });
         // Clicks and drags in the rename field edit the name, not the marks.
@@ -503,6 +601,9 @@ impl Pane {
             last_drag: "-".into(),
             rename: None,
             cut: HashSet::new(),
+            cursor: None,
+            active: false,
+            name_width: px(360.),
         };
         let table = cx.new(|cx| TableState::new(files, window, cx));
         cx.subscribe_in(
@@ -1269,6 +1370,12 @@ impl Pane {
         }
         self.last_key = Instant::now();
         self.find.push_str(typed);
+        // The status line shows the typed name only until it resets.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FIND_RESET).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
         if let Some(ix) = find_prefix(&self.table.read(cx).delegate().entries, &self.find) {
             self.table.update(cx, |t, cx| t.set_selected_row(ix, cx));
         }
@@ -1289,35 +1396,47 @@ impl Render for Pane {
         let active = self.focus_handle(cx).contains_focused(window, cx);
         let table = self.table.read(cx);
         let files = table.delegate();
-        let selected = table
-            .selected_row()
-            .and_then(|ix| files.entries.get(ix))
-            .map_or("", |e| e.name.as_str());
-        let marked = match files.marks.count() {
-            0 => String::new(),
-            count => {
+        let count = files.entries.len();
+        let (summary, marked) = match files.marks.count() {
+            0 => {
+                let files = files.entries.iter().filter(|e| !e.is_dir);
+                let items = if count == 1 { "item" } else { "items" };
+                let size = format_size(files.map(|e| e.size).sum());
+                (format!("{count} {items} \u{b7} {size}"), false)
+            }
+            marked => {
                 let size = files.marks.marked().map(|ix| files.entries[ix].size).sum();
-                format!(" | {count} marked · {}", format_size(size))
+                (
+                    format!("{marked} marked \u{b7} {}", format_size(size)),
+                    true,
+                )
             }
         };
-        let busy = self
-            .busy
-            .as_ref()
-            .map_or(String::new(), |b| format!("{b} | "));
-        let status = format!(
-            "{busy}{} items{marked} | listed in {} | cursor: {} | find: \"{}\" | drag: {}",
-            files.entries.len(),
-            self.listed_in
-                .map_or("...".to_string(), |d| format!("{} ms", d.as_millis())),
-            selected,
-            self.find,
-            files.last_drag,
-        );
+        let position = match table.selected_row() {
+            Some(row) if count > 0 => format!("{} / {count}", row + 1),
+            _ => count.to_string(),
+        };
+        let cursor = table.selected_row();
+        // Half the window, less the margin and the gap the workspace leaves.
+        let width = window.viewport_size().width / 2. - px(7.);
+        let name_width = (width - SIZE_WIDTH - MODIFIED_WIDTH).max(px(120.));
+        self.table.update(cx, |table, cx| {
+            let files = table.delegate_mut();
+            files.cursor = cursor;
+            files.active = active;
+            if files.name_width != name_width {
+                files.name_width = name_width;
+                table.refresh(cx);
+            }
+        });
+        let parts = path_parts(&self.dir);
+        let last = parts.len() - 1;
         let theme = cx.theme();
-        let (header_bg, header_fg) = if active {
-            (theme.primary, theme.primary_foreground)
+        let mono = theme.mono_font_family.clone();
+        let here = if active {
+            theme.foreground
         } else {
-            (theme.muted, theme.muted_foreground)
+            rgb(ink::FOLDER_INACTIVE).into()
         };
 
         v_flex()
@@ -1349,13 +1468,42 @@ impl Render for Pane {
                 root
             })
             .size_full()
+            .rounded_t(px(6.))
+            .bg(rgb(if active {
+                ink::PANE
+            } else {
+                ink::PANE_INACTIVE
+            }))
             .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .bg(header_bg)
-                    .text_color(header_fg)
-                    .child(self.dir.display().to_string()),
+                h_flex()
+                    .id("pane-path")
+                    .aria_label(self.dir.display().to_string())
+                    .test_support()
+                    .flex_none()
+                    .h(px(32.))
+                    .px(px(14.))
+                    .overflow_hidden()
+                    .text_size(px(12.))
+                    .text_color(rgb(ink::QUIET))
+                    .children(parts.into_iter().enumerate().map(|(ix, part)| {
+                        h_flex()
+                            .flex_none()
+                            .child(
+                                div()
+                                    .when(ix == last, |part| {
+                                        part.font_weight(FontWeight::MEDIUM).text_color(here)
+                                    })
+                                    .child(part),
+                            )
+                            .when(ix < last, |part| {
+                                part.child(
+                                    div()
+                                        .mx(px(6.))
+                                        .text_color(rgb(ink::SEPARATOR))
+                                        .child(MAIN_SEPARATOR.to_string()),
+                                )
+                            })
+                    })),
             )
             .children(
                 self.error
@@ -1364,10 +1512,14 @@ impl Render for Pane {
                     .map(|e| div().px_3().text_color(theme.danger).child(e)),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(DataTable::new(&self.table).stripe(true)),
+                div().flex_1().min_h_0().child(
+                    DataTable::new(&self.table)
+                        .with_size(gpui_kit::component::Size::Size(ROW_HEIGHT))
+                        .header_row_height(ROW_HEIGHT)
+                        .bordered(false)
+                        // The cursor row and the pane's tone already show where the focus is.
+                        .focus_ring(false),
+                ),
             )
             .child(match &self.prompt {
                 Some(prompt) => {
@@ -1430,25 +1582,78 @@ impl Render for Pane {
                             })
                     }
                     None => h_flex()
+                        .flex_none()
+                        .h(px(26.))
+                        .px(px(14.))
+                        .gap_3()
                         .overflow_hidden()
-                        .px_3()
-                        .py_1()
-                        .gap_1()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
+                        .font_family(mono)
+                        .text_size(theme.mono_font_size)
+                        .text_color(rgb(ink::QUIET))
+                        .children(
+                            self.busy
+                                .as_ref()
+                                .map(|busy| div().flex_none().child(busy.to_string())),
+                        )
+                        .children(self.finding().then(|| {
+                            let find = format!("find: {}", self.find);
+                            div()
+                                .id("pane-find")
+                                .flex_none()
+                                .aria_label(find.clone())
+                                .child(find)
+                                .test_support()
+                        }))
                         .children(self.note.clone().map(|note| {
                             div()
                                 .id("pane-note")
                                 .flex_none()
                                 .aria_label(note.clone())
                                 .text_color(theme.foreground)
-                                .child(format!("{note} |"))
+                                .child(note)
                                 .test_support()
                         }))
-                        .child(status),
+                        .child(
+                            div()
+                                .id("pane-summary")
+                                .flex_none()
+                                .aria_label(summary.clone())
+                                .when(marked, |summary| summary.text_color(theme.yellow))
+                                .child(summary)
+                                .test_support(),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("pane-position")
+                                .flex_none()
+                                .aria_label(position.clone())
+                                .child(position)
+                                .test_support(),
+                        ),
                 },
             })
     }
+}
+
+/// The parts of `dir` as the path bar shows them, outermost first: the home
+/// folder is `~`, a Windows drive or network share is one part, and the root
+/// of a Unix path is an empty part (so the separator after it draws the
+/// leading slash) unless it is the whole path.
+fn path_parts(dir: &Path) -> Vec<String> {
+    let home = std::env::home_dir().and_then(|home| dir.strip_prefix(home).ok());
+    let mut parts: Vec<String> = home.map(|_| "~".to_string()).into_iter().collect();
+    for part in home.unwrap_or(dir).components() {
+        match part {
+            Component::RootDir if cfg!(windows) => {}
+            Component::RootDir => parts.push(String::new()),
+            part => parts.push(part.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    if parts == [""] {
+        parts[0] = MAIN_SEPARATOR.to_string();
+    }
+    parts
 }
 
 /// Why the name typed in `input` can't be used, according to `check`; `None`
@@ -1769,6 +1974,7 @@ mod tests {
             let dirs = [dir.clone(), other.clone()];
             let (window, workspace) = cx.update(|cx| {
                 gpui_kit::init(cx);
+                crate::theme::init(cx);
                 bind_keys(cx);
                 crate::workspace::bind_keys(cx);
                 crate::jobs::bind_keys(cx);
@@ -1947,6 +2153,25 @@ mod tests {
         /// What the viewer's header says; empty while it's closed.
         fn viewer_title(&mut self) -> String {
             self.label_of("viewer-title")
+        }
+
+        /// The accessible label of the left pane's element with `id`, which both
+        /// panes draw; empty if it isn't shown.
+        fn left(&mut self, id: impl Into<ElementId>) -> String {
+            let id = id.into();
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let elements = window.elements();
+                    let drawn = elements.iter().filter(|e| e.path().last() == Some(&id));
+                    let left = drawn.min_by(|a, b| {
+                        let x = |e: &gpui_kit::test::ElementSnapshot| e.bounds().origin.x;
+                        x(a).partial_cmp(&x(b)).unwrap()
+                    })?;
+                    Some(left.label().unwrap_or_default().to_string())
+                })
+                .unwrap()
+                .unwrap_or_default()
         }
 
         /// The accessible label of the element with `id`; empty if it isn't shown.
@@ -2829,6 +3054,74 @@ mod tests {
         assert_eq!(ui.shows("title-bar"), !cfg!(target_os = "linux"));
     }
 
+    #[gpui_kit::test]
+    fn the_status_line_sums_up_the_folder_or_the_marks_and_says_where_the_cursor_is(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = sample_dir("status");
+        fs::write(dir.join("a.txt"), vec![0; 2048]).unwrap();
+        fs::write(dir.join("b.txt"), vec![0; 1024]).unwrap();
+        let mut ui = Ui::open_in(cx, dir);
+        assert_eq!(ui.left("pane-summary"), "6 items · 3.0k");
+        assert_eq!(ui.left("pane-position"), "1 / 6");
+        ui.press("down");
+        assert_eq!(ui.left("pane-position"), "2 / 6");
+        ui.press("insert");
+        assert_eq!(ui.left("pane-summary"), "1 marked · 2.0k");
+        assert_eq!(ui.left("pane-position"), "3 / 6");
+    }
+
+    #[gpui_kit::test]
+    fn a_row_shows_its_size_and_when_it_was_modified_and_a_folder_shows_no_size(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = sample_dir("modified");
+        let then = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::write(dir.join("a.txt"), "12345").unwrap();
+        let file = fs::File::options().write(true).open(dir.join("a.txt"));
+        file.unwrap().set_modified(then).unwrap();
+        let mut ui = Ui::open_in(cx, dir);
+        assert_eq!(ui.left(("size", 0usize)), "");
+        assert_eq!(ui.left(("size", 1usize)), "5");
+        assert_eq!(ui.left(("modified", 1usize)), format_modified(then));
+    }
+
+    #[gpui_kit::test]
+    fn the_status_line_shows_the_name_being_typed(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "find-shown");
+        assert_eq!(ui.left("pane-find"), "");
+        ui.press("c");
+        assert_eq!(ui.left("pane-find"), "find: c");
+    }
+
+    #[gpui_kit::test]
+    fn the_path_bar_is_labelled_with_the_whole_path(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "path-bar");
+        assert_eq!(ui.left("pane-path"), ui.dir.display().to_string());
+    }
+
+    /// The bar's text isn't readable from a test window, so its parts are checked here.
+    #[test]
+    fn the_path_bar_shortens_the_home_folder_and_keeps_a_drive_as_one_part() {
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(path_parts(&home), ["~"]);
+        assert_eq!(path_parts(&home.join("a").join("b")), ["~", "a", "b"]);
+        #[cfg(windows)]
+        {
+            assert_eq!(path_parts(Path::new(r"C:\")), ["C:"]);
+            assert_eq!(path_parts(Path::new(r"Q:\x")), ["Q:", "x"]);
+            assert_eq!(
+                path_parts(Path::new(r"\\nas\share\x")),
+                [r"\\nas\share", "x"]
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(path_parts(Path::new("/")), ["/"]);
+            assert_eq!(path_parts(Path::new("/srv/x")), ["", "srv", "x"]);
+        }
+    }
+
     /// The key that copies full paths here.
     const COPY_PATHS: &str = if cfg!(target_os = "macos") {
         "cmd-alt-c"
@@ -3004,7 +3297,7 @@ mod tests {
         let mut ui = Ui::open(cx, "view-text");
         fs::write(ui.dir.join("a.txt"), "hello\nworld").unwrap();
         ui.press("down space");
-        assert_eq!(ui.viewer_title(), "a.txt · 11 B · 2 lines");
+        assert_eq!(ui.viewer_title(), "a.txt · 11 · 2 lines");
         assert_eq!(ui.viewer_text("a.txt").as_deref(), Some("hello\nworld"));
         ui.press("escape");
         assert!(!ui.shows("viewer"));
@@ -3060,7 +3353,7 @@ mod tests {
         let card = ui.card();
         assert!(card.contains(&"Name: dir".to_string()), "{card:?}");
         assert!(card.contains(&"Kind: Folder".to_string()), "{card:?}");
-        assert_eq!(card.last().map(String::as_str), Some("1 item, 5 B"));
+        assert_eq!(card.last().map(String::as_str), Some("1 item, 5"));
     }
 
     #[gpui_kit::test]
@@ -3069,7 +3362,7 @@ mod tests {
         fs::write(ui.dir.join("a.txt"), [0u8, 1, 2]).unwrap();
         ui.press("down space");
         let card = ui.card();
-        assert!(card.contains(&"Size: 3 B".to_string()), "{card:?}");
+        assert!(card.contains(&"Size: 3".to_string()), "{card:?}");
         assert_eq!(
             card.last().map(String::as_str),
             Some("No preview for this kind of file")
@@ -3144,8 +3437,8 @@ mod tests {
         ui.press("down insert insert alt-c enter secondary-j");
         assert!(ui.other.join("b.txt").is_file(), "the rest was copied");
         let row = ui.conflict(0).unwrap_or_default();
-        assert!(row.starts_with("a.txt: new 3 B "), "{row}");
-        assert!(row.contains(", existing 8 B "), "{row}");
+        assert!(row.starts_with("a.txt: new 3 "), "{row}");
+        assert!(row.contains(", existing 8 "), "{row}");
         assert_eq!(ui.other_says("a.txt"), "old file");
     }
 

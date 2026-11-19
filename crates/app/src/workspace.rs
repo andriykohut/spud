@@ -435,6 +435,8 @@ impl Render for Workspace {
                         h_flex()
                             .flex_1()
                             .min_h_0()
+                            .px(px(6.))
+                            .gap(px(1.))
                             .child(
                                 div()
                                     .flex_1()
@@ -447,8 +449,6 @@ impl Render for Workspace {
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
-                                    .border_l_1()
-                                    .border_color(theme.border)
                                     .child(self.panes[1].clone()),
                             ),
                     )
