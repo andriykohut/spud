@@ -62,7 +62,7 @@ pub fn find_prefix(entries: &[Entry], prefix: &str) -> Option<usize> {
 }
 
 /// Formats a byte count for display in as few characters as it takes, such
-/// as `512`, `1.5k` or `5.0M` (1k = 1024 bytes).
+/// as `512 B`, `1.5k` or `5.0M` (1k = 1024 bytes).
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["", "k", "M", "G", "T"];
     let (mut value, mut unit) = (bytes as f64, 0);
@@ -71,7 +71,7 @@ pub fn format_size(bytes: u64) -> String {
         unit += 1;
     }
     if unit == 0 {
-        bytes.to_string()
+        format!("{bytes} B")
     } else {
         format!("{value:.1}{}", UNITS[unit])
     }
@@ -155,8 +155,8 @@ mod tests {
 
     #[test]
     fn formats_sizes_with_binary_units() {
-        assert_eq!(format_size(0), "0");
-        assert_eq!(format_size(1023), "1023");
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
         assert_eq!(format_size(1536), "1.5k");
         assert_eq!(format_size(5 * 1024 * 1024), "5.0M");
         assert_eq!(format_size(3 << 40), "3.0T");

@@ -690,8 +690,12 @@ impl Jobs {
         let (fraction, status) = job.status();
         let (verb, what, to) = job.parts();
         let finished = matches!(job.state, State::Finished(_));
-        let fill = if finished {
+        // Conflicts wait for a decision; only items that failed are an error.
+        let failed = matches!(&job.state, State::Finished(r) if !r.failed.is_empty());
+        let fill = if failed {
             theme.danger
+        } else if finished {
+            theme.blue
         } else if job.progress.paused.load(Relaxed) {
             theme.muted_foreground
         } else {
@@ -773,8 +777,10 @@ impl Jobs {
                     .text_ellipsis()
                     .font_family(mono.clone())
                     .text_size(theme.mono_font_size)
-                    .text_color(if finished {
+                    .text_color(if failed {
                         theme.danger
+                    } else if finished {
+                        theme.blue
                     } else {
                         theme.muted_foreground
                     })

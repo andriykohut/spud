@@ -146,6 +146,9 @@ struct Files {
     cursor: Option<usize>,
     active: bool,
     name_width: Pixels,
+    /// The pane, told when a drag out of the window fails.
+    #[cfg(windows)]
+    pane: WeakEntity<Pane>,
 }
 
 /// The widths of the Size and Modified columns, paddings included.
@@ -221,6 +224,8 @@ impl TableDelegate for Files {
         if col_ix > 0 {
             let text = match col_ix {
                 1 if e.is_dir => String::new(),
+                // The column's header says it's a size, so plain bytes go without a unit.
+                1 if e.size < 1024 => e.size.to_string(),
                 1 => format_size(e.size),
                 _ => e.modified.map(format_modified).unwrap_or_default(),
             };
@@ -379,7 +384,8 @@ impl TableDelegate for Files {
                 .dragged(row)
                 .map(|e| e.path.clone())
                 .collect();
-            start_drag_out(paths, window, cx);
+            let pane = table.delegate().pane.clone();
+            start_drag_out(paths, pane, window, cx);
         }));
         // Elsewhere GPUI runs the drag and hands the files to macOS or Wayland once it leaves the
         // window; on X11 the pane takes it from there (see `Pane::drag_out_of_window`).
@@ -482,19 +488,32 @@ impl Render for DragLabel {
     }
 }
 
-/// Drags `paths` out of the window.
+/// Drags `paths` out of the window, showing in `pane`'s note why if it fails.
 #[cfg(windows)]
-fn start_drag_out(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<TableState<Files>>) {
+fn start_drag_out(
+    paths: Vec<PathBuf>,
+    pane: WeakEntity<Pane>,
+    window: &mut Window,
+    cx: &mut Context<TableState<Files>>,
+) {
     let Ok(raw) = window.window_handle().map(|h| h.as_raw()) else {
         return;
     };
     // The drag blocks in a modal loop, so it starts from a task that runs
     // after GPUI's mouse dispatch returns rather than nested inside it (see zed#66635).
-    cx.spawn(async move |_, _| {
-        // shortcut: a drag that fails ends without a word; show it as the pane's note if it matters.
-        let _ = spud_platform::drag_files_out(raw, paths);
+    cx.spawn(async move |_, cx| {
+        if let Err(e) = spud_platform::drag_files_out(raw, paths) {
+            pane.update(cx, |pane, cx| pane.set_note(drag_failed(e), cx))
+                .ok();
+        }
     })
     .detach();
+}
+
+/// The note shown when a drag out of the window fails.
+#[cfg(any(windows, target_os = "linux"))]
+fn drag_failed(e: impl std::fmt::Display) -> String {
+    format!("Couldn't drag out: {e}")
 }
 
 /// A question in the bar at the bottom of the pane, answered with Enter or Esc.
@@ -595,6 +614,8 @@ impl Pane {
             cursor: None,
             active: false,
             name_width: px(360.),
+            #[cfg(windows)]
+            pane: cx.weak_entity(),
         };
         let table = cx.new(|cx| TableState::new(files, window, cx));
         cx.subscribe_in(
@@ -1301,9 +1322,12 @@ impl Pane {
         let files = self.table.read(cx).delegate();
         let paths: Vec<PathBuf> = files.dragged(row).map(|e| e.path.clone()).collect();
         cx.stop_active_drag(window);
-        // shortcut: a drag that fails ends without a word; show it as the pane's note if it matters.
-        cx.background_spawn(async move {
-            let _ = spud_platform::xdnd::drag_files_out(own, &paths);
+        cx.spawn(async move |this, cx| {
+            let drag = async move { spud_platform::xdnd::drag_files_out(own, &paths) };
+            if let Err(e) = cx.background_spawn(drag).await {
+                this.update(cx, |this, cx| this.set_note(drag_failed(e), cx))
+                    .ok();
+            }
         })
         .detach();
     }
@@ -3321,7 +3345,7 @@ mod tests {
         let mut ui = Ui::open(cx, "view-text");
         fs::write(ui.dir.join("a.txt"), "hello\nworld").unwrap();
         ui.press("down space");
-        assert_eq!(ui.viewer_title(), "a.txt · 11 · 2 lines");
+        assert_eq!(ui.viewer_title(), "a.txt · 11 B · 2 lines");
         assert_eq!(ui.viewer_text("a.txt").as_deref(), Some("hello\nworld"));
         ui.press("escape");
         assert!(!ui.shows("viewer"));
@@ -3377,7 +3401,7 @@ mod tests {
         let card = ui.card();
         assert!(card.contains(&"Name: dir".to_string()), "{card:?}");
         assert!(card.contains(&"Kind: Folder".to_string()), "{card:?}");
-        assert_eq!(card.last().map(String::as_str), Some("1 item, 5"));
+        assert_eq!(card.last().map(String::as_str), Some("1 item, 5 B"));
     }
 
     #[gpui_kit::test]
@@ -3386,7 +3410,7 @@ mod tests {
         fs::write(ui.dir.join("a.txt"), [0u8, 1, 2]).unwrap();
         ui.press("down space");
         let card = ui.card();
-        assert!(card.contains(&"Size: 3".to_string()), "{card:?}");
+        assert!(card.contains(&"Size: 3 B".to_string()), "{card:?}");
         assert_eq!(
             card.last().map(String::as_str),
             Some("No preview for this kind of file")
@@ -3461,8 +3485,8 @@ mod tests {
         ui.press("down insert insert alt-c enter secondary-j");
         assert!(ui.other.join("b.txt").is_file(), "the rest was copied");
         let row = ui.conflict(0).unwrap_or_default();
-        assert!(row.starts_with("a.txt: new 3 "), "{row}");
-        assert!(row.contains(", existing 8 "), "{row}");
+        assert!(row.starts_with("a.txt: new 3 B "), "{row}");
+        assert!(row.contains(", existing 8 B "), "{row}");
         assert_eq!(ui.other_says("a.txt"), "old file");
     }
 
