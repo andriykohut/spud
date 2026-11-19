@@ -17,7 +17,7 @@ mod workspace;
 
 use std::path::PathBuf;
 
-use gpui_kit::*;
+use gpui_kit::{component::TitleBar, *};
 use workspace::Workspace;
 
 fn main() {
@@ -28,33 +28,41 @@ fn main() {
     let right = args.get(1).cloned().unwrap_or_else(|| left.clone());
     let dirs = [left, right].map(|d| std::path::absolute(&d).unwrap_or(d));
 
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        pane::bind_keys(cx);
-        workspace::bind_keys(cx);
-        jobs::bind_keys(cx);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        let options = WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some("spud.fm".into()),
-                ..Default::default()
-            }),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1200.), px(760.)),
-                cx,
-            ))),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| Workspace::new(dirs, window, cx))
-        })
-        .expect("failed to open window");
-        cx.activate(true);
-    });
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            pane::bind_keys(cx);
+            workspace::bind_keys(cx);
+            jobs::bind_keys(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("spud.fm".into()),
+                    // Centres the Mac's traffic lights in the 28px bar the workspace draws.
+                    traffic_light_position: Some(point(px(9.), px(6.))),
+                    ..TitleBar::title_bar_options()
+                }),
+                // X11 keeps the window manager's frame: GPUI's own frame there has an
+                // invisible shadow ring that takes clicks meant for the windows below.
+                window_decorations: (cx.compositor_name() == "Wayland")
+                    .then_some(WindowDecorations::Client),
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1200.), px(760.)),
+                    cx,
+                ))),
+                ..TitleBar::window_options()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Workspace::new(dirs, window, cx))
+            })
+            .expect("failed to open window");
+            cx.activate(true);
+        });
 }

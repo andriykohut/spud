@@ -2627,6 +2627,13 @@ mod tests {
         assert!(ui.cx.update(|cx| cx.windows().is_empty()));
     }
 
+    /// Test windows report a system frame, and on Linux spud then draws no bar of its own.
+    #[gpui_kit::test]
+    fn the_window_draws_its_own_title_bar_unless_linux_gives_a_frame(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "title-bar");
+        assert_eq!(ui.shows("title-bar"), !cfg!(target_os = "linux"));
+    }
+
     /// A pane whose `a.txt` says "new", with an `a.txt` saying "old file" in the right pane.
     fn clash<'a>(cx: &'a mut TestAppContext, name: &str) -> Ui<'a> {
         let ui = Ui::open(cx, name);

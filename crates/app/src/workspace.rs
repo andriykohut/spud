@@ -1,12 +1,14 @@
-//! The window's root view: two panes side by side above the jobs strip. It
-//! owns what spans both panes: moving focus between them, copying and moving
-//! from one to the other, undoing the last operation, the command palette,
-//! and keeping each pane up to date with changes made from elsewhere.
+//! The window's root view: spud's own title bar, then two panes side by side
+//! above the jobs strip. It owns what spans both panes: moving focus between
+//! them, copying and moving from one to the other, undoing the last operation,
+//! the command palette, and keeping each pane up to date with changes made
+//! from elsewhere.
 
 use std::path::PathBuf;
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    component::{ActiveTheme as _, h_flex, v_flex},
+    component::{ActiveTheme as _, TitleBar, h_flex, v_flex},
     *,
 };
 
@@ -184,6 +186,11 @@ impl Render for Workspace {
             .palette
             .as_mut()
             .map(|palette| palette.render(recent, window, cx));
+        // Linux keeps the system frame where it couldn't get client decorations
+        // (X11 without a compositor, or a compositor that insists on its own).
+        let own_bar = !cfg!(target_os = "linux")
+            || matches!(window.window_decorations(), Decorations::Client { .. });
+        let jobs = self.jobs.clone();
         let theme = cx.theme();
         v_flex()
             .key_context(CONTEXT)
@@ -197,6 +204,27 @@ impl Render for Workspace {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .when(own_bar, |this| {
+                this.child(
+                    TitleBar::new()
+                        .h(px(28.))
+                        .bg(theme.title_bar)
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("spud.fm"),
+                        )
+                        // Its close button (drawn on Linux only) would remove the
+                        // window outright; this asks first while jobs run, as the
+                        // system's close does.
+                        .on_close_window(move |_, window, cx| {
+                            if jobs.update(cx, |jobs, cx| jobs.allow_close(window, cx)) {
+                                window.remove_window();
+                            }
+                        }),
+                )
+            })
             .child(
                 h_flex()
                     .flex_1()
