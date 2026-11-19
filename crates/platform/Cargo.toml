@@ -7,6 +7,10 @@ edition.workspace = true
 [target.'cfg(windows)'.dependencies]
 drag.workspace = true
 raw-window-handle.workspace = true
+clipboard-win.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+arboard.workspace = true
 
 # GPUI drags files out on macOS and Wayland; on X11 spud speaks XDND itself.
 [target.'cfg(target_os = "linux")'.dependencies]

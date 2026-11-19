@@ -27,6 +27,12 @@ pub const LIST: &[Entry] = &[
     ("Go to the parent folder", &pane::Parent),
     ("Copy to the other pane", &workspace::CopyTo),
     ("Move to the other pane", &workspace::MoveTo),
+    ("Copy", &workspace::CopyFiles),
+    ("Cut", &workspace::CutFiles),
+    ("Paste", &workspace::PasteFiles),
+    #[cfg(target_os = "macos")]
+    ("Move copied items here", &workspace::MoveHere),
+    ("Copy full paths", &workspace::CopyPaths),
     ("Rename", &pane::Rename),
     ("New folder", &pane::NewFolder),
     (

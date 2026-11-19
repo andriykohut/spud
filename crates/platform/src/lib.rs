@@ -29,6 +29,8 @@ pub fn drag_files_out(
     windows_drag::drag_files_out(window, paths)
 }
 
+pub mod clipboard;
+
 #[cfg(target_os = "linux")]
 pub mod xdnd;
 

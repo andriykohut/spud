@@ -573,7 +573,7 @@ pub fn disks(path: &Path) -> Vec<String> {
 
 /// `path` if nothing is there, or else the first free `name (n).ext` next to
 /// it from n = 2; for a folder, `name (n)`.
-fn free_name(path: &Path, is_dir: bool) -> PathBuf {
+pub fn free_name(path: &Path, is_dir: bool) -> PathBuf {
     let numbered = |n: u32| match (path.file_stem(), path.extension()) {
         (Some(stem), Some(ext)) if !is_dir => {
             format!("{} ({n}).{}", stem.to_string_lossy(), ext.to_string_lossy())

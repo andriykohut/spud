@@ -10,6 +10,7 @@ macro_rules! secondary {
     };
 }
 
+mod clipboard;
 mod jobs;
 mod palette;
 mod pane;

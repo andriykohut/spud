@@ -15,14 +15,41 @@ use gpui_kit::{
 use spud_core::transfer::Transfer;
 
 use crate::{
+    clipboard,
     jobs::{self, JobDone, Jobs, ToggleJobs},
     palette::{self, Palette},
     pane::{self, Changed, Pane},
 };
 
-actions!(workspace, [SwitchPane, CopyTo, MoveTo, Undo, OpenPalette]);
+actions!(
+    workspace,
+    [
+        SwitchPane,
+        CopyTo,
+        MoveTo,
+        Undo,
+        OpenPalette,
+        CopyFiles,
+        CutFiles,
+        PasteFiles,
+        MoveHere,
+        CopyPaths
+    ]
+);
 
 pub(crate) const CONTEXT: &str = "Workspace";
+/// The key that copies full paths: Finder's on a Mac.
+pub(crate) const COPY_PATHS: &str = if cfg!(target_os = "macos") {
+    "cmd-alt-c"
+} else {
+    "ctrl-shift-c"
+};
+/// How notes name the paste key.
+const PASTE: &str = if cfg!(target_os = "macos") {
+    "⌘V"
+} else {
+    "Ctrl+V"
+};
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -33,7 +60,24 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("z"), Undo, Some(CONTEXT)),
         KeyBinding::new(secondary!("shift-p"), OpenPalette, Some(pane::LIST)),
         KeyBinding::new(secondary!("shift-p"), OpenPalette, Some(jobs::CONTEXT)),
+        // Text fields bind these deeper, so in a field they copy and paste text.
+        KeyBinding::new(secondary!("c"), CopyFiles, Some(pane::LIST)),
+        KeyBinding::new(secondary!("x"), CutFiles, Some(pane::LIST)),
+        KeyBinding::new(secondary!("v"), PasteFiles, Some(pane::LIST)),
+        KeyBinding::new(COPY_PATHS, CopyPaths, Some(pane::LIST)),
     ]);
+    // Finder's key for moving what was copied.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("cmd-alt-v", MoveHere, Some(pane::LIST))]);
+    }
+}
+
+/// Files spud put on the clipboard.
+struct Put {
+    items: Vec<PathBuf>,
+    /// How the clipboard lists them: on macOS and Linux with links resolved.
+    listed: Vec<PathBuf>,
+    cut: bool,
 }
 
 pub struct Workspace {
@@ -42,6 +86,9 @@ pub struct Workspace {
     pub palette: Option<Palette>,
     /// Names of the commands run from the palette, most recent first.
     recent: Vec<&'static str>,
+    /// What spud last put on the clipboard, until it's moved or the
+    /// clipboard holds something else; cut items show dimmed.
+    put: Option<Put>,
 }
 
 impl Workspace {
@@ -58,12 +105,132 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             closing.update(cx, |jobs, cx| jobs.allow_close(window, cx))
         });
+        // shortcut: text copied inside spud, in a name field, leaves cut rows dimmed until
+        // the window is next activated or something is pasted; poll the clipboard if it matters.
+        cx.observe_window_activation(window, |this, window, cx| {
+            // Back from another app, which may have changed the clipboard.
+            if window.is_window_active()
+                && let Some(put) = &this.put
+                && clipboard::files().is_none_or(|(listed, _)| listed != put.listed)
+            {
+                this.set_put(None, cx);
+            }
+        })
+        .detach();
         Self {
             panes,
             jobs,
             palette: None,
             recent: Vec::new(),
+            put: None,
         }
+    }
+
+    /// Remembers `put` as what spud has on the clipboard, dimming its items
+    /// in both panes when they were cut and undimming what was cut before.
+    fn set_put(&mut self, put: Option<Put>, cx: &mut Context<Self>) {
+        let cut = put.as_ref().filter(|p| p.cut).map_or(&[][..], |p| &p.items);
+        for pane in &self.panes {
+            pane.update(cx, |pane, cx| pane.set_cut(cut, cx));
+        }
+        self.put = put;
+    }
+
+    fn copy_files(&mut self, _: &CopyFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.put_files(false, window, cx);
+    }
+
+    fn cut_files(&mut self, _: &CutFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.put_files(true, window, cx);
+    }
+
+    /// Puts the focused pane's targets on the clipboard to be copied, or
+    /// moved when `cut`, and says so in that pane.
+    fn put_files(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_and_other(window, cx).0.clone();
+        let paths = active.read(cx).targets(cx);
+        if paths.is_empty() {
+            return;
+        }
+        let what = pane::what(&paths);
+        let them = if paths.len() == 1 { "it" } else { "them" };
+        let put = clipboard::put_files(&paths, cut).map(|()| Put {
+            listed: clipboard::files()
+                .map(|(listed, _)| listed)
+                .unwrap_or_default(),
+            items: paths,
+            cut,
+        });
+        let note = match &put {
+            Err(e) => format!("Couldn't use the clipboard: {e}"),
+            Ok(_) if cut => format!("Cut {what} · {PASTE} in another folder moves {them}"),
+            Ok(_) => format!("Copied {what}"),
+        };
+        self.set_put(put.ok(), cx);
+        active.update(cx, |pane, cx| pane.set_note(note, cx));
+    }
+
+    fn paste(&mut self, _: &PasteFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_files(None, window, cx);
+    }
+
+    fn move_here(&mut self, _: &MoveHere, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_files(Some(Transfer::Move), window, cx);
+    }
+
+    /// Pastes the clipboard's files into the focused pane's folder: moves
+    /// them when `how` says so or they were cut, copies them otherwise.
+    fn paste_files(&mut self, how: Option<Transfer>, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_and_other(window, cx).0.clone();
+        let Some((listed, cut)) = clipboard::files() else {
+            active.update(cx, |pane, cx| {
+                pane.set_note("Nothing to paste: the clipboard holds no files".into(), cx);
+            });
+            self.set_put(None, cx);
+            return;
+        };
+        // While the clipboard still lists what spud put there, spud pastes its own items,
+        // links and all.
+        let ours = self.put.as_ref().filter(|p| p.listed == listed);
+        let moving = how == Some(Transfer::Move) || cut || ours.is_some_and(|p| p.cut);
+        let copying_ours = ours.is_some() && !moving;
+        let sources = ours.map_or(listed, |p| p.items.clone());
+        let how = if moving {
+            Transfer::Move
+        } else {
+            Transfer::Copy
+        };
+        active.update(cx, |pane, cx| pane.paste(how, sources, cx));
+        // Moved items aren't there to paste again, so the clipboard lets them go, as in Explorer.
+        if moving {
+            clipboard::clear();
+        }
+        if !copying_ours {
+            self.set_put(None, cx);
+        }
+    }
+
+    /// Puts the full paths of the focused pane's targets on the clipboard as
+    /// text, one per line.
+    fn copy_paths(&mut self, _: &CopyPaths, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_and_other(window, cx).0.clone();
+        let paths = active.read(cx).targets(cx);
+        if paths.is_empty() {
+            return;
+        }
+        let line = if cfg!(windows) { "\r\n" } else { "\n" };
+        let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        let note = match clipboard::put_text(&text.join(line)) {
+            Err(e) => format!("Couldn't use the clipboard: {e}"),
+            Ok(()) => {
+                self.set_put(None, cx);
+                match paths.len() {
+                    1 => format!("Copied the path of {}", pane::what(&paths)),
+                    count => format!("Copied {count} paths"),
+                }
+            }
+        };
+        active.update(cx, |pane, cx| pane.set_note(note, cx));
     }
 
     /// Opens the palette over the commands that apply where focus is.
@@ -200,6 +367,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_jobs))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::open_palette))
+            .on_action(cx.listener(Self::copy_files))
+            .on_action(cx.listener(Self::cut_files))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::move_here))
+            .on_action(cx.listener(Self::copy_paths))
             .relative()
             .size_full()
             .bg(theme.background)

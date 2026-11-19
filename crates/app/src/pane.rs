@@ -29,7 +29,10 @@ use spud_core::{
 #[cfg(any(windows, target_os = "linux"))]
 use spud_platform::DragOutcome;
 
-use crate::jobs::{Jobs, Last};
+use crate::{
+    jobs::{Jobs, Last},
+    workspace,
+};
 
 actions!(
     pane,
@@ -108,6 +111,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-c", NoAction, Some(FIELD)),
         KeyBinding::new("alt-m", NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("j"), NoAction, Some(FIELD)),
+        KeyBinding::new(workspace::COPY_PATHS, NoAction, Some(FIELD)),
         // Bound after Tab's NoAction above so that, matching at the same depth, these win.
         KeyBinding::new("tab", NextClash, Some("TransferBar > NameField")),
         KeyBinding::new("shift-tab", PreviousClash, Some("TransferBar > NameField")),
@@ -123,6 +127,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("cmd-up", Parent, Some(LIST)),
             KeyBinding::new("shift-space", NoAction, Some(FIELD)),
             KeyBinding::new("cmd-alt-backspace", NoAction, Some(FIELD)),
+            KeyBinding::new("cmd-alt-v", NoAction, Some(FIELD)),
         ]);
     }
 }
@@ -136,6 +141,8 @@ struct Files {
     last_drag: SharedString,
     /// The row being renamed and the field holding its new name.
     rename: Option<(usize, Entity<InputState>)>,
+    /// Items cut to the clipboard, shown dimmed.
+    cut: HashSet<PathBuf>,
 }
 
 impl TableDelegate for Files {
@@ -167,6 +174,13 @@ impl TableDelegate for Files {
                 let problem = problem(input, cx, |name| ops::rename_problem(&e.path, name));
                 name_field(input, problem.map(Message::Problem), cx).into_any_element()
             }
+            // The row draws dimmed; the label says why.
+            (0, _) if self.cut.contains(&e.path) => div()
+                .id(("cut", row_ix))
+                .aria_label(format!("{} (cut)", e.name))
+                .test_support()
+                .child(e.name.clone())
+                .into_any_element(),
             (0, _) => SharedString::from(e.name.clone()).into_any_element(),
             _ if e.is_dir => "<DIR>".into_any_element(),
             _ => format_size(e.size).into_any_element(),
@@ -183,6 +197,12 @@ impl TableDelegate for Files {
         let renaming = self.rename.as_ref().is_some_and(|(row, _)| *row == row_ix);
         let row = div()
             .id(("row", row_ix))
+            .when(
+                self.entries
+                    .get(row_ix)
+                    .is_some_and(|e| self.cut.contains(&e.path)),
+                |row| row.opacity(0.5),
+            )
             .when(self.marks.is_marked(row_ix), |row| {
                 row.relative().bg(accent.opacity(0.12)).child(
                     div()
@@ -482,6 +502,7 @@ impl Pane {
             press: None,
             last_drag: "-".into(),
             rename: None,
+            cut: HashSet::new(),
         };
         let table = cx.new(|cx| TableState::new(files, window, cx));
         cx.subscribe_in(
@@ -544,6 +565,55 @@ impl Pane {
             .collect();
         let dir = self.dir.clone();
         self.navigate(dir, select, mark, cx);
+    }
+
+    /// Dims the rows of `paths`, the items cut to the clipboard, and undims the rest.
+    pub fn set_cut(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().cut = paths.iter().cloned().collect();
+            cx.notify();
+        });
+    }
+
+    /// Copies or moves `sources` into the folder shown, as a job per folder
+    /// they come from. A copy into its own folder gets a number, as
+    /// `a (2).txt`; a move into its own folder leaves it be.
+    pub fn paste(&mut self, how: Transfer, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut by_folder: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        for source in sources {
+            let (Some(from), Some(_)) = (source.parent(), source.file_name()) else {
+                continue;
+            };
+            match by_folder.iter_mut().find(|(f, _)| f == from) {
+                Some((_, group)) => group.push(source),
+                None => by_folder.push((from.to_path_buf(), vec![source])),
+            }
+        }
+        for (from, sources) in by_folder {
+            let here = same_folder(&from, &self.dir);
+            if here && how == Transfer::Move {
+                continue;
+            }
+            let dests: Vec<PathBuf> = sources
+                .iter()
+                .map(|s| {
+                    let dest = self.dir.join(s.file_name().unwrap_or_default());
+                    if here {
+                        transfer::free_name(&dest, s.is_dir())
+                    } else {
+                        dest
+                    }
+                })
+                .collect();
+            if let Err(problem) = transfer::check(&sources, &dests) {
+                self.set_note(problem, cx);
+                continue;
+            }
+            let origin = cx.weak_entity();
+            self.jobs.update(cx, |jobs, cx| {
+                jobs.add(how, sources, dests, Clash::Ask, origin, cx);
+            });
+        }
     }
 
     /// Unmarks the entries at `paths`.
@@ -1337,6 +1407,7 @@ impl Render for Pane {
                             })
                     }
                     None => h_flex()
+                        .overflow_hidden()
                         .px_3()
                         .py_1()
                         .gap_1()
@@ -1457,13 +1528,22 @@ fn transfer_message(
     }
 }
 
-fn prompt_text(prompt: &Prompt) -> String {
-    let what = |paths: &[PathBuf]| match paths {
+/// How messages name `paths`: the item's name, or how many there are.
+pub fn what(paths: &[PathBuf]) -> String {
+    match paths {
         [one] => one
             .file_name()
             .map_or("1 item".into(), |n| n.to_string_lossy().into_owned()),
         many => format!("{} items", many.len()),
-    };
+    }
+}
+
+/// Whether `a` and `b` name one folder, however they're spelled.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn prompt_text(prompt: &Prompt) -> String {
     match prompt {
         Prompt::DeletePermanently(paths) => format!(
             "Permanently delete {}? It won't go to the {BIN}.   Enter delete · Esc cancel",
@@ -1481,9 +1561,9 @@ mod tests {
     use super::*;
     // `gpui_kit::*` brings GPUI's `test` macro into scope; the expansion of
     // `#[gpui_kit::test]` needs the built-in `#[test]` instead.
-    use crate::workspace::Workspace;
+    use crate::{clipboard::Held, workspace::Workspace};
     use core::prelude::v1::test;
-    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
     use std::fs;
 
     /// What the UI should call the place deleted items go to here.
@@ -1804,6 +1884,40 @@ mod tests {
                 })
                 .unwrap()
                 .unwrap_or_default()
+        }
+
+        /// What the clipboard holds.
+        fn clipboard(&self) -> Held {
+            crate::clipboard::HELD.with_borrow(Held::clone)
+        }
+
+        /// Puts `held` on the clipboard, as another app would.
+        fn set_clipboard(&self, held: Held) {
+            crate::clipboard::HELD.set(held);
+        }
+
+        /// The names of the rows shown dimmed as cut, in either pane.
+        fn cut_rows(&mut self) -> Vec<String> {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .elements()
+                        .iter()
+                        .filter_map(|e| Some(e.label()?.strip_suffix(" (cut)")?.to_owned()))
+                        .collect()
+                })
+                .unwrap()
+        }
+
+        /// Sends the window to the back and brings it to the front again, as
+        /// switching to another app and back does.
+        fn switch_away_and_back(&mut self) -> &mut Self {
+            let mut cx = VisualTestContext::from_window(self.window, self.cx);
+            cx.deactivate_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            self
         }
 
         /// Clicks the window's close button; true if the window closed.
@@ -2632,6 +2746,176 @@ mod tests {
     fn the_window_draws_its_own_title_bar_unless_linux_gives_a_frame(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "title-bar");
         assert_eq!(ui.shows("title-bar"), !cfg!(target_os = "linux"));
+    }
+
+    /// The key that copies full paths here.
+    const COPY_PATHS: &str = if cfg!(target_os = "macos") {
+        "cmd-alt-c"
+    } else {
+        "ctrl-shift-c"
+    };
+
+    #[gpui_kit::test]
+    fn copy_then_paste_in_the_other_pane_copies(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-copy");
+        ui.press("down secondary-c");
+        assert_eq!(ui.note(), "Copied a.txt");
+        ui.press("tab secondary-v");
+        assert!(ui.exists("a.txt"));
+        assert!(ui.other.join("a.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_cut_link_is_moved_as_a_link(cx: &mut TestAppContext) {
+        let dir = sample_dir("clip-link");
+        std::os::unix::fs::symlink(dir.join("a.txt"), dir.join("link")).unwrap();
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("l secondary-x tab secondary-v");
+        assert!(ui.other.join("link").is_symlink());
+        assert!(ui.exists("a.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn cut_dims_the_rows_and_pasting_elsewhere_moves_them(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-cut");
+        ui.press("down insert insert secondary-x");
+        assert_eq!(ui.cut_rows(), ["a.txt", "b.txt"]);
+        let key = if cfg!(target_os = "macos") {
+            "⌘V"
+        } else {
+            "Ctrl+V"
+        };
+        assert_eq!(
+            ui.note(),
+            format!("Cut 2 items · {key} in another folder moves them")
+        );
+        ui.press("tab secondary-v");
+        assert!(!ui.exists("a.txt") && !ui.exists("b.txt"));
+        assert!(ui.other.join("a.txt").is_file() && ui.other.join("b.txt").is_file());
+        assert!(ui.cut_rows().is_empty());
+        assert_eq!(ui.clipboard(), Held::Nothing);
+    }
+
+    #[gpui_kit::test]
+    fn pasting_a_copy_in_its_own_folder_numbers_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-dup");
+        ui.press("down secondary-c secondary-v");
+        assert!(ui.exists("a (2).txt"));
+        ui.press("secondary-v");
+        assert!(ui.exists("a (3).txt"));
+    }
+
+    #[gpui_kit::test]
+    fn pasting_a_cut_in_its_own_folder_leaves_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-cut-here");
+        ui.press("down secondary-x secondary-v");
+        assert!(ui.exists("a.txt"));
+        assert!(!ui.exists("a (2).txt"));
+        assert!(ui.cut_rows().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_copy_pasted_into_its_folder_spelled_differently_gets_a_number(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-spelling");
+        let roundabout = ui.dir.join("dir").join("..").join("a.txt");
+        ui.set_clipboard(Held::Files(vec![roundabout], false));
+        ui.press("secondary-v");
+        assert!(ui.exists("a (2).txt"));
+    }
+
+    #[gpui_kit::test]
+    fn files_another_app_cut_are_moved(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-their-cut");
+        ui.set_clipboard(Held::Files(vec![ui.dir.join("a.txt")], true));
+        ui.press("tab secondary-v");
+        assert!(!ui.exists("a.txt"));
+        assert!(ui.other.join("a.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn files_copied_from_two_folders_are_pasted_folder_by_folder(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-their-copy");
+        // Pasted where one of them is: that one gets a number, the other its own name.
+        let files = vec![ui.dir.join("dir").join("inner.txt"), ui.dir.join("a.txt")];
+        ui.set_clipboard(Held::Files(files, false));
+        ui.press("secondary-v");
+        assert!(ui.exists("inner.txt") && ui.exists("a (2).txt"));
+        assert!(ui.dir.join("dir").join("inner.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn a_pasted_clash_waits_in_the_conflict_list(cx: &mut TestAppContext) {
+        let mut ui = clash(cx, "clip-clash");
+        ui.press("down secondary-c tab secondary-v")
+            .press("secondary-j");
+        assert!(ui.conflict(0).is_some());
+        assert_eq!(ui.other_says("a.txt"), "old file");
+    }
+
+    #[gpui_kit::test]
+    fn pasting_without_files_on_the_clipboard_says_so(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-none");
+        ui.set_clipboard(Held::Text("hello".into()));
+        ui.press("secondary-v");
+        assert_eq!(ui.note(), "Nothing to paste: the clipboard holds no files");
+        assert_eq!(ui.names_on_disk().len(), 6);
+    }
+
+    #[gpui_kit::test]
+    fn cut_rows_brighten_once_the_clipboard_holds_something_else(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-changed");
+        ui.press("down secondary-x");
+        ui.set_clipboard(Held::Text("copied in another app".into()));
+        ui.switch_away_and_back();
+        assert!(ui.cut_rows().is_empty());
+        ui.press("tab secondary-v");
+        assert!(ui.exists("a.txt"), "nothing moved");
+    }
+
+    #[gpui_kit::test]
+    fn cut_rows_stay_dim_after_switching_apps_when_the_clipboard_is_unchanged(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "clip-unchanged");
+        ui.press("down secondary-x").switch_away_and_back();
+        assert_eq!(ui.cut_rows(), ["a.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn copying_paths_puts_full_paths_one_per_line(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-paths");
+        ui.press(&format!("down insert insert {COPY_PATHS}"));
+        let line = if cfg!(windows) { "\r\n" } else { "\n" };
+        let paths = [ui.dir.join("a.txt"), ui.dir.join("b.txt")].map(|p| p.display().to_string());
+        assert_eq!(ui.clipboard(), Held::Text(paths.join(line)));
+        assert_eq!(ui.note(), "Copied 2 paths");
+    }
+
+    #[gpui_kit::test]
+    fn clipboard_keys_in_a_name_field_stay_in_the_field(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-field");
+        let held = Held::Files(vec![ui.dir.join("b.txt")], false);
+        ui.set_clipboard(held.clone());
+        let move_here = if cfg!(target_os = "macos") {
+            "cmd-alt-v"
+        } else {
+            ""
+        };
+        ui.press(&format!(
+            "down f2 {COPY_PATHS} secondary-v {move_here} escape"
+        ));
+        assert_eq!(ui.clipboard(), held);
+        assert!(!ui.exists("b (2).txt"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn cmd_option_v_moves_what_was_copied(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "clip-move-here");
+        ui.press("down secondary-c tab cmd-alt-v");
+        assert!(!ui.exists("a.txt"));
+        assert!(ui.other.join("a.txt").is_file());
     }
 
     /// A pane whose `a.txt` says "new", with an `a.txt` saying "old file" in the right pane.
