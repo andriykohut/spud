@@ -14,6 +14,7 @@ use gpui_kit::{
 
 use spud_core::transfer::Transfer;
 
+use crate::theme as ink;
 use crate::{
     clipboard,
     jobs::{self, JobDone, Jobs, ToggleJobs},
@@ -416,9 +417,9 @@ impl Render for Workspace {
                         .bg(theme.title_bar)
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("spud.fm"),
+                                .text_size(px(11.))
+                                .text_color(rgb(ink::FAINT))
+                                .child("SPUD.FM"),
                         )
                         // Its close button (drawn on Linux only) would remove the
                         // window outright; this asks first while jobs run, as the
@@ -431,7 +432,9 @@ impl Render for Workspace {
                 )
             })
             .map(|this| match &self.viewer {
-                Some((viewer, _)) => this.child(div().flex_1().min_h_0().child(viewer.clone())),
+                Some((viewer, _)) => {
+                    this.child(div().flex_1().min_h_0().px(px(6.)).child(viewer.clone()))
+                }
                 None => this
                     .child(
                         h_flex()

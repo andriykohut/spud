@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use crate::theme as ink;
 use gpui_kit::{
     component::{
         ActiveTheme as _, h_flex,
@@ -443,13 +444,15 @@ impl Render for Viewer {
             .on_action(cx.listener(|this, _: &Top, w, cx| this.scroll(Scroll::Top, w, cx)))
             .on_action(cx.listener(|this, _: &Bottom, w, cx| this.scroll(Scroll::Bottom, w, cx)))
             .size_full()
+            .rounded_t(px(6.))
+            .bg(rgb(ink::PANE))
             .child(
                 h_flex()
-                    .px_3()
-                    .py_1()
+                    .flex_none()
+                    .h(px(32.))
+                    .px(px(14.))
                     .gap_4()
-                    .bg(theme.muted)
-                    .text_sm()
+                    .text_size(px(12.))
                     .child(
                         div()
                             .id("viewer-title")
@@ -458,12 +461,13 @@ impl Render for Viewer {
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
+                            .font_weight(FontWeight::MEDIUM)
                             .child(title),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_color(theme.muted_foreground)
+                            .text_color(rgb(ink::QUIET))
                             .child("← → items · Esc close"),
                     ),
             )
