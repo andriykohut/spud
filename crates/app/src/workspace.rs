@@ -1,8 +1,8 @@
 //! The window's root view: spud's own title bar, then two panes side by side
-//! above the jobs strip. It owns what spans both panes: moving focus between
-//! them, copying and moving from one to the other, undoing the last operation,
-//! the command palette, and keeping each pane up to date with changes made
-//! from elsewhere.
+//! above the jobs strip, or the viewer over the whole window. It owns what
+//! spans both panes: moving focus between them, copying and moving from one
+//! to the other, the clipboard, undoing the last operation, the command
+//! palette, and keeping each pane up to date with changes made from elsewhere.
 
 use std::path::PathBuf;
 
@@ -19,6 +19,7 @@ use crate::{
     jobs::{self, JobDone, Jobs, ToggleJobs},
     palette::{self, Palette},
     pane::{self, Changed, Pane},
+    viewer::{CloseViewer, Viewer},
 };
 
 actions!(
@@ -33,7 +34,8 @@ actions!(
         CutFiles,
         PasteFiles,
         MoveHere,
-        CopyPaths
+        CopyPaths,
+        QuickView
     ]
 );
 
@@ -65,6 +67,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("x"), CutFiles, Some(pane::LIST)),
         KeyBinding::new(secondary!("v"), PasteFiles, Some(pane::LIST)),
         KeyBinding::new(COPY_PATHS, CopyPaths, Some(pane::LIST)),
+        KeyBinding::new("space", QuickView, Some(pane::LIST)),
     ]);
     // Finder's key for moving what was copied.
     if cfg!(target_os = "macos") {
@@ -89,6 +92,8 @@ pub struct Workspace {
     /// What spud last put on the clipboard, until it's moved or the
     /// clipboard holds something else; cut items show dimmed.
     put: Option<Put>,
+    /// The open viewer and the pane it was opened from.
+    viewer: Option<(Entity<Viewer>, Entity<Pane>)>,
 }
 
 impl Workspace {
@@ -123,7 +128,31 @@ impl Workspace {
             palette: None,
             recent: Vec::new(),
             put: None,
+            viewer: None,
         }
+    }
+
+    /// Opens the viewer on the focused pane's cursor item, unless Space is
+    /// part of a name being typed there.
+    fn quick_view(&mut self, _: &QuickView, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_and_other(window, cx).0.clone();
+        let Some((items, ix)) = active.read(cx).viewable(cx) else {
+            cx.propagate();
+            return;
+        };
+        let viewer = cx.new(|cx| Viewer::new(items, ix, window, cx));
+        self.viewer = Some((viewer, active));
+        cx.notify();
+    }
+
+    /// Back to the pane the viewer was opened from, with the cursor on the item it showed last.
+    fn close_viewer(&mut self, _: &CloseViewer, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((viewer, pane)) = self.viewer.take() {
+            let shown = viewer.read(cx).path().to_path_buf();
+            pane.update(cx, |pane, cx| pane.put_cursor_on(&shown, cx));
+            pane.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
     }
 
     /// Remembers `put` as what spud has on the clipboard, dimming its items
@@ -372,6 +401,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::move_here))
             .on_action(cx.listener(Self::copy_paths))
+            .on_action(cx.listener(Self::quick_view))
+            .on_action(cx.listener(Self::close_viewer))
             .relative()
             .size_full()
             .bg(theme.background)
@@ -397,28 +428,32 @@ impl Render for Workspace {
                         }),
                 )
             })
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
+            .map(|this| match &self.viewer {
+                Some((viewer, _)) => this.child(div().flex_1().min_h_0().child(viewer.clone())),
+                None => this
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.panes[0].clone()),
+                            .min_h_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(self.panes[0].clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .border_l_1()
+                                    .border_color(theme.border)
+                                    .child(self.panes[1].clone()),
+                            ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .border_l_1()
-                            .border_color(theme.border)
-                            .child(self.panes[1].clone()),
-                    ),
-            )
-            .child(self.jobs.clone())
+                    .child(self.jobs.clone()),
+            })
             .children(palette)
     }
 }

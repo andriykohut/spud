@@ -14,6 +14,7 @@ mod clipboard;
 mod jobs;
 mod palette;
 mod pane;
+mod viewer;
 mod workspace;
 
 use std::path::PathBuf;
@@ -36,6 +37,7 @@ fn main() {
             pane::bind_keys(cx);
             workspace::bind_keys(cx);
             jobs::bind_keys(cx);
+            viewer::bind_keys(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
