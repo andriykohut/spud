@@ -199,6 +199,18 @@ impl TableDelegate for Files {
             .child(self.column(col_ix, cx).name)
     }
 
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        h_flex()
+            .size_full()
+            .justify_center()
+            .text_color(rgb(ink::FAINT))
+            .child("Empty folder")
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
@@ -1429,7 +1441,21 @@ impl Render for Pane {
                 table.refresh(cx);
             }
         });
-        let parts = path_parts(&self.dir);
+        let mut parts = path_parts(&self.dir);
+        // A path too long for the bar loses its outer folders, so the folder shown stays in view.
+        // shortcut: widths are guessed from letter counts, so a path of wide letters can
+        // still clip on the right; measure the text if that shows.
+        let room = (width - px(28.)) / px(1.);
+        let fits = |parts: &[String]| {
+            let letters: usize = parts.iter().map(|part| part.chars().count()).sum();
+            letters as f32 * 6.5 + parts.len() as f32 * 17. <= room
+        };
+        if !fits(&parts) {
+            while parts.len() > 1 && !fits(&parts) {
+                parts.remove(0);
+            }
+            parts.insert(0, "…".into());
+        }
         let last = parts.len() - 1;
         let theme = cx.theme();
         let mono = theme.mono_font_family.clone();
@@ -1530,9 +1556,11 @@ impl Render for Pane {
                             .aria_label(text.clone())
                             .track_focus(&self.prompt_focus)
                             .key_context(PROMPT)
-                            .px_3()
-                            .py_1()
-                            .text_sm()
+                            .h(px(26.))
+                            .px(px(14.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
                             .bg(theme.danger.opacity(0.12))
                             .text_color(theme.danger)
                             .child(text)
@@ -1559,10 +1587,11 @@ impl Render for Pane {
                             ),
                         };
                         h_flex()
-                            .px_3()
-                            .py_1()
+                            .min_h(px(26.))
+                            .px(px(14.))
                             .gap_2()
-                            .text_sm()
+                            .text_size(px(12.))
+                            .text_color(rgb(ink::FILE))
                             .child(label)
                             .child(name_field(input, message, cx))
                             .when_some(on_clash, |bar, on_clash| {
@@ -3120,6 +3149,35 @@ mod tests {
             assert_eq!(path_parts(Path::new("/")), ["/"]);
             assert_eq!(path_parts(Path::new("/srv/x")), ["", "srv", "x"]);
         }
+    }
+
+    #[gpui_kit::test]
+    fn the_footer_hints_at_four_commands_with_their_keys(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "hints");
+        let (alt, palette) = if cfg!(target_os = "macos") {
+            ("⌥", "⇧⌘P")
+        } else {
+            ("Alt+", "Ctrl+Shift+P")
+        };
+        let hints: Vec<String> = (0..5usize).map(|ix| ui.left(("hint", ix))).collect();
+        assert_eq!(
+            hints,
+            [
+                "preview Space".to_string(),
+                format!("copy {alt}C"),
+                format!("move {alt}M"),
+                format!("commands {palette}"),
+                String::new(),
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_hints_stay_while_the_jobs_drawer_has_the_focus(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "hints-drawer");
+        ui.press("secondary-j");
+        assert!(ui.shows("jobs-drawer"));
+        assert_eq!(ui.left(("hint", 0usize)), "preview Space");
     }
 
     /// The key that copies full paths here.

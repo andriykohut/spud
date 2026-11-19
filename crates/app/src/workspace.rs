@@ -102,6 +102,8 @@ impl Workspace {
         let jobs = cx.new(Jobs::new);
         let panes = dirs.map(|dir| cx.new(|cx| Pane::new(dir, jobs.clone(), window, cx)));
         panes[0].focus_handle(cx).focus(window, cx);
+        let list = panes[0].focus_handle(cx);
+        jobs.update(cx, |jobs, _| jobs.hint_keys_of(list));
         for pane in &panes {
             cx.subscribe(pane, Self::on_changed).detach();
         }

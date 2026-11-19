@@ -18,7 +18,7 @@ use std::{
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    component::{ActiveTheme as _, h_flex, v_flex},
+    component::{ActiveTheme as _, h_flex, kbd::Kbd, v_flex},
     *,
 };
 use spud_core::{
@@ -29,6 +29,8 @@ use spud_core::{
 };
 
 use crate::pane::Pane;
+use crate::theme as ink;
+use crate::workspace;
 
 actions!(
     jobs,
@@ -58,11 +60,12 @@ const QUIT: &str = "QuitPrompt";
 const TICK: Duration = Duration::from_millis(250);
 /// Readings kept for the speed, so it averages over the last three seconds.
 const SAMPLES: usize = 12;
-/// Height of a row in a conflict list, and how many rows show before it scrolls.
+/// Height of a job's row and of a row in its conflict list, and how many
+/// conflict rows show before the list scrolls.
 const CONFLICT_ROW: f32 = 22.;
 const CONFLICT_ROWS: usize = 8;
 /// Conflict rows start under the job's name, past its verb column.
-const CONFLICT_INDENT: f32 = 63.;
+const CONFLICT_INDENT: f32 = 65.;
 /// Width of the size and date of one side of a conflict.
 const CONFLICT_SIDE: f32 = 190.;
 
@@ -169,7 +172,17 @@ pub struct Jobs {
     quit_focus: FocusHandle,
     ticking: bool,
     last: Last,
+    /// A file list's focus, where the footer looks up the keys of its hints.
+    hints_at: Option<FocusHandle>,
 }
+
+/// The commands the footer hints at, each with the word it shows.
+const HINTS: [(&str, &dyn Action); 4] = [
+    ("preview", &workspace::QuickView),
+    ("copy", &workspace::CopyTo),
+    ("move", &workspace::MoveTo),
+    ("commands", &workspace::OpenPalette),
+];
 
 impl EventEmitter<JobDone> for Jobs {}
 
@@ -187,7 +200,44 @@ impl Jobs {
             quit_focus: cx.focus_handle(),
             ticking: false,
             last: Last::Nothing,
+            hints_at: None,
         }
+    }
+
+    /// Shows key hints in the footer, with the keys that run each command
+    /// from the file list focused by `list`.
+    pub fn hint_keys_of(&mut self, list: FocusHandle) {
+        self.hints_at = Some(list);
+    }
+
+    /// The key that runs `action` from a file list, as a key cap; `None`
+    /// without a list to ask or a key bound.
+    fn key_cap(&self, action: &dyn Action, window: &Window, cx: &App) -> Option<(String, Div)> {
+        let binding =
+            window.highest_precedence_binding_for_action_in(action, self.hints_at.as_ref()?)?;
+        let key = Kbd::format(binding.keystrokes().first()?.as_keystroke());
+        let cap = div()
+            .px(px(5.))
+            .rounded(px(3.))
+            .bg(cx.theme().muted)
+            .text_color(rgb(ink::FOLDER_INACTIVE))
+            .child(key.clone());
+        Some((key, cap))
+    }
+
+    /// How far the running jobs are, from 0 to 1; `None` while none has
+    /// anything to copy.
+    fn fraction(&self) -> Option<f32> {
+        let running = self
+            .list
+            .iter()
+            .filter(|j| matches!(j.state, State::Running));
+        let (mut done, mut total) = (0, 0);
+        for job in running {
+            done += job.progress.done.load(Relaxed);
+            total += job.progress.total.load(Relaxed);
+        }
+        (total > 0).then(|| done as f32 / total as f32)
     }
 
     /// Queues copying or moving `sources` to `dests` for `origin`, settling
@@ -640,11 +690,14 @@ impl Jobs {
         let (fraction, status) = job.status();
         let (verb, what, to) = job.parts();
         let finished = matches!(job.state, State::Finished(_));
-        let fill = if finished || job.progress.paused.load(Relaxed) {
-            theme.warning
+        let fill = if finished {
+            theme.danger
+        } else if job.progress.paused.load(Relaxed) {
+            theme.muted_foreground
         } else {
-            theme.primary
+            theme.blue
         };
+        let mono = theme.mono_font_family.clone();
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id((id, ix))
@@ -666,10 +719,9 @@ impl Jobs {
                 "" => format!("{verb} {what}: {status}"),
                 to => format!("{verb} {what} to {to}: {status}"),
             })
-            .px_3()
-            .py_1()
+            .h(px(CONFLICT_ROW))
+            .px(px(14.))
             .gap_3()
-            .text_sm()
             .when(
                 focused && ix == self.selected && self.conflict.is_none(),
                 |row| row.bg(theme.accent),
@@ -709,10 +761,9 @@ impl Jobs {
             .child(
                 div()
                     .w(px(120.))
-                    .h(px(4.))
-                    .rounded_full()
-                    .bg(theme.muted)
-                    .child(div().h_full().rounded_full().bg(fill).w(relative(fraction))),
+                    .h(px(2.))
+                    .bg(rgb(ink::CURSOR))
+                    .child(div().h_full().bg(fill).w(relative(fraction))),
             )
             .child(
                 div()
@@ -720,8 +771,10 @@ impl Jobs {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
+                    .font_family(mono.clone())
+                    .text_size(theme.mono_font_size)
                     .text_color(if finished {
-                        theme.warning
+                        theme.danger
                     } else {
                         theme.muted_foreground
                     })
@@ -744,10 +797,11 @@ impl Jobs {
             .when(ix == self.selected && conflicts > 0, |this| {
                 let header = h_flex()
                     .pl(px(CONFLICT_INDENT))
-                    .pr_3()
+                    .pr(px(14.))
                     .gap_3()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .font_family(mono)
+                    .text_size(theme.mono_font_size)
+                    .text_color(rgb(ink::QUIET))
                     .child(div().flex_1().child(
                         "o overwrite · u overwrite older · k keep both · s skip · Shift+key: all",
                     ))
@@ -790,6 +844,9 @@ impl Jobs {
                     h_flex()
                         .w(px(CONFLICT_SIDE))
                         .gap_2()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(theme.mono_font_size)
+                        .text_color(theme.muted_foreground)
                         .child(div().w(px(64.)).flex().justify_end().child(size))
                         .child(date)
                 };
@@ -811,9 +868,9 @@ impl Jobs {
                     .w_full()
                     .h(px(CONFLICT_ROW))
                     .pl(px(CONFLICT_INDENT))
-                    .pr_3()
+                    .pr(px(14.))
                     .gap_3()
-                    .text_sm()
+                    .text_color(rgb(ink::FILE))
                     .when(focused && self.conflict == Some(i), |row| {
                         row.bg(theme.accent)
                     })
@@ -827,7 +884,7 @@ impl Jobs {
                             .child(name),
                     )
                     .children(
-                        no_bin.map(|tag| div().flex_none().text_color(theme.warning).child(tag)),
+                        no_bin.map(|tag| div().flex_none().text_color(theme.danger).child(tag)),
                     )
                     .child(side(new))
                     .child(side(existing))
@@ -865,8 +922,8 @@ impl Jobs {
         let conflicts: usize = self.list.iter().map(|j| j.conflicts().len()).sum();
         match conflicts {
             0 => {}
-            1 => parts.push("⚠ 1 conflict".into()),
-            n => parts.push(format!("⚠ {n} conflicts")),
+            1 => parts.push("! 1 conflict".into()),
+            n => parts.push(format!("! {n} conflicts")),
         }
         let failing = self
             .list
@@ -881,7 +938,7 @@ impl Jobs {
             } else {
                 "finished with problems"
             };
-            parts.push(format!("⚠ {failing} {with}"));
+            parts.push(format!("! {failing} {with}"));
         }
         parts.join(" · ")
     }
@@ -1012,7 +1069,7 @@ impl Job {
         };
         let paused = self.progress.paused.load(Relaxed);
         let status = match &self.state {
-            State::Finished(report) => format!("⚠ {report}"),
+            State::Finished(report) => format!("! {report}"),
             State::Queued if paused => "paused".into(),
             State::Queued => "waiting for the disk".into(),
             State::Running if self.progress.cancelled.load(Relaxed) => "cancelling...".into(),
@@ -1080,56 +1137,71 @@ impl Render for Jobs {
             .map(|(ix, job)| self.render_row(ix, job, focused, cx))
             .collect();
         let theme = cx.theme();
-        let strip = match self.quit {
-            Quit::Asking => Some(
-                div()
-                    .id("quit-prompt")
-                    .track_focus(&self.quit_focus)
-                    .key_context(QUIT)
-                    .on_action(cx.listener(Self::confirm_quit))
-                    .on_action(cx.listener(Self::stay_open))
-                    .px_3()
-                    .py_1()
-                    .text_sm()
-                    .bg(theme.danger.opacity(0.12))
-                    .text_color(theme.danger)
-                    .child(format!(
-                        "{} still running. Quit and cancel them?   Enter quit · Esc stay",
-                        match self.active() {
-                            1 => "1 job is".to_string(),
-                            n => format!("{n} jobs are"),
-                        }
-                    ))
-                    .test_support(),
-            ),
-            _ if self.list.is_empty() => None,
-            Quit::Closing(_) => Some(
-                div()
-                    .id("jobs-strip")
-                    .px_3()
-                    .py_1()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Cancelling jobs before closing...")
-                    .test_support(),
-            ),
-            Quit::No => Some(
-                h_flex()
-                    .id("jobs-strip")
-                    .px_3()
-                    .py_1()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .justify_between()
-                    .child(self.summary())
-                    .child("Ctrl+J")
-                    .test_support(),
-            ),
+        let jobs_key = self.key_cap(&ToggleJobs, window, cx).map(|(_, cap)| cap);
+        let left = match self.quit {
+            Quit::Asking => div()
+                .id("quit-prompt")
+                .track_focus(&self.quit_focus)
+                .key_context(QUIT)
+                .on_action(cx.listener(Self::confirm_quit))
+                .on_action(cx.listener(Self::stay_open))
+                .text_color(theme.danger)
+                .child(format!(
+                    "{} still running. Quit and cancel them?   Enter quit \u{b7} Esc stay",
+                    match self.active() {
+                        1 => "1 job is".to_string(),
+                        n => format!("{n} jobs are"),
+                    }
+                ))
+                .test_support()
+                .into_any_element(),
+            _ if self.list.is_empty() => Empty.into_any_element(),
+            Quit::Closing(_) => div()
+                .id("jobs-strip")
+                .child("Cancelling jobs before closing...")
+                .test_support()
+                .into_any_element(),
+            Quit::No => h_flex()
+                .id("jobs-strip")
+                .gap_3()
+                .child(self.summary())
+                .children(self.fraction().map(|fraction| {
+                    div()
+                        .w(px(140.))
+                        .h(px(2.))
+                        .bg(rgb(ink::CURSOR))
+                        .child(div().h_full().bg(theme.blue).w(relative(fraction)))
+                }))
+                .children(jobs_key)
+                .test_support()
+                .into_any_element(),
         };
+        let hints = HINTS
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, &(word, action))| {
+                let (key, cap) = self.key_cap(action, window, cx)?;
+                Some(
+                    h_flex()
+                        .id(("hint", ix))
+                        .aria_label(format!("{word} {key}"))
+                        .gap(px(5.))
+                        .child(cap)
+                        .child(word)
+                        .test_support(),
+                )
+            });
+        let footer = h_flex()
+            .flex_none()
+            .h(px(30.))
+            .px(px(20.))
+            .gap_3()
+            .font_family(theme.mono_font_family.clone())
+            .text_size(theme.mono_font_size)
+            .text_color(theme.muted_foreground)
+            .child(div().flex_1().min_w_0().overflow_hidden().child(left))
+            .children(hints);
         v_flex()
-            .when(self.open || strip.is_some(), |this| {
-                this.border_t_1().border_color(theme.border)
-            })
             .when(self.open, |this| {
                 this.child(
                     v_flex()
@@ -1171,9 +1243,8 @@ impl Render for Jobs {
                         .when(rows.is_empty(), |this| {
                             this.child(
                                 div()
-                                    .px_3()
+                                    .px(px(14.))
                                     .py_1()
-                                    .text_sm()
                                     .text_color(theme.muted_foreground)
                                     .child("No jobs"),
                             )
@@ -1182,6 +1253,6 @@ impl Render for Jobs {
                         .test_support(),
                 )
             })
-            .children(strip)
+            .child(footer)
     }
 }
