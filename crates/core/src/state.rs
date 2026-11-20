@@ -146,7 +146,8 @@ pub struct Start {
 /// How spud starts from the folders given on the command line, `args`, and
 /// what it `remembered` (`None` when it shouldn't reopen where it was left).
 ///
-/// A folder given wins over the remembered one for its pane; one folder
+/// A folder given wins over the remembered one for its pane, and an empty
+/// argument, as a script's unset variable gives, names none; one folder
 /// given counts for the left pane, and the right pane shows it too only when
 /// it remembers nothing. A pane keeps its remembered order even in a folder
 /// given, and its cursor item only in its remembered folder. A remembered
@@ -156,11 +157,12 @@ pub struct Start {
 pub fn start(args: &[PathBuf], remembered: Option<State>, default_sort: Sort, cwd: &Path) -> Start {
     let state = remembered.unwrap_or_default();
     let [left, right] = state.panes;
-    let given = [args.first(), args.get(1)];
+    let given =
+        [args.first(), args.get(1)].map(|arg| arg.filter(|dir| !dir.as_os_str().is_empty()));
     // The right pane follows a lone folder given only when it remembers nothing of its own.
     let fallback = [
         cwd.to_path_buf(),
-        args.first().map_or_else(|| cwd.to_path_buf(), Clone::clone),
+        given[0].map_or_else(|| cwd.to_path_buf(), Clone::clone),
     ];
     let panes = [(left, 0), (right, 1)].map(|(remembered, ix)| {
         let sort = remembered.as_ref().map_or(default_sort, |p| {
@@ -337,6 +339,19 @@ mod tests {
 
         assert_eq!(start.panes[0].dir, given);
         assert_eq!(start.panes[1].dir, given);
+    }
+
+    #[test]
+    fn an_empty_argument_names_no_folder() {
+        let cwd = Path::new("/cwd");
+        let args = [PathBuf::new(), PathBuf::from("/two")];
+
+        let both = start(&args, None, Sort::default(), cwd);
+        let only_empty = start(&args[..1], None, Sort::default(), cwd);
+
+        assert_eq!(both.panes[0].dir, cwd);
+        assert_eq!(both.panes[1].dir, args[1]);
+        assert_eq!(only_empty.panes.map(|p| p.dir), [cwd, cwd]);
     }
 
     #[test]
