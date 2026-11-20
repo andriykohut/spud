@@ -90,6 +90,12 @@ const PATH_BAR: &str = "PathBar";
 const SUGGESTIONS: usize = 8;
 /// The size of the path bar's text, at the default text size.
 const PATH_TEXT: f32 = 12.;
+/// The sizes of the column headers' labels and of their sort arrows, at the default text size.
+const HEADER_TEXT: f32 = 10.5;
+const ARROW_TEXT: f32 = 7.;
+/// The narrowest the Name column gets for another column's sake, at the default text size:
+/// a pane with less room left for names drops its Modified column, then its Size column.
+const NAME_MIN: f32 = 120.;
 /// Characters typed within this gap extend the type-to-find prefix; a longer pause starts a new one.
 const FIND_RESET: Duration = Duration::from_millis(800);
 /// How long the pane waits after a change in its folder for the rest of the
@@ -183,6 +189,11 @@ struct Files {
     cursor: Option<usize>,
     active: bool,
     name_width: Pixels,
+    /// The widths of the Size and Modified columns, measured in the fonts the window draws.
+    size_width: Pixels,
+    modified_width: Pixels,
+    /// How many columns there's room for, from the left: Name, Size, Modified.
+    columns: usize,
     /// How much bigger than at the default text size the columns are drawn.
     scale: f32,
     /// The order `entries` are in.
@@ -194,15 +205,12 @@ struct Files {
     pane: WeakEntity<Pane>,
 }
 
-/// The widths of the Size and Modified columns, paddings included, and the
-/// rows' height, at the default text size.
-const SIZE_WIDTH: f32 = 84.;
-const MODIFIED_WIDTH: f32 = 124.;
+/// The rows' height, at the default text size.
 const ROW_HEIGHT: f32 = 22.;
 
 impl TableDelegate for Files {
     fn columns_count(&self, _: &App) -> usize {
-        3
+        self.columns
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -220,11 +228,11 @@ impl TableDelegate for Files {
                 .width(self.name_width)
                 .paddings(edges(14., 8.)),
             1 => Column::new("size", "SIZE")
-                .width(px(SIZE_WIDTH) * self.scale)
+                .width(self.size_width)
                 .paddings(edges(0., 8.))
                 .text_right(),
             _ => Column::new("modified", "MODIFIED")
-                .width(px(MODIFIED_WIDTH) * self.scale)
+                .width(self.modified_width)
                 .paddings(edges(6., 14.))
                 .text_right(),
         };
@@ -251,7 +259,7 @@ impl TableDelegate for Files {
         let way = ways[usize::from(self.sort.descending)];
         let arrow = || {
             div()
-                .text_size(ink::scaled(7.))
+                .text_size(ink::scaled(ARROW_TEXT))
                 .child(if self.sort.descending { "▼" } else { "▲" })
         };
         let pane = self.pane.clone();
@@ -266,7 +274,7 @@ impl TableDelegate for Files {
             .w_full()
             .gap_1()
             .when(col_ix > 0, |th| th.justify_end())
-            .text_size(ink::scaled(10.5))
+            .text_size(ink::scaled(HEADER_TEXT))
             .when(sorted, |th| {
                 th.text_color(rgb(if self.active {
                     ink::BRIGHT
@@ -618,6 +626,25 @@ fn drop_catcher(pane: WeakEntity<Pane>) -> impl IntoElement {
     .size_full()
 }
 
+/// An element over all of `pane` that tells it how wide it's laid out, so
+/// its columns and path bar fit the room it has: a frame the window draws
+/// itself, as on Wayland, takes some of the window's width.
+fn width_watcher(pane: WeakEntity<Pane>) -> impl IntoElement {
+    canvas(
+        move |bounds, _, cx| {
+            let _ = pane.update(cx, |pane, cx| {
+                if pane.width != Some(bounds.size.width) {
+                    pane.width = Some(bounds.size.width);
+                    cx.notify();
+                }
+            });
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
 /// What row `row` does as files dragged over the pane, as a drag of `T`,
 /// move: tells the pane they're on it while the pointer is.
 fn claim_drop<T: 'static>(
@@ -810,6 +837,8 @@ pub struct Pane {
     watching: mpsc::Sender<PathBuf>,
     /// The folder changed while it was being listed, so it's listed again once that's done.
     stale: bool,
+    /// How wide the pane was last laid out; `None` before its first layout.
+    width: Option<Pixels>,
     _load: Task<()>,
     _refresh: Task<()>,
     _changes: Task<()>,
@@ -836,6 +865,9 @@ impl Pane {
             cursor: None,
             active: false,
             name_width: px(360.),
+            size_width: px(84.),
+            modified_width: px(124.),
+            columns: 3,
             scale: 1.,
             sort,
             drop_row: None,
@@ -908,6 +940,7 @@ impl Pane {
             jobs,
             watching,
             stale: false,
+            width: None,
             _load: Task::ready(()),
             _refresh: Task::ready(()),
             _changes: changes,
@@ -2052,19 +2085,42 @@ impl Render for Pane {
                 format!("Copy {} to {name}", what(&to.going))
             }
         });
-        // Half the window, less the margin and the gap the workspace leaves.
         let scaled = |pixels: f32| ink::scaled_px(pixels, window);
         let scale = window.rem_size() / px(ink::BASE);
-        let width = window.viewport_size().width / 2. - scaled(6.) - px(1.);
-        let name_width = (width - scaled(SIZE_WIDTH) - scaled(MODIFIED_WIDTH)).max(scaled(120.));
+        // Until its first layout, half the window less the margin and the gap the workspace leaves.
+        let width = self
+            .width
+            .unwrap_or(window.viewport_size().width / 2. - scaled(6.) - px(1.));
+        let (size_width, modified_width) = column_widths(window, cx);
+        let name_min = scaled(NAME_MIN);
+        let taken = [px(0.), size_width, size_width + modified_width];
+        let columns = (1..=3)
+            .rev()
+            .find(|&n| width - taken[n - 1] >= name_min)
+            .unwrap_or(1);
+        // Name, the column always shown, takes what's left, however little.
+        let name_width = (width - taken[columns - 1]).max(px(0.));
+        let layout = (name_width, size_width, modified_width, columns, scale);
         self.table.update(cx, |table, cx| {
             let files = table.delegate_mut();
             files.cursor = cursor;
             files.active = active;
             files.drop_row = drop_row;
-            if files.name_width != name_width || files.scale != scale {
-                files.name_width = name_width;
-                files.scale = scale;
+            let shown = (
+                files.name_width,
+                files.size_width,
+                files.modified_width,
+                files.columns,
+                files.scale,
+            );
+            if shown != layout {
+                (
+                    files.name_width,
+                    files.size_width,
+                    files.modified_width,
+                    files.columns,
+                    files.scale,
+                ) = layout;
                 table.refresh(cx);
             }
         });
@@ -2076,22 +2132,11 @@ impl Render for Pane {
         // The bar's text takes the font the window's text style gives it, as measured here.
         let inherited = window.text_style().font();
         let text_width = |text: &str, weight: FontWeight| {
-            let run = TextRun {
-                len: text.len(),
-                font: Font {
-                    weight,
-                    ..inherited.clone()
-                },
-                color: Hsla::default(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+            let font = Font {
+                weight,
+                ..inherited.clone()
             };
-            let text = SharedString::from(text.to_string());
-            window
-                .text_system()
-                .shape_line(text, scaled(PATH_TEXT), &[run], None)
-                .width()
+            text_width(window, text, font, scaled(PATH_TEXT))
         };
         // Each part but the last is followed by a separator and its margins.
         let separator = text_width(MAIN_SEPARATOR_STR, FontWeight::NORMAL) + scaled(12.);
@@ -2415,6 +2460,7 @@ impl Render for Pane {
             })
             .children(self.suggestion_list(cx))
             .child(drop_catcher(cx.weak_entity()))
+            .child(width_watcher(cx.weak_entity()))
             .children(drop_to.filter(|to| to.row.is_none()).map(|_| {
                 div()
                     .id("drop-outline")
@@ -2484,6 +2530,45 @@ impl Pane {
                 }),
         )
     }
+}
+
+/// How wide `text` is drawn in `font` at `size`.
+fn text_width(window: &Window, text: &str, font: Font, size: Pixels) -> Pixels {
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(SharedString::from(text.to_string()), size, &[run], None)
+        .width()
+}
+
+/// The widths of the Size and Modified columns, paddings included: room for
+/// the widest size and date, or for the header and its sort arrow where that's
+/// wider, in the fonts and at the size the window draws them.
+fn column_widths(window: &Window, cx: &App) -> (Pixels, Pixels) {
+    let scaled = |pixels: f32| ink::scaled_px(pixels, window);
+    let label = window.text_style().font();
+    let theme = cx.theme();
+    let figures = Font {
+        family: theme.mono_font_family.clone(),
+        ..label.clone()
+    };
+    let header = |name: &str| {
+        text_width(window, name, label.clone(), scaled(HEADER_TEXT))
+            + window.rem_size() * 0.25
+            + text_width(window, "▼", label.clone(), scaled(ARROW_TEXT))
+    };
+    // 8 is the widest figure in most fonts; a size has at most four before its unit.
+    let widest = |sample: &str| text_width(window, sample, figures.clone(), theme.mono_font_size);
+    let size = widest("8888.8M").max(header("SIZE"));
+    let modified = widest("88-88 88:88").max(header("MODIFIED"));
+    (size + scaled(8.), modified + scaled(6. + 14.))
 }
 
 /// The parts of `dir` as the path bar shows them, outermost first, each with
@@ -3130,6 +3215,21 @@ mod tests {
                         .collect()
                 })
                 .unwrap()
+        }
+
+        /// Which of the left pane's columns are shown: 0 Name, 1 Size, 2 Modified.
+        fn columns(&mut self) -> Vec<usize> {
+            (0..3)
+                .filter(|&n| self.left_bounds(("sort-by", n)).is_some())
+                .collect()
+        }
+
+        /// Makes the window `width` wide, keeping its height.
+        fn resize(&mut self, width: f32) -> &mut Self {
+            let cx = VisualTestContext::from_window(self.window, self.cx);
+            cx.simulate_resize(size(px(width), px(400.)));
+            self.cx.run_until_parked();
+            self
         }
 
         /// Sends the window to the back and brings it to the front again, as
@@ -7413,5 +7513,73 @@ mod tests {
         ui.type_text("ren");
         assert_eq!(ui.key_rows(), ["Rename: F2"]);
         assert_eq!(ui.settings_file(), "");
+    }
+
+    #[gpui_kit::test]
+    fn a_narrow_pane_drops_the_modified_column_then_the_size_column(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "narrow");
+        assert_eq!(ui.columns(), [0, 1, 2]);
+        assert_eq!(ui.resize(500.).columns(), [0, 1]);
+        assert_eq!(ui.resize(300.).columns(), [0]);
+        assert_eq!(ui.resize(1000.).columns(), [0, 1, 2]);
+    }
+
+    #[gpui_kit::test]
+    fn bigger_text_drops_columns_sooner(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "narrow-zoom");
+        assert_eq!(ui.resize(800.).columns(), [0, 1, 2]);
+        ui.press(
+            "secondary-= secondary-= secondary-= secondary-= secondary-= secondary-= secondary-=",
+        );
+        assert_eq!(ui.columns(), [0, 1]);
+    }
+
+    #[gpui_kit::test]
+    fn the_size_and_date_columns_grow_with_the_text(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "columns-grow");
+        let widths = |ui: &mut Ui| {
+            let mut width = |n: usize| ui.left_bounds(("sort-by", n)).unwrap().size.width;
+            (width(1), width(2))
+        };
+        let (size, date) = widths(&mut ui);
+        ui.press(
+            "secondary-= secondary-= secondary-= secondary-= secondary-= secondary-= secondary-=",
+        )
+        .resize(2000.);
+        let (bigger_size, bigger_date) = widths(&mut ui);
+        assert!(bigger_size > size * 1.4, "{size:?} -> {bigger_size:?}");
+        assert!(bigger_date > date * 1.4, "{date:?} -> {bigger_date:?}");
+    }
+
+    #[gpui_kit::test]
+    fn no_column_runs_past_the_pane_at_any_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "narrow-sizes");
+        ui.press("secondary-- secondary-- secondary--");
+        for size in 10..=20 {
+            assert!(ui.settings_file().contains(&format!("text_size = {size}")) || size == 13);
+            for width in [1000., 800., 600., 500., 400., 300.] {
+                let last = *ui.resize(width).columns().last().unwrap();
+                let header = ui.left_bounds(("sort-by", last)).unwrap();
+                assert!(
+                    header.right() <= px(width / 2.),
+                    "text size {size}, window {width}: column {last} ends at {:?}",
+                    header.right()
+                );
+            }
+            ui.press("secondary-=");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_sorted_by_a_dropped_column_keeps_its_order(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "narrow-sort");
+        for (name, size) in [("a.txt", 3), ("b.txt", 1), ("c.txt", 2)] {
+            fs::write(ui.dir.join(name), "x".repeat(size)).unwrap();
+        }
+        ui.press("secondary-r").click_header(1);
+        let by_size = ui.listed();
+        ui.resize(300.).press("secondary-r");
+        assert_eq!(ui.columns(), [0]);
+        assert_eq!(ui.listed(), by_size);
     }
 }
