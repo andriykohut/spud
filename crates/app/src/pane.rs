@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::{
         ActiveTheme as _, FocusableExt as _, Sizable as _, h_flex,
-        input::{Input, InputEvent, InputState},
+        input::{Input, InputEvent, InputState, MoveDown, MoveUp, Position},
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_flex,
     },
@@ -24,7 +24,7 @@ use gpui_kit::{
 #[cfg(any(windows, target_os = "linux"))]
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
-    Entry, Marks, find_prefix, format_modified, format_size, list_dir, ops,
+    Entry, Marks, find_prefix, format_modified, format_size, goto, list_dir, ops,
     recycle::BIN,
     transfer::{self, Clash, Transfer},
     undo::Done,
@@ -57,6 +57,8 @@ actions!(
         Rename,
         NewFolder,
         Refresh,
+        GoToPath,
+        FillIn,
         ConfirmField,
         CancelField,
         NextClash,
@@ -74,6 +76,10 @@ const PROMPT: &str = "Prompt";
 const FIELD: &str = "NameField";
 /// The copy or move bar, around its text field.
 const TRANSFER_BAR: &str = "TransferBar";
+/// The path bar while a path is being typed in it.
+const PATH_BAR: &str = "PathBar";
+/// How many of the folders a typed path could be heading for are listed under it.
+const SUGGESTIONS: usize = 8;
 /// Characters typed within this gap extend the type-to-find prefix; a longer pause starts a new one.
 const FIND_RESET: Duration = Duration::from_millis(800);
 /// How long the pane waits after a change in its folder for the rest of the
@@ -104,6 +110,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f2", Rename, Some(LIST)),
         KeyBinding::new(secondary!("shift-n"), NewFolder, Some(LIST)),
         KeyBinding::new(secondary!("r"), Refresh, Some(LIST)),
+        KeyBinding::new(secondary!("l"), GoToPath, Some(LIST)),
         KeyBinding::new("enter", ConfirmField, Some(FIELD)),
         KeyBinding::new("escape", CancelField, Some(FIELD)),
         // The text field passes on keys it has no use for, such as Backspace at the start of the
@@ -117,6 +124,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f2", NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("shift-n"), NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("r"), NoAction, Some(FIELD)),
+        KeyBinding::new(secondary!("l"), NoAction, Some(FIELD)),
         KeyBinding::new("alt-c", NoAction, Some(FIELD)),
         KeyBinding::new("alt-m", NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("j"), NoAction, Some(FIELD)),
@@ -124,6 +132,7 @@ pub fn bind_keys(cx: &mut App) {
         // Bound after Tab's NoAction above so that, matching at the same depth, these win.
         KeyBinding::new("tab", NextClash, Some("TransferBar > NameField")),
         KeyBinding::new("shift-tab", PreviousClash, Some("TransferBar > NameField")),
+        KeyBinding::new("tab", FillIn, Some("PathBar > NameField")),
     ]);
     // Mac keyboards have no Insert, and Finder's keys for these; bound after the ones above so
     // that the palette shows them.
@@ -134,9 +143,11 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("cmd-alt-backspace", DeletePermanently, Some(LIST)),
             KeyBinding::new("cmd-down", Open, Some(LIST)),
             KeyBinding::new("cmd-up", Parent, Some(LIST)),
+            KeyBinding::new("cmd-shift-g", GoToPath, Some(LIST)),
             KeyBinding::new("shift-space", NoAction, Some(FIELD)),
             KeyBinding::new("cmd-alt-backspace", NoAction, Some(FIELD)),
             KeyBinding::new("cmd-alt-v", NoAction, Some(FIELD)),
+            KeyBinding::new("cmd-shift-g", NoAction, Some(FIELD)),
         ]);
     }
 }
@@ -549,6 +560,18 @@ enum Bar {
     },
 }
 
+/// The path bar's text field while a path is being typed to go to.
+struct GoTo {
+    input: Entity<InputState>,
+    /// The folders the text typed could be heading for; none until something is typed.
+    suggestions: Vec<String>,
+    /// The suggestion Up and Down picked.
+    picked: Option<usize>,
+    /// Whether the path typed leads nowhere.
+    missing: bool,
+    _lookup: Task<()>,
+}
+
 /// Folders whose contents a file operation in a pane changed.
 pub struct Changed(pub Vec<PathBuf>);
 
@@ -601,6 +624,7 @@ pub struct Pane {
     prompt_focus: FocusHandle,
     /// The text field in the bottom bar and what it's for.
     bar: Option<(Bar, Entity<InputState>)>,
+    go_to: Option<GoTo>,
     /// Where copies and moves go to run.
     jobs: Entity<Jobs>,
     /// Tells [`watch`]'s thread which folder to watch.
@@ -679,6 +703,7 @@ impl Pane {
             prompt: None,
             prompt_focus,
             bar: None,
+            go_to: None,
             jobs,
             watching,
             stale: false,
@@ -1218,6 +1243,148 @@ impl Pane {
         cx.notify();
     }
 
+    /// Turns the path bar into a text field holding the folder's path, all
+    /// selected, for typing a path to go to.
+    fn open_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_fields(cx);
+        let text = self.dir.display().to_string();
+        let input = self.open_field(&text, 0..text.len(), window, cx);
+        cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
+            if let InputEvent::Change = ev {
+                this.look_up(cx);
+            }
+        })
+        .detach();
+        self.go_to = Some(GoTo {
+            input,
+            suggestions: Vec::new(),
+            picked: None,
+            missing: false,
+            _lookup: Task::ready(()),
+        });
+        cx.notify();
+    }
+
+    /// Finds, off the UI thread, the folders the typed path could be heading
+    /// for and whether it leads anywhere.
+    fn look_up(&mut self, cx: &mut Context<Self>) {
+        let Some(go_to) = &mut self.go_to else {
+            return;
+        };
+        let typed = go_to.input.read(cx).value().to_string();
+        let base = self.dir.clone();
+        let lookup = cx.background_executor().spawn(async move {
+            let missing = goto::resolve(&base, &typed).is_some_and(|path| !path.exists());
+            (goto::suggestions(&base, &typed), missing)
+        });
+        go_to._lookup = cx.spawn(async move |this, cx| {
+            let (suggestions, missing) = lookup.await;
+            this.update(cx, |this, cx| {
+                if let Some(go_to) = &mut this.go_to {
+                    go_to.suggestions = suggestions;
+                    go_to.picked = None;
+                    go_to.missing = missing;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+    }
+
+    /// Moves the pick among the suggestions by `step` rows; up from the first
+    /// one picks none.
+    fn pick(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(go_to) = &mut self.go_to else {
+            return;
+        };
+        let shown = go_to.suggestions.len().min(SUGGESTIONS);
+        go_to.picked = match (go_to.picked, step) {
+            _ if shown == 0 => None,
+            (None, 1..) => Some(0),
+            (None, _) | (Some(0), ..0) => None,
+            (Some(ix), step) => Some(ix.saturating_add_signed(step).min(shown - 1)),
+        };
+        cx.notify();
+    }
+
+    /// Puts the picked suggestion, or the first, in place of the typed path's last part.
+    fn fill_in(&mut self, _: &FillIn, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(go_to) = &self.go_to else {
+            return;
+        };
+        let Some(name) = go_to.suggestions.get(go_to.picked.unwrap_or(0)) else {
+            return;
+        };
+        let text = goto::fill_in(&go_to.input.read(cx).value(), name);
+        let input = go_to.input.clone();
+        input.update(cx, |input, cx| input.set_value(text, window, cx));
+        // The field scrolls to its cursor by the text it last laid out, so the
+        // end, where typing goes on, comes into view only once the new text
+        // has been: after the frame that draws it, not the one already due.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                input.update(cx, |input, cx| {
+                    input.set_cursor_position(Position::new(0, u32::MAX), window, cx);
+                });
+            });
+        });
+        self.look_up(cx);
+    }
+
+    /// Goes where the typed path, or the picked suggestion, leads: into a
+    /// folder, or to a file's folder with the cursor on the file. Says so
+    /// next to the field when it leads nowhere.
+    fn confirm_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(go_to) = &mut self.go_to else {
+            return;
+        };
+        let typed = go_to.input.read(cx).value().to_string();
+        let typed = match go_to.picked.and_then(|ix| go_to.suggestions.get(ix)) {
+            Some(name) => goto::fill_in(&typed, name),
+            None => typed,
+        };
+        let Some(path) = goto::resolve(&self.dir, &typed) else {
+            return;
+        };
+        let kind = cx.background_executor().spawn({
+            let path = path.clone();
+            async move { std::fs::metadata(&path).map(|m| m.is_dir()).ok() }
+        });
+        go_to._lookup = cx.spawn_in(window, async move |this, cx| {
+            let is_dir = kind.await;
+            this.update_in(cx, |this, window, cx| match (is_dir, path.parent()) {
+                (Some(true), _) | (Some(false), None) => {
+                    this.cancel_field(&CancelField, window, cx);
+                    this.go(path, cx);
+                }
+                (Some(false), Some(folder)) => {
+                    let folder = folder.to_path_buf();
+                    this.cancel_field(&CancelField, window, cx);
+                    this.navigate(folder, Some(path), HashSet::new(), cx);
+                }
+                (None, _) => {
+                    if let Some(go_to) = &mut this.go_to {
+                        go_to.missing = true;
+                        go_to.suggestions.clear();
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        });
+    }
+
+    /// Goes to the folder `to`; going up puts the cursor on the folder the pane came out of.
+    fn go(&mut self, to: PathBuf, cx: &mut Context<Self>) {
+        let came_from = self
+            .dir
+            .strip_prefix(&to)
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .map(|part| to.join(part));
+        self.navigate(to, came_from, HashSet::new(), cx);
+    }
+
     /// Opens the rename field in the cursor row with the name selected up to its extension.
     fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
         // A running operation reloads the rows when it finishes, which would move the field.
@@ -1276,6 +1443,10 @@ impl Pane {
     /// Does what the open field is for with the text typed in it, unless it's
     /// empty or can't be used.
     fn confirm_field(&mut self, _: &ConfirmField, window: &mut Window, cx: &mut Context<Self>) {
+        if self.go_to.is_some() {
+            self.confirm_go_to(window, cx);
+            return;
+        }
         let dir = self.dir.clone();
         match &self.bar {
             Some((Bar::NewFolder, input)) => {
@@ -1380,6 +1551,7 @@ impl Pane {
 
     fn close_fields(&mut self, cx: &mut Context<Self>) {
         self.bar = None;
+        self.go_to = None;
         self.table.update(cx, |t, cx| {
             t.delegate_mut().rename = None;
             cx.notify();
@@ -1545,15 +1717,20 @@ impl Render for Pane {
         // shortcut: widths are guessed from letter counts, so a path of wide letters can
         // still clip on the right; measure the text if that shows.
         let room = (width - px(28.)) / px(1.);
-        let fits = |parts: &[String]| {
-            let letters: usize = parts.iter().map(|part| part.chars().count()).sum();
+        let fits = |parts: &[(String, PathBuf)]| {
+            let letters: usize = parts.iter().map(|(part, _)| part.chars().count()).sum();
             letters as f32 * 6.5 + parts.len() as f32 * 17. <= room
         };
         if !fits(&parts) {
+            let mut dropped = parts[0]
+                .1
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
             while parts.len() > 1 && !fits(&parts) {
-                parts.remove(0);
+                dropped = parts.remove(0).1;
             }
-            parts.insert(0, "…".into());
+            parts.insert(0, ("…".into(), dropped));
         }
         let last = parts.len() - 1;
         let theme = cx.theme();
@@ -1583,6 +1760,8 @@ impl Render for Pane {
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::new_folder))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
+            .on_action(cx.listener(|this, _: &GoToPath, window, cx| this.open_go_to(window, cx)))
+            .on_action(cx.listener(Self::fill_in))
             .on_action(cx.listener(Self::confirm_field))
             .on_action(cx.listener(Self::cancel_field))
             .on_action(cx.listener(|this, _: &NextClash, _, cx| this.cycle_clash(false, cx)))
@@ -1611,25 +1790,58 @@ impl Render for Pane {
                     .overflow_hidden()
                     .text_size(px(12.))
                     .text_color(rgb(ink::QUIET))
-                    .children(parts.into_iter().enumerate().map(|(ix, part)| {
-                        h_flex()
-                            .flex_none()
-                            .child(
-                                div()
-                                    .when(ix == last, |part| {
-                                        part.font_weight(FontWeight::MEDIUM).text_color(here)
-                                    })
-                                    .child(part),
+                    .map(|bar| match &self.go_to {
+                        Some(go_to) => {
+                            let nowhere = go_to.missing && go_to.suggestions.is_empty();
+                            let problem =
+                                nowhere.then(|| Message::Problem("no such folder".into()));
+                            bar.key_context(PATH_BAR)
+                                // A one-line field does nothing with Up and Down, so they pick suggestions.
+                                .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                                    this.pick(-1, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                                    this.pick(1, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(name_field(&go_to.input, problem, cx))
+                        }
+                        None => bar
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_go_to(window, cx)),
                             )
-                            .when(ix < last, |part| {
-                                part.child(
-                                    div()
-                                        .mx(px(6.))
-                                        .text_color(rgb(ink::SEPARATOR))
-                                        .child(MAIN_SEPARATOR.to_string()),
-                                )
-                            })
-                    })),
+                            .children(parts.into_iter().enumerate().map(|(ix, (part, path))| {
+                                h_flex()
+                                    .id(("path-part", ix))
+                                    .test_support()
+                                    .flex_none()
+                                    .child(
+                                        div()
+                                            .when(ix == last, |part| {
+                                                part.font_weight(FontWeight::MEDIUM)
+                                                    .text_color(here)
+                                            })
+                                            .when(ix < last, |part| {
+                                                part.hover(|part| part.text_color(here))
+                                            })
+                                            .child(part),
+                                    )
+                                    .when(ix < last, |part| {
+                                        part.cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.go(path.clone(), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .mx(px(6.))
+                                                    .text_color(rgb(ink::SEPARATOR))
+                                                    .child(MAIN_SEPARATOR.to_string()),
+                                            )
+                                    })
+                            })),
+                    }),
             )
             .children(
                 self.error
@@ -1762,25 +1974,101 @@ impl Render for Pane {
                         ),
                 },
             })
+            .children(self.suggestion_list(cx))
     }
 }
 
-/// The parts of `dir` as the path bar shows them, outermost first: the home
-/// folder is `~`, a Windows drive or network share is one part, and the root
-/// of a Unix path is an empty part (so the separator after it draws the
-/// leading slash) unless it is the whole path.
-fn path_parts(dir: &Path) -> Vec<String> {
-    let home = std::env::home_dir().and_then(|home| dir.strip_prefix(home).ok());
-    let mut parts: Vec<String> = home.map(|_| "~".to_string()).into_iter().collect();
-    for part in home.unwrap_or(dir).components() {
+impl Pane {
+    /// The folders the typed path could be heading for, listed under the path
+    /// bar; `None` while there are none.
+    fn suggestion_list(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let go_to = self.go_to.as_ref()?;
+        if go_to.suggestions.is_empty() {
+            return None;
+        }
+        let more = go_to.suggestions.len().saturating_sub(SUGGESTIONS);
+        let row = || h_flex().h(ROW_HEIGHT).px(px(10.));
+        Some(
+            v_flex()
+                .id("suggestions")
+                .occlude()
+                .absolute()
+                .top(px(32.))
+                .left(px(8.))
+                .right(px(8.))
+                .py(px(4.))
+                .rounded(px(4.))
+                .bg(cx.theme().muted)
+                .text_size(px(13.))
+                .text_color(rgb(ink::FILE))
+                .children(go_to.suggestions.iter().take(SUGGESTIONS).enumerate().map(
+                    |(ix, name)| {
+                        row()
+                            .id(("suggestion", ix))
+                            .aria_label(name.clone())
+                            .test_support()
+                            .cursor_pointer()
+                            .when(go_to.picked == Some(ix), |row| {
+                                row.bg(rgb(ink::CURSOR)).text_color(rgb(ink::BRIGHT))
+                            })
+                            .child(name.clone())
+                            .child(
+                                div()
+                                    .text_color(rgb(ink::FAINT))
+                                    .child(MAIN_SEPARATOR.to_string()),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(go_to) = &mut this.go_to {
+                                    go_to.picked = Some(ix);
+                                }
+                                this.confirm_go_to(window, cx);
+                            }))
+                    },
+                ))
+                .when(more > 0, |list| {
+                    list.child(
+                        row()
+                            .text_color(rgb(ink::FAINT))
+                            .child(format!("{more} more")),
+                    )
+                }),
+        )
+    }
+}
+
+/// The parts of `dir` as the path bar shows them, outermost first, each with
+/// the folder it stands for: the home folder is `~`, a Windows drive or
+/// network share is one part, and the root of a Unix path is an empty part
+/// (so the separator after it draws the leading slash) unless it is the
+/// whole path.
+fn path_parts(dir: &Path) -> Vec<(String, PathBuf)> {
+    let home = std::env::home_dir().filter(|home| dir.starts_with(home));
+    let mut parts = Vec::new();
+    let mut at = PathBuf::new();
+    if let Some(home) = &home {
+        at.clone_from(home);
+        parts.push(("~".to_string(), home.clone()));
+    }
+    let rest = home
+        .as_ref()
+        .map_or(dir, |home| dir.strip_prefix(home).unwrap_or(dir));
+    for part in rest.components() {
+        at.push(part);
         match part {
-            Component::RootDir if cfg!(windows) => {}
-            Component::RootDir => parts.push(String::new()),
-            part => parts.push(part.as_os_str().to_string_lossy().into_owned()),
+            // The drive or share before it stands for its root.
+            Component::RootDir if cfg!(windows) => {
+                if let Some((_, path)) = parts.last_mut() {
+                    path.clone_from(&at);
+                }
+            }
+            Component::RootDir => parts.push((String::new(), at.clone())),
+            part => parts.push((part.as_os_str().to_string_lossy().into_owned(), at.clone())),
         }
     }
-    if parts == [""] {
-        parts[0] = MAIN_SEPARATOR.to_string();
+    if let [(only, _)] = parts.as_mut_slice()
+        && only.is_empty()
+    {
+        *only = MAIN_SEPARATOR.to_string();
     }
     parts
 }
@@ -2440,6 +2728,53 @@ mod tests {
                 .collect();
             names.sort();
             names
+        }
+
+        /// Where the left pane's element with `id` is drawn, if it is.
+        fn left_bounds(&mut self, id: impl Into<ElementId>) -> Option<Bounds<Pixels>> {
+            let id = id.into();
+            // An element's id path runs through the view that drew it.
+            let pane = ElementId::View(self.pane.entity_id());
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .elements()
+                        .iter()
+                        .find(|e| e.path().last() == Some(&id) && e.path().contains(&pane))
+                        .map(|e| e.bounds())
+                })
+                .unwrap()
+        }
+
+        /// Clicks the left mouse button at `at`.
+        fn click_at(&mut self, at: Point<Pixels>) -> &mut Self {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    let none = Modifiers::default();
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: at,
+                            modifiers: none,
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: at,
+                            modifiers: none,
+                            click_count: 1,
+                        }),
+                        cx,
+                    );
+                })
+                .unwrap();
+            self.cx.run_until_parked();
+            self
         }
 
         /// Clicks row `ix` while holding `modifiers`.
@@ -3309,6 +3644,135 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn ctrl_l_goes_to_the_folder_typed(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "goto-typed");
+        // Not `dir`, which Enter on the first row would open without the field.
+        let to = ui.other.display().to_string();
+        ui.press("secondary-l").type_text(&to).press("enter");
+        assert_eq!(ui.left("pane-path"), to);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn cmd_shift_g_goes_to_a_folder_as_in_finder(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "goto-finder");
+        // Not `dir`, which Enter on the first row would open without the field.
+        let to = ui.other.display().to_string();
+        ui.press("cmd-shift-g").type_text(&to).press("enter");
+        assert_eq!(ui.left("pane-path"), to);
+    }
+
+    #[gpui_kit::test]
+    fn a_typed_path_starts_from_the_folder_shown_and_going_up_lands_on_where_it_came_from(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "goto-relative");
+        let dir = ui.dir.clone();
+        // Ahead of `dir`, so landing on the first row isn't landing on `dir`.
+        fs::create_dir(dir.join("aaa")).unwrap();
+        ui.press("secondary-l").type_text("dir").press("enter");
+        assert_eq!(ui.left("pane-path"), dir.join("dir").display().to_string());
+        ui.press("secondary-l").type_text("..").press("enter");
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+        assert_eq!(ui.targets(), ["dir"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_typed_path_to_a_file_opens_its_folder_with_the_cursor_on_it(cx: &mut TestAppContext) {
+        let root = sample_dir("goto-file");
+        let mut ui = Ui::open_in(cx, root.join("dir"));
+        let file = root.join("c.txt").display().to_string();
+        ui.press("secondary-l").type_text(&file).press("enter");
+        assert_eq!(ui.left("pane-path"), root.display().to_string());
+        assert_eq!(ui.targets(), ["c.txt"]);
+        drop(ui);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_typed_path_that_leads_nowhere_is_named_and_enter_stays(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "goto-nowhere");
+        ui.press("secondary-l").type_text("d");
+        assert!(!ui.shows_problem());
+        ui.type_text("x");
+        assert!(ui.shows_problem());
+        ui.press("enter");
+        assert_eq!(ui.left("pane-path"), ui.dir.display().to_string());
+        assert!(ui.shows_problem());
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_the_path_field_and_the_list_has_the_keys_again(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "goto-escape");
+        ui.press("secondary-l")
+            .type_text("dir")
+            .press("escape down");
+        assert_eq!(ui.left("pane-path"), ui.dir.display().to_string());
+        assert!(ui.left_bounds(("path-part", 0usize)).is_some());
+        assert_eq!(ui.targets(), ["a.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn folders_matching_the_typed_part_are_suggested_and_down_picks_one(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "goto-suggest");
+        fs::create_dir(ui.dir.join("docs")).unwrap();
+        ui.press("secondary-l").type_text("d");
+        assert_eq!(ui.left(("suggestion", 0usize)), "dir");
+        assert_eq!(ui.left(("suggestion", 1usize)), "docs");
+        ui.press("down down enter");
+        assert_eq!(
+            ui.left("pane-path"),
+            ui.dir.join("docs").display().to_string()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn tab_fills_in_the_first_suggestion(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "goto-tab");
+        fs::create_dir_all(ui.dir.join("docs").join("api")).unwrap();
+        ui.press("secondary-l")
+            .type_text("do")
+            .press("tab")
+            .type_text("a");
+        assert_eq!(ui.left(("suggestion", 0usize)), "api");
+        ui.press("tab enter");
+        let to = ui.dir.join("docs").join("api");
+        assert_eq!(ui.left("pane-path"), to.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_folder_in_the_path_bar_goes_there(cx: &mut TestAppContext) {
+        let root = sample_dir("goto-click");
+        // Ahead of `dir`, so landing on the first row isn't landing on `dir`.
+        fs::create_dir(root.join("aaa")).unwrap();
+        let mut ui = Ui::open_in(cx, root.join("dir"));
+        let parts = (0usize..)
+            .take_while(|&ix| ui.left_bounds(("path-part", ix)).is_some())
+            .count();
+        let parent = ui.left_bounds(("path-part", parts - 2)).unwrap();
+        ui.click_at(parent.center());
+        assert_eq!(ui.left("pane-path"), root.display().to_string());
+        assert_eq!(ui.targets(), ["dir"]);
+        assert!(
+            ui.left_bounds(("path-part", 0usize)).is_some(),
+            "the field opened"
+        );
+        drop(ui);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_path_bar_after_the_path_opens_the_field(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "goto-bar-click");
+        let bar = ui.left_bounds("pane-path").unwrap();
+        ui.click_at(point(bar.right() - px(4.), bar.center().y));
+        // Not `dir`, which Enter on the first row would open without the field.
+        let to = ui.other.display().to_string();
+        ui.type_text(&to).press("enter");
+        assert_eq!(ui.left("pane-path"), to);
+    }
+
+    #[gpui_kit::test]
     fn the_path_bar_is_labelled_with_the_whole_path(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "path-bar");
         assert_eq!(ui.left("pane-path"), ui.dir.display().to_string());
@@ -3317,6 +3781,12 @@ mod tests {
     /// The bar's text isn't readable from a test window, so its parts are checked here.
     #[test]
     fn the_path_bar_shortens_the_home_folder_and_keeps_a_drive_as_one_part() {
+        let path_parts = |dir: &Path| -> Vec<String> {
+            super::path_parts(dir)
+                .into_iter()
+                .map(|(part, _)| part)
+                .collect()
+        };
         let home = std::env::home_dir().unwrap();
         assert_eq!(path_parts(&home), ["~"]);
         assert_eq!(path_parts(&home.join("a").join("b")), ["~", "a", "b"]);
