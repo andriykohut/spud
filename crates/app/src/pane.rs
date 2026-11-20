@@ -5,7 +5,7 @@ use std::{
     collections::HashSet,
     io, mem,
     ops::Range,
-    path::{Component, MAIN_SEPARATOR, Path, PathBuf},
+    path::{Component, MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -80,6 +80,8 @@ const TRANSFER_BAR: &str = "TransferBar";
 const PATH_BAR: &str = "PathBar";
 /// How many of the folders a typed path could be heading for are listed under it.
 const SUGGESTIONS: usize = 8;
+/// The size of the path bar's text.
+const PATH_TEXT: Pixels = px(12.);
 /// Characters typed within this gap extend the type-to-find prefix; a longer pause starts a new one.
 const FIND_RESET: Duration = Duration::from_millis(800);
 /// How long the pane waits after a change in its folder for the rest of the
@@ -1712,28 +1714,49 @@ impl Render for Pane {
                 table.refresh(cx);
             }
         });
+        let theme = cx.theme();
         let mut parts = path_parts(&self.dir);
         // A path too long for the bar loses its outer folders, so the folder shown stays in view.
-        // shortcut: widths are guessed from letter counts, so a path of wide letters can
-        // still clip on the right; measure the text if that shows.
-        let room = (width - px(28.)) / px(1.);
+        let room = width - px(28.);
+        // The bar's text takes the font the window's text style gives it, as measured here.
+        let inherited = window.text_style().font();
+        let text_width = |text: &str, weight: FontWeight| {
+            let run = TextRun {
+                len: text.len(),
+                font: Font {
+                    weight,
+                    ..inherited.clone()
+                },
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let text = SharedString::from(text.to_string());
+            window
+                .text_system()
+                .shape_line(text, PATH_TEXT, &[run], None)
+                .width()
+        };
+        // Each part but the last is followed by a separator and its margins.
+        let separator = text_width(MAIN_SEPARATOR_STR, FontWeight::NORMAL) + px(12.);
         let fits = |parts: &[(String, PathBuf)]| {
-            let letters: usize = parts.iter().map(|(part, _)| part.chars().count()).sum();
-            letters as f32 * 6.5 + parts.len() as f32 * 17. <= room
+            let Some(((shown, _), outer)) = parts.split_last() else {
+                return true;
+            };
+            let outer = outer.iter().fold(px(0.), |sum, (part, _)| {
+                sum + text_width(part, FontWeight::NORMAL) + separator
+            });
+            outer + text_width(shown, FontWeight::MEDIUM) <= room
         };
         if !fits(&parts) {
-            let mut dropped = parts[0]
-                .1
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_default();
-            while parts.len() > 1 && !fits(&parts) {
-                dropped = parts.remove(0).1;
+            let up = parts[0].1.parent().map(Path::to_path_buf);
+            parts.insert(0, ("…".into(), up.unwrap_or_default()));
+            while parts.len() > 2 && !fits(&parts) {
+                parts[0].1 = parts.remove(1).1;
             }
-            parts.insert(0, ("…".into(), dropped));
         }
         let last = parts.len() - 1;
-        let theme = cx.theme();
         let mono = theme.mono_font_family.clone();
         let here = if active {
             theme.foreground
@@ -1788,7 +1811,7 @@ impl Render for Pane {
                     .h(px(32.))
                     .px(px(14.))
                     .overflow_hidden()
-                    .text_size(px(12.))
+                    .text_size(PATH_TEXT)
                     .text_color(rgb(ink::QUIET))
                     .map(|bar| match &self.go_to {
                         Some(go_to) => {
@@ -3770,6 +3793,27 @@ mod tests {
         let to = ui.other.display().to_string();
         ui.type_text(&to).press("enter");
         assert_eq!(ui.left("pane-path"), to);
+    }
+
+    #[gpui_kit::test]
+    fn a_long_path_keeps_the_folder_shown_in_the_path_bar(cx: &mut TestAppContext) {
+        let root = sample_dir("long-path");
+        let deep = root
+            .join("a-folder-with-a-rather-long-name-here")
+            .join("WWWWWWWWWWWWWWWWWWWWWWWWWWW");
+        fs::create_dir_all(&deep).unwrap();
+        let mut ui = Ui::open_in(cx, deep);
+        let bar = ui.left_bounds("pane-path").unwrap();
+        let parts = (0usize..)
+            .take_while(|&ix| ui.left_bounds(("path-part", ix)).is_some())
+            .count();
+        let shown = ui.left_bounds(("path-part", parts - 1)).unwrap();
+        assert!(
+            shown.right() <= bar.right(),
+            "{shown:?} spills out of {bar:?}"
+        );
+        drop(ui);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]
