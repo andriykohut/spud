@@ -1535,6 +1535,14 @@ impl Pane {
         cx.notify();
     }
 
+    /// Clears the status note if it still says `note`.
+    pub fn take_back_note(&mut self, note: &str, cx: &mut Context<Self>) {
+        if self.note.as_deref() == Some(note) {
+            self.note = None;
+            cx.notify();
+        }
+    }
+
     /// Opens the bar for copying or moving the targets to `to`, with the name
     /// selected after it when there's a single target.
     pub fn open_transfer(
@@ -5871,6 +5879,28 @@ mod tests {
             ui.label_of("settings-warning"),
             "settings.toml line 2: unknown setting `files.whatever`"
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_note_about_a_settings_problem_goes_once_it_is_fixed(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-fixed");
+        ui.edit_settings("[files]\nwhatever = 1\n");
+        assert!(ui.until(|ui| ui.note().starts_with("settings.toml line 2")));
+        ui.edit_settings("[files]\nfolders_on_top = false\n");
+        assert!(ui.until(|ui| ui.note().is_empty()), "{}", ui.note());
+    }
+
+    #[gpui_kit::test]
+    fn a_note_told_since_a_settings_problem_stays_when_it_is_fixed(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-fixed-later");
+        ui.edit_settings("[files]\nwhatever = 1\n");
+        assert!(ui.until(|ui| ui.note().starts_with("settings.toml line 2")));
+        ui.press("secondary-z");
+        let newer = ui.note();
+        assert_eq!(newer, "Nothing to undo");
+        ui.edit_settings("[files]\nfolders_on_top = false\n");
+        assert!(ui.until(|ui| ui.listed()[4] == "dir"), "{:?}", ui.listed());
+        assert_eq!(ui.note(), newer);
     }
 
     #[gpui_kit::test]

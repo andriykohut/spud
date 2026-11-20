@@ -186,7 +186,8 @@ impl Workspace {
     }
 
     /// Says in the focused pane's status line what's wrong with the settings
-    /// file, once each time a reload finds something new wrong with it.
+    /// file, once each time a reload finds something new wrong with it, and
+    /// takes that note back once the file is fine again.
     fn tell_settings_problem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = cx.global::<Store>();
         let problem = store
@@ -196,10 +197,14 @@ impl Workspace {
         if problem == self.told {
             return;
         }
-        self.told.clone_from(&problem);
+        let told = std::mem::replace(&mut self.told, problem.clone());
         if let Some(problem) = problem {
             let active = self.active_and_other(window, cx).0.clone();
             active.update(cx, |pane, cx| pane.set_note(problem, cx));
+        } else if let Some(told) = told {
+            for pane in &self.panes {
+                pane.update(cx, |pane, cx| pane.take_back_note(&told, cx));
+            }
         }
     }
 
