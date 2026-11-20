@@ -31,6 +31,7 @@ pub const LIST: &[Entry] = &[
     ("Sort by size", &pane::SortBySize),
     ("Sort by modified", &pane::SortByModified),
     ("Reverse sort", &pane::ReverseSort),
+    ("Show or hide hidden files", &pane::ToggleHidden),
     ("Go to a folder", &pane::GoToPath),
     ("Copy to the other pane", &workspace::CopyTo),
     ("Move to the other pane", &workspace::MoveTo),

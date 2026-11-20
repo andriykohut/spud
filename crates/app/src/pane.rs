@@ -26,7 +26,7 @@ use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
     Entry, Marks, Sort, SortBy, find_prefix, format_modified, format_size, goto, list_dir, ops,
     recycle::BIN,
-    settings::FOLDERS_ON_TOP,
+    settings::{FOLDERS_ON_TOP, SHOW_HIDDEN, Value},
     state::{Cursor, PaneState},
     transfer::{self, Clash, Transfer},
     undo::Done,
@@ -69,7 +69,8 @@ actions!(
         SortByName,
         SortBySize,
         SortByModified,
-        ReverseSort
+        ReverseSort,
+        ToggleHidden
     ]
 );
 
@@ -120,6 +121,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("shift-n"), NewFolder, Some(LIST)),
         KeyBinding::new(secondary!("r"), Refresh, Some(LIST)),
         KeyBinding::new(secondary!("l"), GoToPath, Some(LIST)),
+        KeyBinding::new("ctrl-h", ToggleHidden, Some(LIST)),
         KeyBinding::new("enter", ConfirmField, Some(FIELD)),
         KeyBinding::new("escape", CancelField, Some(FIELD)),
         // The text field passes on keys it has no use for, such as Backspace at the start of the
@@ -134,6 +136,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("shift-n"), NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("r"), NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("l"), NoAction, Some(FIELD)),
+        KeyBinding::new("ctrl-h", NoAction, Some(FIELD)),
         KeyBinding::new("alt-c", NoAction, Some(FIELD)),
         KeyBinding::new("alt-m", NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("j"), NoAction, Some(FIELD)),
@@ -153,10 +156,13 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("cmd-down", Open, Some(LIST)),
             KeyBinding::new("cmd-up", Parent, Some(LIST)),
             KeyBinding::new("cmd-shift-g", GoToPath, Some(LIST)),
+            // Finder's Cmd+Shift+., which macOS reports as Cmd+>.
+            KeyBinding::new("cmd->", ToggleHidden, Some(LIST)),
             KeyBinding::new("shift-space", NoAction, Some(FIELD)),
             KeyBinding::new("cmd-alt-backspace", NoAction, Some(FIELD)),
             KeyBinding::new("cmd-alt-v", NoAction, Some(FIELD)),
             KeyBinding::new("cmd-shift-g", NoAction, Some(FIELD)),
+            KeyBinding::new("cmd->", NoAction, Some(FIELD)),
         ]);
     }
 }
@@ -335,6 +341,7 @@ impl TableDelegate for Files {
         } else {
             match (lit, self.active, e.is_dir) {
                 (true, ..) => rgb(ink::BRIGHT).into(),
+                _ if e.hidden => rgb(ink::QUIET).into(),
                 (_, true, true) => theme.foreground,
                 (_, true, false) => rgb(ink::FILE).into(),
                 (_, false, true) => rgb(ink::FOLDER_INACTIVE).into(),
@@ -349,7 +356,17 @@ impl TableDelegate for Files {
                 name.font_weight(FontWeight::MEDIUM)
                     .child(div().text_color(rgb(ink::FAINT)).child("/"))
             });
-        // The row draws dimmed; the label says why.
+        // A hidden item's name draws quiet and a cut row dimmed; the labels say why.
+        let name = if e.hidden {
+            div()
+                .id(("hidden", row_ix))
+                .aria_label(format!("{} (hidden)", e.name))
+                .test_support()
+                .child(name)
+                .into_any_element()
+        } else {
+            name.into_any_element()
+        };
         if self.cut.contains(&e.path) {
             return div()
                 .id(("cut", row_ix))
@@ -358,7 +375,7 @@ impl TableDelegate for Files {
                 .child(name)
                 .into_any_element();
         }
-        name.into_any_element()
+        name
     }
 
     fn render_tr(
@@ -685,6 +702,8 @@ pub struct Pane {
     /// The text field in the bottom bar and what it's for.
     bar: Option<(Bar, Entity<InputState>)>,
     go_to: Option<GoTo>,
+    /// Whether hidden items are listed, as the settings said when the folder was last listed.
+    show_hidden: bool,
     /// Where copies and moves go to run.
     jobs: Entity<Jobs>,
     /// Tells [`watch`]'s thread which folder to watch.
@@ -742,6 +761,11 @@ impl Pane {
             if sort.folders_first != on_top {
                 this.set_sort(sort.with_folders_first(on_top), cx);
             }
+            let show_hidden = Store::get(cx).switch(&SHOW_HIDDEN);
+            if this.show_hidden != show_hidden {
+                this.show_hidden = show_hidden;
+                this.reload(cx);
+            }
         })
         .detach();
         let prompt_focus = cx.focus_handle();
@@ -777,6 +801,7 @@ impl Pane {
             prompt_focus,
             bar: None,
             go_to: None,
+            show_hidden: Store::get(cx).switch(&SHOW_HIDDEN),
             jobs,
             watching,
             stale: false,
@@ -852,11 +877,11 @@ impl Pane {
             return;
         }
         let dir = self.dir.clone();
-        let sort = self.sort(cx);
+        let (sort, show_hidden) = (self.sort(cx), self.show_hidden);
         let listing = cx.background_executor().spawn({
             let dir = dir.clone();
             async move {
-                let result = list_dir(&dir, sort);
+                let result = list_dir(&dir, sort, show_hidden);
                 let up = match &result {
                     Err(e) if gone(e) => dir
                         .ancestors()
@@ -1030,10 +1055,10 @@ impl Pane {
             t.delegate_mut().loading = true;
             cx.notify();
         });
-        let sort = self.sort(cx);
+        let (sort, show_hidden) = (self.sort(cx), self.show_hidden);
         let listing = cx
             .background_executor()
-            .spawn(async move { list_dir(&dir, sort) });
+            .spawn(async move { list_dir(&dir, sort, show_hidden) });
         // Replacing the task drops (cancels) any listing still in flight.
         self._load = cx.spawn(async move |this, cx| {
             let result = listing.await;
@@ -1309,15 +1334,27 @@ impl Pane {
         self.op_error = None;
         self.note = None;
         cx.notify();
-        let running = cx.background_executor().spawn(async move { op() });
+        let running = cx.background_executor().spawn(async move {
+            let outcome = op();
+            let hidden = outcome.select.as_deref().is_some_and(spud_core::is_hidden);
+            (outcome, hidden)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let outcome = running.await;
+            let (outcome, hidden) = running.await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 let dir = this.dir.clone();
                 let mut changed = elsewhere;
                 changed.push(dir.clone());
+                // The item the cursor was meant to land on, such as a folder just made, isn't
+                // listed; the note says where it went.
+                let unlisted = (hidden && !this.show_hidden)
+                    .then(|| outcome.select.as_deref().map(file_name))
+                    .flatten();
                 this.navigate(dir, outcome.select, outcome.mark, cx);
+                if let Some(name) = unlisted {
+                    this.set_note(format!("{name} is hidden"), cx);
+                }
                 this.op_error = outcome.error.map(Into::into);
                 if let Some(last) = outcome.last {
                     this.jobs.update(cx, |jobs, _| jobs.remember(last));
@@ -1931,6 +1968,11 @@ impl Render for Pane {
             }))
             .on_action(cx.listener(|this, _: &ReverseSort, _, cx| {
                 this.set_sort(this.sort(cx).reversed(), cx)
+            }))
+            // Both panes follow the setting, through the store.
+            .on_action(cx.listener(|_, _: &ToggleHidden, _, cx| {
+                let shown = Store::get(cx).switch(&SHOW_HIDDEN);
+                Store::set(&SHOW_HIDDEN, Value::Switch(!shown), cx);
             }))
             .on_key_down(cx.listener(Self::on_key_down))
             .map(|root| {
@@ -2564,16 +2606,31 @@ mod tests {
         /// Opens a focused pane on `dir` and waits for its listing.
         /// Opens a focused pane on `dir`, with an empty folder in the right pane.
         fn open_in(cx: &'a mut TestAppContext, dir: PathBuf) -> Self {
+            Self::open_in_set(cx, dir, "")
+        }
+
+        /// [`Ui::open_in`] with the settings file holding `settings` from the start.
+        fn open_in_set(cx: &'a mut TestAppContext, dir: PathBuf, settings: &str) -> Self {
             let mut other = dir.clone().into_os_string();
             other.push("-to");
             let other = PathBuf::from(other);
             let _ = fs::remove_dir_all(&other);
             fs::create_dir_all(&other).unwrap();
-            Self::open_pair(cx, dir, other)
+            Self::open_pair_set(cx, dir, other, settings)
         }
 
         /// Opens a workspace on `dir` and `other`, focuses `dir`'s pane and waits for the listings.
         fn open_pair(cx: &'a mut TestAppContext, dir: PathBuf, other: PathBuf) -> Self {
+            Self::open_pair_set(cx, dir, other, "")
+        }
+
+        /// [`Ui::open_pair`] with the settings file holding `settings` from the start.
+        fn open_pair_set(
+            cx: &'a mut TestAppContext,
+            dir: PathBuf,
+            other: PathBuf,
+            settings: &str,
+        ) -> Self {
             let start = Start {
                 panes: [dir.clone(), other.clone()].map(|dir| PaneState {
                     dir,
@@ -2583,18 +2640,20 @@ mod tests {
                 focused: 0,
                 window: None,
             };
-            Self::open_started(cx, dir, other, start, false)
+            Self::open_started(cx, dir, other, start, false, settings)
         }
 
         /// Opens a workspace on `dir` and `other` as `start` says; with
         /// `remembering`, what spud remembers goes to `state.toml` in the
-        /// scratch settings folder.
+        /// scratch settings folder. The settings file there holds `settings`,
+        /// or is missing when that's empty.
         fn open_started(
             cx: &'a mut TestAppContext,
             dir: PathBuf,
             other: PathBuf,
             start: Start,
             remembering: bool,
+            settings: &str,
         ) -> Self {
             // The panes' watch threads wake them from outside the test's scheduler.
             cx.executor().allow_parking();
@@ -2602,6 +2661,10 @@ mod tests {
             config.push("-config");
             let config = PathBuf::from(config);
             let _ = fs::remove_dir_all(&config);
+            if !settings.is_empty() {
+                fs::create_dir_all(&config).unwrap();
+                fs::write(config.join("settings.toml"), settings).unwrap();
+            }
             let state_file = remembering.then(|| config.join("state.toml"));
             let (window, workspace) = cx.update(|cx| {
                 gpui_kit::init(cx);
@@ -3096,6 +3159,31 @@ mod tests {
                     .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
                     .collect()
             })
+        }
+
+        /// The right pane's item names in the order it lists them.
+        fn other_listed(&mut self) -> Vec<String> {
+            self.cx.update(|cx| {
+                let (items, _) = self.other_pane.read(cx).viewable(cx).unwrap_or_default();
+                items
+                    .iter()
+                    .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect()
+            })
+        }
+
+        /// The names of the rows shown as hidden items, in either pane.
+        fn hidden_rows(&mut self) -> Vec<String> {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .elements()
+                        .iter()
+                        .filter_map(|e| Some(e.label()?.strip_suffix(" (hidden)")?.to_owned()))
+                        .collect()
+                })
+                .unwrap()
         }
 
         /// File names an operation would act on right now.
@@ -5019,14 +5107,14 @@ mod tests {
     #[gpui_kit::test]
     fn left_and_right_step_through_a_choice(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "settings-step");
-        ui.press("secondary-, down secondary-down down right");
-        assert_eq!(ui.settings_rows()[1], "Default sort: Name Z→A");
+        ui.press("secondary-, down secondary-down down down right");
+        assert_eq!(ui.settings_rows()[2], "Default sort: Name Z→A");
         assert!(
             ui.settings_file()
                 .contains("default_sort = \"name-reversed\"")
         );
         ui.press("left left");
-        assert_eq!(ui.settings_rows()[1], "Default sort: Modified oldest first");
+        assert_eq!(ui.settings_rows()[2], "Default sort: Modified oldest first");
     }
 
     #[gpui_kit::test]
@@ -5097,7 +5185,7 @@ mod tests {
     #[gpui_kit::test]
     fn turning_folders_on_top_off_sorts_them_in_at_once(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "settings-folders");
-        ui.press("secondary-, down secondary-down space escape");
+        ui.press("secondary-, down secondary-down down space escape");
         assert_eq!(
             ui.listed(),
             ["a.txt", "b.txt", "c.txt", "d.txt", "dir", "e.txt"]
@@ -5154,6 +5242,188 @@ mod tests {
         );
     }
 
+    /// A [`sample_dir`] with a hidden file and a hidden folder in it as well.
+    fn with_hidden(name: &str) -> PathBuf {
+        let dir = sample_dir(name);
+        fs::write(dir.join(".profile"), "").unwrap();
+        fs::create_dir(dir.join(".git")).unwrap();
+        dir
+    }
+
+    #[gpui_kit::test]
+    fn hidden_items_stay_hidden_until_ctrl_h_shows_them(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, with_hidden("hidden-key"));
+        assert_eq!(
+            ui.listed(),
+            ["dir", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        );
+        ui.press("ctrl-h");
+        assert_eq!(
+            ui.listed(),
+            [
+                ".git", "dir", ".profile", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt"
+            ]
+        );
+        assert!(
+            ui.settings_file().contains("[files]\nshow_hidden = true\n"),
+            "{}",
+            ui.settings_file()
+        );
+        ui.press("ctrl-h");
+        assert_eq!(ui.listed()[0], "dir");
+        assert!(!ui.settings_file().contains("show_hidden"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn cmd_shift_period_shows_hidden_items_as_in_finder(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, with_hidden("hidden-mac-key"));
+        // macOS reports Cmd+Shift+. as Cmd+>.
+        ui.press("cmd->");
+        assert_eq!(ui.listed()[0], ".git");
+    }
+
+    #[gpui_kit::test]
+    fn panes_start_showing_hidden_items_when_the_settings_say_so(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in_set(
+            cx,
+            with_hidden("hidden-start"),
+            "[files]\nshow_hidden = true\n",
+        );
+        assert_eq!(ui.listed()[0], ".git");
+    }
+
+    #[gpui_kit::test]
+    fn both_panes_follow_the_hidden_files_setting(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, with_hidden("hidden-both"));
+        fs::write(ui.other.join(".hidden-there"), "").unwrap();
+        ui.press("ctrl-h");
+        assert!(
+            ui.until(|ui| ui.other_listed() == [".hidden-there"]),
+            "{:?}",
+            ui.other_listed()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hidden_items_shown_are_labelled_hidden(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, with_hidden("hidden-look"));
+        ui.press("ctrl-h");
+        assert_eq!(ui.hidden_rows(), [".git", ".profile"]);
+    }
+
+    #[gpui_kit::test]
+    fn showing_and_hiding_keep_the_cursor_and_the_marks_on_their_items(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, with_hidden("hidden-keep"));
+        ui.press("down insert ctrl-h");
+        assert_eq!(ui.targets(), ["a.txt"], "a.txt stays marked");
+        assert_eq!(
+            ui.press("escape").targets(),
+            ["b.txt"],
+            "the cursor stays on b.txt"
+        );
+        assert_eq!(ui.press("ctrl-h").targets(), ["b.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn hiding_the_cursors_item_leaves_the_cursor_on_its_row(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, with_hidden("hidden-row"));
+        // Shown: .git dir .profile a.txt b.txt ...
+        assert_eq!(ui.press("ctrl-h").press("down").targets(), [".profile"]);
+        // Hidden: dir a.txt b.txt ...
+        assert_eq!(ui.press("ctrl-h").targets(), ["b.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_hidden_file_another_app_adds_stays_hidden(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, with_hidden("hidden-added"));
+        fs::write(ui.dir.join(".new"), "").unwrap();
+        fs::write(ui.dir.join("new.txt"), "").unwrap();
+        assert!(ui.until(|ui| ui.listed().contains(&"new.txt".to_owned())));
+        assert!(!ui.listed().contains(&".new".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn show_hidden_files_comes_first_on_the_files_page(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, with_hidden("hidden-screen"));
+        ui.press("secondary-, down secondary-down");
+        assert_eq!(ui.settings_rows()[0], "Show hidden files: off");
+        ui.press("space escape");
+        assert_eq!(ui.listed()[0], ".git");
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_search_finds_hidden_files_as_dotfiles(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "hidden-search");
+        ui.press("secondary-,").type_text("dotfiles");
+        assert_eq!(ui.settings_rows(), ["Show hidden files: off"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_shows_and_hides_hidden_files(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, with_hidden("hidden-palette"));
+        ui.press("secondary-shift-p").type_text("hidden");
+        let command = ui.command(0).unwrap_or_default();
+        assert!(
+            command.starts_with("Show or hide hidden files"),
+            "{command}"
+        );
+        ui.press("enter");
+        assert_eq!(ui.listed()[0], ".git");
+    }
+
+    #[gpui_kit::test]
+    fn a_new_folder_with_a_hidden_name_says_it_is_hidden(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "hidden-new");
+        ui.press("secondary-shift-n")
+            .type_text(".config")
+            .press("enter");
+        assert!(ui.dir.join(".config").is_dir());
+        assert!(!ui.listed().contains(&".config".to_owned()));
+        assert_eq!(ui.note(), ".config is hidden");
+    }
+
+    #[gpui_kit::test]
+    fn a_new_folder_with_a_plain_name_needs_no_note(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "hidden-new-plain");
+        ui.press("secondary-shift-n")
+            .type_text("plain")
+            .press("enter");
+        assert_eq!(ui.targets(), ["plain"]);
+        assert_eq!(ui.note(), "");
+    }
+
+    #[gpui_kit::test]
+    fn renaming_to_a_hidden_name_says_it_is_hidden(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "hidden-rename");
+        ui.press("down f2").type_text(".a").press("enter");
+        assert!(ui.exists(".a.txt"));
+        assert_eq!(ui.note(), ".a.txt is hidden");
+    }
+
+    #[gpui_kit::test]
+    fn a_hidden_name_needs_no_note_while_hidden_items_are_shown(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "hidden-new-shown");
+        ui.press("ctrl-h secondary-shift-n")
+            .type_text(".config")
+            .press("enter");
+        assert_eq!(ui.targets(), [".config"]);
+        assert_eq!(ui.note(), "");
+    }
+
+    #[gpui_kit::test]
+    fn the_hidden_files_key_in_a_name_field_stays_in_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, with_hidden("hidden-field"));
+        let keys = if cfg!(target_os = "macos") {
+            "f2 ctrl-h cmd-> escape"
+        } else {
+            "f2 ctrl-h escape"
+        };
+        ui.press(keys);
+        assert_eq!(ui.listed()[0], "dir");
+        assert_eq!(ui.settings_file(), "");
+    }
+
     #[gpui_kit::test]
     fn closing_the_window_remembers_each_pane_its_order_cursor_and_focus(cx: &mut TestAppContext) {
         let dir = sized_dir("remember");
@@ -5170,7 +5440,7 @@ mod tests {
             focused: 0,
             window: None,
         };
-        let mut ui = Ui::open_started(cx, dir.clone(), other.clone(), start, true);
+        let mut ui = Ui::open_started(cx, dir.clone(), other.clone(), start, true, "");
         ui.click_header(1).press("down down tab");
         assert!(ui.close_window());
         let state =
@@ -5213,7 +5483,7 @@ mod tests {
             focused: 1,
             window: None,
         };
-        let mut ui = Ui::open_started(cx, dir, other, start, false);
+        let mut ui = Ui::open_started(cx, dir, other, start, false, "");
         assert_eq!(
             ui.listed(),
             ["dir", "b.txt", "c.txt", "a.txt", "d.txt", "e.txt"]
@@ -5254,7 +5524,7 @@ mod tests {
             focused: 0,
             window: None,
         };
-        let mut ui = Ui::open_started(cx, dir, other, start, false);
+        let mut ui = Ui::open_started(cx, dir, other, start, false, "");
         assert_eq!(ui.targets(), ["c.txt"]);
     }
 

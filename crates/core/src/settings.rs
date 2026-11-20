@@ -72,6 +72,14 @@ pub const REOPEN: Setting = Setting {
     words: "restore session last folders window startup launch",
 };
 
+pub const SHOW_HIDDEN: Setting = Setting {
+    key: "show_hidden",
+    page: Page::Files,
+    label: "Show hidden files",
+    kind: Kind::Switch { default: false },
+    words: "dotfiles dot hidden",
+};
+
 pub const FOLDERS_ON_TOP: Setting = Setting {
     key: "folders_on_top",
     page: Page::Files,
@@ -99,7 +107,7 @@ pub const DEFAULT_SORT: Setting = Setting {
 };
 
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 3] = [&REOPEN, &FOLDERS_ON_TOP, &DEFAULT_SORT];
+pub const ALL: [&Setting; 4] = [&REOPEN, &SHOW_HIDDEN, &FOLDERS_ON_TOP, &DEFAULT_SORT];
 
 /// A setting's value: a switch's state or the index of a choice's option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -185,6 +185,7 @@ mod tests {
             lower: name.to_lowercase(),
             path: PathBuf::from(name),
             is_dir: false,
+            hidden: false,
             size,
             modified: modified.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
         }

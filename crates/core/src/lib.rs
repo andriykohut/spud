@@ -29,17 +29,20 @@ pub struct Entry {
     pub lower: String,
     pub path: PathBuf,
     pub is_dir: bool,
+    /// Whether the OS hides it from a plain listing: see [`hidden_by`].
+    pub hidden: bool,
     /// Size in bytes as the OS reports it (0 for folders on Windows).
     pub size: u64,
     /// When the item was last modified; `None` if the OS doesn't say.
     pub modified: Option<SystemTime>,
 }
 
-/// Lists `dir` in the order `sort`, folders first.
+/// Lists `dir` in the order `sort`, leaving out hidden items unless
+/// `show_hidden`.
 ///
 /// Entries the OS fails to return are skipped; an entry whose metadata can't
 /// be read is listed as a file of size 0.
-pub fn list_dir(dir: &Path, sort: Sort) -> io::Result<Vec<Entry>> {
+pub fn list_dir(dir: &Path, sort: Sort, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = std::fs::read_dir(dir)?
         .filter_map(Result::ok)
         .map(|e| {
@@ -47,6 +50,7 @@ pub fn list_dir(dir: &Path, sort: Sort) -> io::Result<Vec<Entry>> {
             let name = e.file_name().to_string_lossy().into_owned();
             Entry {
                 lower: name.to_lowercase(),
+                hidden: hidden_by(&name, meta.as_ref()),
                 name,
                 path: e.path(),
                 is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
@@ -54,9 +58,44 @@ pub fn list_dir(dir: &Path, sort: Sort) -> io::Result<Vec<Entry>> {
                 size: meta.map_or(0, |m| m.len()),
             }
         })
+        .filter(|e| show_hidden || !e.hidden)
         .collect();
     sort.apply(&mut entries);
     Ok(entries)
+}
+
+/// Whether the item at `path` is hidden, so that [`list_dir`] leaves it out
+/// unless asked; `false` for a path without a name, such as a drive's root.
+pub fn is_hidden(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        hidden_by(
+            &name.to_string_lossy(),
+            std::fs::symlink_metadata(path).ok().as_ref(),
+        )
+    })
+}
+
+/// Whether an item called `name`, with metadata `meta`, is hidden: its name
+/// starts with a dot (on every OS), it has the hidden attribute (Windows) or
+/// Finder's hidden flag (macOS).
+fn hidden_by(name: &str, meta: Option<&std::fs::Metadata>) -> bool {
+    #[cfg(windows)]
+    let flagged = {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        meta.is_some_and(|m| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+    };
+    #[cfg(target_os = "macos")]
+    let flagged = {
+        use std::os::macos::fs::MetadataExt as _;
+        meta.is_some_and(|m| m.st_flags() & libc::UF_HIDDEN != 0)
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let flagged = {
+        let _ = meta;
+        false
+    };
+    name.starts_with('.') || flagged
 }
 
 /// Whether `dir` is on a network mount (SMB, NFS, sshfs or another FUSE
@@ -153,7 +192,7 @@ mod tests {
         fs::write(dir.join("A.txt"), "").unwrap();
         fs::create_dir(dir.join("zeta")).unwrap();
 
-        let entries = list_dir(&dir, Sort::default()).unwrap();
+        let entries = list_dir(&dir, Sort::default(), false).unwrap();
 
         assert_eq!(names(&entries), ["zeta", "A.txt", "b.txt"]);
         assert!(entries[0].is_dir);
@@ -169,9 +208,88 @@ mod tests {
             fs::write(dir.join(name), "x".repeat(size)).unwrap();
         }
 
-        let entries = list_dir(&dir, Sort::by(SortBy::Size)).unwrap();
+        let entries = list_dir(&dir, Sort::by(SortBy::Size), false).unwrap();
 
         assert_eq!(names(&entries), ["e", "d", "c", "b", "a"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hidden_items_are_left_out_unless_asked_for() {
+        let dir = scratch_dir("hidden");
+        fs::write(dir.join(".profile"), "").unwrap();
+        fs::write(dir.join("notes.txt"), "").unwrap();
+        fs::create_dir(dir.join(".git")).unwrap();
+
+        let shown = list_dir(&dir, Sort::default(), false).unwrap();
+        let all = list_dir(&dir, Sort::default(), true).unwrap();
+
+        assert_eq!(names(&shown), ["notes.txt"]);
+        assert!(is_hidden(&dir.join(".profile")));
+        assert!(!is_hidden(&dir.join("notes.txt")));
+        assert_eq!(names(&all), [".git", ".profile", "notes.txt"]);
+        assert_eq!(
+            all.iter().map(|e| e.hidden).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Finder's hidden flag, as `chflags hidden` sets it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_item_flagged_hidden_on_a_mac_is_hidden() {
+        let dir = scratch_dir("hidden-flag");
+        fs::write(dir.join("Icon"), "").unwrap();
+        fs::write(dir.join("shown"), "").unwrap();
+        let flagged = std::process::Command::new("chflags")
+            .arg("hidden")
+            .arg(dir.join("Icon"))
+            .status()
+            .unwrap();
+        assert!(flagged.success());
+
+        let all = list_dir(&dir, Sort::default(), true).unwrap();
+
+        assert_eq!(names(&all), ["Icon", "shown"]);
+        assert!(is_hidden(&dir.join("Icon")));
+        assert_eq!(
+            all.iter().map(|e| e.hidden).collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert_eq!(
+            names(&list_dir(&dir, Sort::default(), false).unwrap()),
+            ["shown"]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The attribute Explorer hides items by, as `attrib +h` sets it.
+    #[cfg(windows)]
+    #[test]
+    fn an_item_with_the_hidden_attribute_on_windows_is_hidden() {
+        let dir = scratch_dir("hidden-attribute");
+        fs::write(dir.join("desktop.ini"), "").unwrap();
+        fs::write(dir.join("shown"), "").unwrap();
+        let set = std::process::Command::new("attrib")
+            .arg("+h")
+            .arg(dir.join("desktop.ini"))
+            .status()
+            .unwrap();
+        assert!(set.success());
+
+        let all = list_dir(&dir, Sort::default(), true).unwrap();
+
+        assert_eq!(names(&all), ["desktop.ini", "shown"]);
+        assert!(is_hidden(&dir.join("desktop.ini")));
+        assert_eq!(
+            all.iter().map(|e| e.hidden).collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert_eq!(
+            names(&list_dir(&dir, Sort::default(), false).unwrap()),
+            ["shown"]
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -180,7 +298,8 @@ mod tests {
         assert!(
             list_dir(
                 &std::env::temp_dir().join("spud-core-does-not-exist"),
-                Sort::default()
+                Sort::default(),
+                false
             )
             .is_err()
         );
@@ -197,7 +316,7 @@ mod tests {
         for name in ["Cargo.toml", "cargo.lock", "src"] {
             fs::write(dir.join(name), "").unwrap();
         }
-        let entries = list_dir(&dir, Sort::default()).unwrap();
+        let entries = list_dir(&dir, Sort::default(), false).unwrap();
 
         assert_eq!(
             find_prefix(&entries, "CARGO.T").map(|i| entries[i].name.as_str()),
@@ -231,7 +350,7 @@ mod tests {
             .unwrap();
         file.set_modified(then).unwrap();
 
-        let entries = list_dir(&dir, Sort::default()).unwrap();
+        let entries = list_dir(&dir, Sort::default(), false).unwrap();
 
         assert_eq!(entries[0].modified, Some(then));
         fs::remove_dir_all(&dir).unwrap();
