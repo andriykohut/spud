@@ -19,10 +19,12 @@ pub enum Page {
     General,
     Files,
     Look,
+    /// The commands' keys; it holds no settings of its own.
+    Keys,
 }
 
 impl Page {
-    pub const ALL: [Page; 3] = [Page::General, Page::Files, Page::Look];
+    pub const ALL: [Page; 4] = [Page::General, Page::Files, Page::Look, Page::Keys];
 
     /// The page's name on the screen.
     pub fn title(self) -> &'static str {
@@ -30,6 +32,7 @@ impl Page {
             Page::General => "General",
             Page::Files => "Files",
             Page::Look => "Look",
+            Page::Keys => "Keys",
         }
     }
 
@@ -39,6 +42,7 @@ impl Page {
             Page::General => "general",
             Page::Files => "files",
             Page::Look => "look",
+            Page::Keys => KEYS,
         }
     }
 }
@@ -241,6 +245,9 @@ pub struct CommandKeys {
     /// In GPUI's spelling (see [`crate::keys::gpui`]); none for a command
     /// given no key.
     pub keys: Vec<String>,
+    /// The same keys as the file writes them, such as "Mod+D", which can
+    /// mean another key on another OS.
+    pub written: Vec<String>,
     /// Where it's given, counted from 1.
     pub line: usize,
 }
@@ -296,6 +303,40 @@ impl Settings {
         }
     }
 
+    /// Gives `command` the keys `written` as the file writes them, as a
+    /// `[keys]` line would, or with `None` takes its line out so its
+    /// default keys apply. A key that can't be read is left out.
+    pub fn set_keys(&mut self, command: &str, written: Option<&[String]>) {
+        let at = self.keys.iter().position(|k| k.command == command);
+        let Some(written) = written else {
+            if let Some(at) = at {
+                self.keys.remove(at);
+            }
+            return;
+        };
+        let written: Vec<String> = written
+            .iter()
+            .filter(|key| crate::keys::gpui(key).is_ok())
+            .cloned()
+            .collect();
+        let keys = written
+            .iter()
+            .filter_map(|key| crate::keys::gpui(key).ok())
+            .collect();
+        match at {
+            Some(at) => {
+                self.keys[at].keys = keys;
+                self.keys[at].written = written;
+            }
+            None => self.keys.push(CommandKeys {
+                command: command.into(),
+                keys,
+                written,
+                line: 0,
+            }),
+        }
+    }
+
     /// Reads the settings file's `text`. Settings it doesn't mention take
     /// their defaults. A value that isn't one the setting takes, or a key
     /// that isn't a setting, is a problem: that setting keeps its value in
@@ -328,9 +369,10 @@ impl Settings {
                             .or_else(|| item.span()),
                     );
                     match read_keys(command, item) {
-                        Ok(keys) => settings.keys.push(CommandKeys {
+                        Ok((keys, written)) => settings.keys.push(CommandKeys {
                             command: command.into(),
                             keys,
+                            written,
                             line,
                         }),
                         Err(message) => {
@@ -372,8 +414,9 @@ impl Settings {
     }
 }
 
-/// The keys `item` gives `command` in the settings file, in GPUI's spelling.
-fn read_keys(command: &str, item: &Item) -> Result<Vec<String>, String> {
+/// The keys `item` gives `command` in the settings file, in GPUI's
+/// spelling and as written.
+fn read_keys(command: &str, item: &Item) -> Result<(Vec<String>, Vec<String>), String> {
     let not_keys = || {
         format!(
             "`{KEYS}.{command}` is a key or a list of keys, such as \"F2\" or [\"F2\", \"Ctrl+R\"]"
@@ -387,10 +430,11 @@ fn read_keys(command: &str, item: &Item) -> Result<Vec<String>, String> {
             .collect::<Result<_, _>>()?,
         _ => return Err(not_keys()),
     };
-    written
-        .into_iter()
+    let keys = written
+        .iter()
         .map(|key| crate::keys::gpui(key).map_err(|why| format!("`{KEYS}.{command}`: {why}")))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok((keys, written.into_iter().map(Into::into).collect()))
 }
 
 /// The first line of a settings file spud creates.
@@ -410,37 +454,89 @@ pub const HEADER: &str = if cfg!(target_os = "macos") {
 /// When `text` isn't TOML, with where; a file that can't be read can't be
 /// changed without losing what's in it.
 pub fn write(text: &str, setting: &Setting, value: Value) -> Result<String, Problem> {
+    let item = (value != setting.default_value()).then(|| setting.item(value));
+    write_item(text, setting.page.table(), setting.key, item)
+}
+
+/// The settings file's `text` with `command` given the keys `written`, as
+/// in `rename = "F3"`, `rename = ["F3", "Mod+R"]` or `quick_preview = []`,
+/// changing only that line and keeping its comment. With `None` the line
+/// goes, and the `[keys]` header too once the table is empty, so the
+/// command's default keys apply. Empty `text` (no file yet) starts with
+/// [`HEADER`].
+///
+/// # Errors
+///
+/// When `text` isn't TOML, with where.
+pub fn write_keys(
+    text: &str,
+    command: &str,
+    written: Option<&[String]>,
+) -> Result<String, Problem> {
+    let item = written.map(|keys| match keys {
+        [key] => toml_edit::value(key.as_str()),
+        keys => toml_edit::value(
+            keys.iter()
+                .map(String::as_str)
+                .collect::<toml_edit::Array>(),
+        ),
+    });
+    write_item(text, KEYS, command, item)
+}
+
+/// The settings file's `text` with `key` in table `table_name` set to
+/// `item`, or taken out with `None`, with the table's header once it's
+/// empty. A value replaced keeps the spacing and comment around it.
+fn write_item(
+    text: &str,
+    table_name: &str,
+    key: &str,
+    item: Option<Item>,
+) -> Result<String, Problem> {
     let text = if text.is_empty() { HEADER } else { text };
     let mut doc: DocumentMut = text.parse().map_err(|e| problem(text, e))?;
-    let table_name = setting.page.table();
-    if value == setting.default_value() {
-        if let Some(table) = doc.get_mut(table_name).and_then(Item::as_table_like_mut) {
-            table.remove(setting.key);
-            if table.is_empty() {
-                doc.remove(table_name);
+    match item {
+        None => {
+            if let Some(table) = doc.get_mut(table_name).and_then(Item::as_table_like_mut) {
+                table.remove(key);
+                if table.is_empty() {
+                    doc.remove(table_name);
+                }
             }
         }
-    } else {
-        // A blank line between tables, as people write them.
-        let mut prefix = String::from("\n");
-        if doc.is_empty() {
-            // In a file with no settings yet, its comments are the document's trailing text,
-            // which prints after the tables; they stay above the first one instead.
-            prefix.insert_str(0, doc.trailing().as_str().unwrap_or(""));
-            doc.set_trailing("");
-        }
-        let item = doc.entry(table_name).or_insert_with(|| {
-            let mut table = toml_edit::Table::new();
-            table.decor_mut().set_prefix(prefix);
-            Item::Table(table)
-        });
-        let Some(table) = item.as_table_like_mut() else {
-            return Err(Problem {
-                line: 0,
-                message: format!("`{table_name}` isn't a table"),
+        Some(mut item) => {
+            // A blank line between tables, as people write them.
+            let mut prefix = String::from("\n");
+            if doc.is_empty() {
+                // In a file with no settings yet, its comments are the document's trailing text,
+                // which prints after the tables; they stay above the first one instead.
+                prefix.insert_str(0, doc.trailing().as_str().unwrap_or(""));
+                doc.set_trailing("");
+            }
+            let table = doc.entry(table_name).or_insert_with(|| {
+                let mut table = toml_edit::Table::new();
+                table.decor_mut().set_prefix(prefix);
+                Item::Table(table)
             });
-        };
-        table.insert(setting.key, setting.item(value));
+            let Some(table) = table.as_table_like_mut() else {
+                return Err(Problem {
+                    line: 0,
+                    message: format!("`{table_name}` isn't a table"),
+                });
+            };
+            // Replaced in place, the line keeps the comments above it.
+            match table.get_mut(key) {
+                Some(old) => {
+                    if let (Some(old), Some(new)) = (old.as_value(), item.as_value_mut()) {
+                        *new.decor_mut() = old.decor().clone();
+                    }
+                    *old = item;
+                }
+                None => {
+                    table.insert(key, item);
+                }
+            }
+        }
     }
     // A table taken out from the top leaves the blank line that was before the next one.
     Ok(doc.to_string().trim_start_matches('\n').to_owned())
@@ -519,9 +615,10 @@ mod tests {
         let (settings, problems) = load(text);
 
         assert_eq!(problems, []);
-        let command = |command: &str, keys: &[&str], line| CommandKeys {
+        let command = |command: &str, keys: &[&str], written: &[&str], line| CommandKeys {
             command: command.into(),
             keys: keys.iter().map(|k| k.to_string()).collect(),
+            written: written.iter().map(|k| k.to_string()).collect(),
             line,
         };
         let mod_d = if cfg!(target_os = "macos") {
@@ -532,9 +629,9 @@ mod tests {
         assert_eq!(
             settings.keys(),
             [
-                command("rename", &["ctrl-r"], 2),
-                command("delete", &["delete", mod_d], 3),
-                command("quick_preview", &[], 4),
+                command("rename", &["ctrl-r"], &["Ctrl+R"], 2),
+                command("delete", &["delete", mod_d], &["Delete", "Mod+D"], 3),
+                command("quick_preview", &[], &[], 4),
             ]
         );
     }
@@ -580,6 +677,77 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn writing_keys_gives_a_command_its_line() {
+        let text = "[files]\nfolders_on_top = false\n";
+
+        let written = write_keys(text, "rename", Some(&["F3".into()])).unwrap();
+
+        assert_eq!(
+            written,
+            "[files]\nfolders_on_top = false\n\n[keys]\nrename = \"F3\"\n"
+        );
+        assert_eq!(load(&written).0.keys()[0].keys, ["f3"]);
+    }
+
+    #[test]
+    fn several_keys_are_written_as_a_list_and_none_as_an_empty_one() {
+        let written = write_keys("", "rename", Some(&["F3".into(), "Mod+R".into()])).unwrap();
+        let written = write_keys(&written, "quick_preview", Some(&[])).unwrap();
+
+        assert_eq!(
+            written,
+            format!("{HEADER}\n[keys]\nrename = [\"F3\", \"Mod+R\"]\nquick_preview = []\n")
+        );
+    }
+
+    #[test]
+    fn writing_keys_changes_only_that_line_and_keeps_comments() {
+        let text = "# mine\n[keys]\n# why\nrename = \"F2\"   # mine\ndelete = \"Del\"\n";
+
+        let written = write_keys(text, "rename", Some(&["F3".into()])).unwrap();
+
+        assert_eq!(
+            written,
+            "# mine\n[keys]\n# why\nrename = \"F3\"   # mine\ndelete = \"Del\"\n"
+        );
+    }
+
+    #[test]
+    fn taking_a_commands_keys_out_takes_its_line_and_an_emptied_table() {
+        let text = "[general]\nreopen = false\n\n[keys]\nrename = \"F3\"\n";
+
+        let written = write_keys(text, "rename", None).unwrap();
+
+        assert_eq!(written, "[general]\nreopen = false\n");
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_gets_no_keys_written() {
+        assert!(write_keys("[keys\n", "rename", None).is_err());
+    }
+
+    #[test]
+    fn keys_set_in_spud_apply_as_the_file_would_give_them() {
+        let (mut settings, _) = load("[keys]\ndelete = \"Ctrl+D\"\n");
+
+        settings.set_keys("rename", Some(&["F3".into(), "Shift+F2".into()]));
+        settings.set_keys("delete", Some(&[]));
+
+        let (wanted, _) = load("[keys]\ndelete = []\nrename = [\"F3\", \"Shift+F2\"]\n");
+        let without_lines = |s: &Settings| -> Vec<(String, Vec<String>, Vec<String>)> {
+            s.keys()
+                .iter()
+                .map(|k| (k.command.clone(), k.keys.clone(), k.written.clone()))
+                .collect()
+        };
+        assert_eq!(without_lines(&settings), without_lines(&wanted));
+
+        settings.set_keys("rename", None);
+
+        assert_eq!(settings.keys().len(), 1);
     }
 
     #[test]
@@ -708,6 +876,18 @@ mod tests {
         assert_eq!(
             written,
             "# mine\n[files]\n# why\nfolders_on_top = false   # keep\ndefault_sort = \"size\"\n\n[general]\nreopen = false\n"
+        );
+    }
+
+    #[test]
+    fn a_setting_written_again_keeps_the_comments_on_its_line() {
+        let text = "[files]\n# why\ndefault_sort = \"size\"   # keep\n";
+
+        let written = write(text, &DEFAULT_SORT, Value::Choice(4)).unwrap();
+
+        assert_eq!(
+            written,
+            "[files]\n# why\ndefault_sort = \"modified\"   # keep\n"
         );
     }
 

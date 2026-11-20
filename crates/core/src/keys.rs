@@ -72,6 +72,56 @@ pub fn gpui(written: &str) -> Result<String, String> {
     Ok(gpui)
 }
 
+/// `gpui`, a key in GPUI's spelling, as the settings file writes it:
+/// "Mod+Shift+N". The modifier `Mod` stands for (Cmd on a Mac, Ctrl
+/// elsewhere) is written as `Mod`, so the file means the same on every OS.
+/// GPUI's names for the Windows or Super key, `win` and `super`, are
+/// written as `Win`.
+pub fn written(gpui: &str) -> String {
+    let mut rest = gpui;
+    let (mut ctrl, mut alt, mut cmd, mut shift) = (false, false, false, false);
+    // A `-` at the end, or alone, is the key.
+    while let Some((name, after)) = rest.split_once('-').filter(|(_, after)| !after.is_empty()) {
+        match name {
+            "ctrl" => ctrl = true,
+            "alt" => alt = true,
+            "cmd" | "win" | "super" => cmd = true,
+            "shift" => shift = true,
+            _ => break,
+        }
+        rest = after;
+    }
+    let key = match rest {
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "escape" => "Esc".to_owned(),
+        name if NAMED.contains(&name) || is_function_key(name) => {
+            let mut letters = name.chars();
+            letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect())
+                .unwrap_or_default()
+        }
+        key => key.to_uppercase(),
+    };
+    let mac = cfg!(target_os = "macos");
+    let mut written = String::new();
+    for (on, name) in [
+        (if mac { cmd } else { ctrl }, "Mod"),
+        (mac && ctrl, "Ctrl"),
+        (alt, "Alt"),
+        (shift, "Shift"),
+        (!mac && cmd, "Win"),
+    ] {
+        if on {
+            written.push_str(name);
+            written.push('+');
+        }
+    }
+    written.push_str(&key);
+    written
+}
+
 /// `written` split at `joiner` into the modifiers and the key; a `joiner`
 /// alone, or doubled at the end, is the key itself, and one at the end
 /// leaves the key empty.
@@ -210,6 +260,52 @@ mod tests {
         assert_eq!(gpui("cmd-alt-c").unwrap(), "alt-cmd-c");
         assert_eq!(gpui("ctrl--").unwrap(), "ctrl--");
         assert_eq!(gpui("secondary-d").unwrap(), format!("{MOD}-d"));
+    }
+
+    #[test]
+    fn keys_are_written_back_as_people_write_them() {
+        assert_eq!(written("f2"), "F2");
+        assert_eq!(written("alt-c"), "Alt+C");
+        assert_eq!(written("shift-delete"), "Shift+Delete");
+        assert_eq!(written("pageup"), "PageUp");
+        assert_eq!(written("escape"), "Esc");
+        assert_eq!(written("?"), "?");
+        assert_eq!(written("space"), "Space");
+    }
+
+    #[test]
+    fn the_main_modifier_is_written_as_mod_so_the_file_works_on_every_os() {
+        assert_eq!(written(&format!("{MOD}-shift-n")), "Mod+Shift+N");
+        assert_eq!(
+            written(&format!("{MOD}-alt-backspace")),
+            "Mod+Alt+Backspace"
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(written("ctrl-d"), "Ctrl+D");
+        } else {
+            assert_eq!(written("cmd-d"), "Win+D");
+            assert_eq!(written("win-d"), "Win+D");
+            assert_eq!(written("super-d"), "Win+D");
+        }
+    }
+
+    #[test]
+    fn written_keys_read_back_as_the_same_key() {
+        for key in [
+            "f2",
+            "ctrl-shift-n",
+            "ctrl-alt-cmd-shift-x",
+            "alt-cmd-backspace",
+            "ctrl-+",
+            "ctrl--",
+            "+",
+            "-",
+            "cmd->",
+            "shift-pagedown",
+            "?",
+        ] {
+            assert_eq!(gpui(&written(key)).unwrap(), key, "{}", written(key));
+        }
     }
 
     #[test]

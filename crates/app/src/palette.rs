@@ -67,6 +67,7 @@ pub const LIST: &[Entry] = &[
     ("Switch to the other pane", &workspace::SwitchPane),
     ("Show jobs", &jobs::ToggleJobs),
     ("Settings", &settings_screen::OpenSettings),
+    ("Show keys", &settings_screen::ShowKeys),
     ("Open the settings file", &settings_screen::OpenSettingsFile),
 ];
 

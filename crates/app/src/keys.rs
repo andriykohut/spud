@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui_kit::{component::kbd::Kbd, *};
 use spud_core::settings::CommandKeys;
 
-use crate::{jobs, pane, settings::Store, settings_screen, theme, workspace};
+use crate::{jobs, palette, pane, settings::Store, settings_screen, theme, viewer, workspace};
 
 /// Every command keys can be given to, by its name in the settings file.
 /// The names stay as they are: people's files use them.
@@ -51,6 +51,7 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("switch_to_the_other_pane", &workspace::SwitchPane),
     ("show_jobs", &jobs::ToggleJobs),
     ("settings", &settings_screen::OpenSettings),
+    ("show_keys", &settings_screen::ShowKeys),
     ("open_the_settings_file", &settings_screen::OpenSettingsFile),
     ("command_palette", &workspace::OpenPalette),
     ("pause_or_resume_the_job", &jobs::PauseJob),
@@ -65,6 +66,409 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("skip_all", &jobs::SkipAll),
     ("close_jobs", &jobs::CloseJobs),
 ];
+
+/// A command as the Keys page lists it.
+#[derive(Clone, Copy)]
+pub struct Listed {
+    pub label: &'static str,
+    pub action: &'static dyn Action,
+    /// Where it's offered, as the page's heading says.
+    pub place: &'static str,
+}
+
+/// Every command, as the Keys page lists them: the palette's file list
+/// commands, then the jobs drawer's.
+pub fn listed() -> Vec<Listed> {
+    let mut listed: Vec<Listed> = palette::LIST
+        .iter()
+        .map(|&(label, action)| Listed {
+            label,
+            action,
+            place: "File list",
+        })
+        .collect();
+    listed.push(Listed {
+        label: "Command palette",
+        action: &workspace::OpenPalette,
+        place: "File list",
+    });
+    for &(label, action) in palette::JOBS {
+        if !listed.iter().any(|l| l.action.partial_eq(action)) {
+            listed.push(Listed {
+                label,
+                action,
+                place: "Jobs drawer",
+            });
+        }
+    }
+    listed
+}
+
+/// The keys that run `action`, as spud shows them: for a command the
+/// settings file gives keys, in the file's order.
+pub fn keys_of(action: &dyn Action, cx: &App) -> Vec<String> {
+    keys_shown(action, cx)
+        .into_iter()
+        .map(|k| k.shown)
+        .collect()
+}
+
+/// A key as the Keys page shows it.
+pub struct Key {
+    pub shown: String,
+    /// The label of the command that gets the key instead, wherever this
+    /// one's keys work: two commands given one key in the settings file.
+    pub lost_to: Option<&'static str>,
+}
+
+/// The keys that run `action`, as [`keys_of`] gives them, each with the
+/// command it's lost to, if any.
+pub fn keys_shown(action: &dyn Action, cx: &App) -> Vec<Key> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let stacks = stacks();
+    let mut keys: Vec<Key> = Vec::new();
+    for binding in keymap.bindings_for_action(action) {
+        let shown = binding
+            .keystrokes()
+            .iter()
+            .map(|k| Kbd::format(k.as_keystroke()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lost_to = lost_to(binding, &keymap, &stacks);
+        match keys.iter_mut().find(|k| k.shown == shown) {
+            // Bound in two places, a key is lost only if it's lost in both.
+            Some(key) if lost_to.is_none() => key.lost_to = None,
+            Some(_) => {}
+            None => keys.push(Key { shown, lost_to }),
+        }
+    }
+    // The file's keys are bound last first, so the palette shows the first one.
+    if given_keys(action, cx).is_some() {
+        keys.reverse();
+    }
+    keys
+}
+
+/// The label of the command `binding`'s keystrokes run instead of its own
+/// action, in every place where commands are used that `binding` works.
+fn lost_to(
+    binding: &KeyBinding,
+    keymap: &Keymap,
+    stacks: &[Vec<KeyContext>],
+) -> Option<&'static str> {
+    let mut lost_to = None;
+    for stack in stacks
+        .iter()
+        .filter(|s| works_in(binding.predicate().as_deref(), s))
+    {
+        let (won, _) = keymap.bindings_for_input(binding.keystrokes(), stack);
+        let won = won.first()?.action();
+        if won.partial_eq(binding.action()) {
+            return None;
+        }
+        lost_to = Some(label_of(won)?);
+    }
+    lost_to
+}
+
+/// Who has a key where a command's keys work.
+pub enum Holder {
+    /// No one: the key is free there.
+    Free,
+    /// The command itself.
+    Itself,
+    /// Another command, which loses it if the key is taken.
+    Command(&'static dyn Action),
+    /// Something that can't be changed, such as moving the cursor.
+    Fixed,
+}
+
+/// Who has `key`, in GPUI's spelling, where `action`'s keys work. Where
+/// more than one has it, a key that can't be changed comes first, then
+/// another command.
+pub fn holder(action: &dyn Action, key: &str, cx: &App) -> Holder {
+    let Ok(keystroke) = Keystroke::parse_with_os(key, cx.platform_info().os) else {
+        return Holder::Fixed;
+    };
+    let places = places(action, &cx.global::<Keys>().defaults);
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let mut holder = Holder::Free;
+    for stack in stacks()
+        .iter()
+        .filter(|s| places.iter().any(|p| works_in(p.as_deref(), s)))
+    {
+        let (won, _) = keymap.bindings_for_input(std::slice::from_ref(&keystroke), stack);
+        let Some(won) = won.first() else {
+            continue;
+        };
+        let here = match COMMANDS.iter().find(|(_, a)| a.partial_eq(won.action())) {
+            _ if won.action().partial_eq(action) => Holder::Itself,
+            Some(&(_, command)) => Holder::Command(command),
+            None => Holder::Fixed,
+        };
+        let rank = |h: &Holder| match h {
+            Holder::Free => 0,
+            Holder::Itself => 1,
+            Holder::Command(_) => 2,
+            Holder::Fixed => 3,
+        };
+        if rank(&here) > rank(&holder) {
+            holder = here;
+        }
+    }
+    holder
+}
+
+/// The keys `action` has, each in GPUI's spelling and as the settings file
+/// writes it: the file's own words for a command it gives keys, so a key
+/// written for another OS stays as it is.
+pub fn written_keys(action: &dyn Action, cx: &App) -> Vec<(String, String)> {
+    if let Some(given) = given_keys(action, cx) {
+        return given
+            .keys
+            .iter()
+            .cloned()
+            .zip(given.written.iter().cloned())
+            .collect();
+    }
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for binding in keymap.bindings_for_action(action) {
+        let [stroke] = binding.keystrokes() else {
+            continue;
+        };
+        let written = spud_core::keys::written(&stroke.unparse(cx.platform_info().os));
+        if let Ok(gpui) = spud_core::keys::gpui(&written)
+            && !keys.iter().any(|(k, _)| *k == gpui)
+        {
+            keys.push((gpui, written));
+        }
+    }
+    keys
+}
+
+/// The keys the settings file gives `action`, if it gives any.
+fn given_keys<'a>(action: &dyn Action, cx: &'a App) -> Option<&'a CommandKeys> {
+    Store::get(cx)
+        .keys()
+        .iter()
+        .find(|k| command(&k.command).is_some_and(|a| a.partial_eq(action)))
+}
+
+/// The key `keystroke` as the settings file can give it, in GPUI's
+/// spelling; `None` for a key the file can't name, such as a modifier
+/// pressed alone. A key typed with Shift as another character, such as ?
+/// for Shift+/, is that character, as it's bound.
+pub fn pressed(keystroke: &Keystroke, cx: &App) -> Option<String> {
+    let mut key = keystroke.clone();
+    if let Some(typed) = &keystroke.key_char
+        && keystroke.key.chars().count() == 1
+        && typed.chars().count() == 1
+        && !keystroke.modifiers.alt
+        && typed.to_lowercase() != keystroke.key
+    {
+        key.key = typed.clone();
+        key.modifiers.shift = false;
+    }
+    let written = spud_core::keys::written(&key.unparse(cx.platform_info().os));
+    spud_core::keys::gpui(&written).ok()
+}
+
+/// The name the settings file gives the command `action`.
+pub fn name_of(action: &dyn Action) -> Option<&'static str> {
+    COMMANDS
+        .iter()
+        .find(|(_, a)| a.partial_eq(action))
+        .map(|&(n, _)| n)
+}
+
+/// The label the Keys page gives the command `action`.
+pub fn label_of(action: &dyn Action) -> Option<&'static str> {
+    listed()
+        .into_iter()
+        .find(|l| l.action.partial_eq(action))
+        .map(|l| l.label)
+}
+
+/// The places where commands are used, as GPUI sees them: the file list
+/// and the jobs drawer, each inside the window.
+fn stacks() -> Vec<Vec<KeyContext>> {
+    let file_list = pane::LIST.split(" > ");
+    [file_list.collect::<Vec<_>>(), vec![jobs::CONTEXT]]
+        .into_iter()
+        .map(|contexts| {
+            std::iter::once(workspace::CONTEXT)
+                .chain(contexts)
+                .filter_map(|c| KeyContext::parse(c).ok())
+                .collect()
+        })
+        .collect()
+}
+
+/// Whether a key bound with `predicate`, or everywhere without one, works in `stack`.
+fn works_in(predicate: Option<&KeyBindingContextPredicate>, stack: &[KeyContext]) -> bool {
+    predicate.is_none_or(|p| p.depth_of(stack).is_some())
+}
+
+/// Keys that can't be changed: where they work, what they do there, and the keys.
+pub type FixedKeys = (&'static str, &'static str, Fixed);
+
+/// Keys the Keys page lists that can't be changed, by place.
+pub const FIXED: &[FixedKeys] = &[
+    (
+        "File list",
+        "Move the cursor",
+        Fixed::Keys(&["up", "down", "home", "end", "pageup", "pagedown"]),
+    ),
+    ("File list", "Find an item", Fixed::Words("type its name")),
+    (
+        "File list",
+        "Mark with the mouse",
+        Fixed::Words(if cfg!(target_os = "macos") {
+            "\u{21e7}click, \u{2318}click"
+        } else {
+            "Shift+click, Ctrl+click"
+        }),
+    ),
+    (
+        "File list",
+        "Open with the mouse",
+        Fixed::Words("double-click"),
+    ),
+    ("Bars", "Confirm", Fixed::Actions(&[&pane::ConfirmField])),
+    ("Bars", "Cancel", Fixed::Actions(&[&pane::CancelField])),
+    (
+        "Bars",
+        "Clash rule in the copy bar",
+        Fixed::Actions(&[&pane::NextClash, &pane::PreviousClash]),
+    ),
+    (
+        "Bars",
+        "Fill in a folder in the path bar",
+        Fixed::Actions(&[&pane::FillIn]),
+    ),
+    (
+        "Bars",
+        "Pick a suggested folder",
+        Fixed::Keys(&["up", "down"]),
+    ),
+    (
+        "Preview",
+        "Close the preview",
+        Fixed::Actions(&[&viewer::CloseViewer]),
+    ),
+    (
+        "Preview",
+        "Previous or next item",
+        Fixed::Actions(&[&viewer::PreviousItem, &viewer::NextItem]),
+    ),
+    (
+        "Preview",
+        "Rendered or as source",
+        Fixed::Actions(&[&viewer::ToggleSource]),
+    ),
+    (
+        "Preview",
+        "Scroll",
+        Fixed::Actions(&[
+            &viewer::LineUp,
+            &viewer::LineDown,
+            &viewer::PageUp,
+            &viewer::PageDown,
+        ]),
+    ),
+    (
+        "Preview",
+        "Top or bottom",
+        Fixed::Actions(&[&viewer::Top, &viewer::Bottom]),
+    ),
+    (
+        "Jobs drawer",
+        "Previous or next job",
+        Fixed::Actions(&[&jobs::PreviousJob, &jobs::NextJob]),
+    ),
+    (
+        "Jobs drawer",
+        "Quit with jobs running, or stay",
+        Fixed::Actions(&[&jobs::ConfirmQuit, &jobs::StayOpen]),
+    ),
+    (
+        "Settings",
+        "Into the list",
+        Fixed::Actions(&[&settings_screen::IntoList]),
+    ),
+    (
+        "Settings",
+        "Change a setting",
+        Fixed::Actions(&[
+            &settings_screen::Flip,
+            &settings_screen::StepBack,
+            &settings_screen::StepForward,
+        ]),
+    ),
+    (
+        "Settings",
+        "Wait for a command's new key",
+        Fixed::Actions(&[&settings_screen::Flip]),
+    ),
+    (
+        "Settings",
+        "Wait for one more key",
+        Fixed::Actions(&[&settings_screen::AddKey]),
+    ),
+    (
+        "Settings",
+        "Back to the default",
+        Fixed::Actions(&[&settings_screen::Reset]),
+    ),
+    (
+        "Settings",
+        "Previous or next page",
+        Fixed::Actions(&[&settings_screen::PreviousPage, &settings_screen::NextPage]),
+    ),
+    (
+        "Settings",
+        "Close the settings",
+        Fixed::Actions(&[&settings_screen::CloseSettings]),
+    ),
+];
+
+/// How a key that can't be changed is given.
+pub enum Fixed {
+    /// The keys bound to these actions.
+    Actions(&'static [&'static dyn Action]),
+    /// These keys, in GPUI's spelling, which the parts spud is built from bind.
+    Keys(&'static [&'static str]),
+    /// Words for what isn't a key, such as a click.
+    Words(&'static str),
+}
+
+impl Fixed {
+    /// Its keys as spud shows them, joined.
+    pub fn shown(&self, cx: &App) -> String {
+        match self {
+            Fixed::Actions(actions) => {
+                let mut keys: Vec<String> = Vec::new();
+                for key in actions.iter().flat_map(|a| keys_of(*a, cx)) {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+                keys.join(", ")
+            }
+            Fixed::Keys(keys) => keys
+                .iter()
+                .filter_map(|k| Keystroke::parse_with_os(k, cx.platform_info().os).ok())
+                .map(|k| Kbd::format(&k))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Fixed::Words(words) => (*words).into(),
+        }
+    }
+}
 
 /// Text fields, whose own keys stay theirs.
 const TEXT_FIELD: &str = "Input";
@@ -218,7 +622,6 @@ fn same_keys(binding: &KeyBinding, key: &str, cx: &App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::palette;
     use core::prelude::v1::test;
 
     #[test]
@@ -229,6 +632,27 @@ mod tests {
                 "{label} has no name in the settings file"
             );
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_key_typed_with_shift_as_another_character_is_that_character(cx: &mut TestAppContext) {
+        let typed = |key: &str, shift, key_char: &str| Keystroke {
+            key: key.into(),
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+            key_char: Some(key_char.into()),
+        };
+        cx.update(|cx| {
+            assert_eq!(pressed(&typed("/", true, "?"), cx).as_deref(), Some("?"));
+            assert_eq!(
+                pressed(&typed("r", true, "R"), cx).as_deref(),
+                Some("shift-r")
+            );
+            assert_eq!(pressed(&typed("f6", false, ""), cx).as_deref(), Some("f6"));
+            assert_eq!(pressed(&Keystroke::parse("shift").unwrap(), cx), None);
+        });
     }
 
     #[test]

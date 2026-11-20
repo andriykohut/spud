@@ -25,7 +25,7 @@ use crate::{
     palette::{self, Palette},
     pane::{self, Changed, Pane},
     settings::Store,
-    settings_screen::{Closed, OpenSettings, OpenSettingsFile, SettingsScreen},
+    settings_screen::{Closed, OpenSettings, OpenSettingsFile, SettingsScreen, ShowKeys},
     viewer::{CloseViewer, Viewer},
 };
 
@@ -73,6 +73,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", QuickView, Some(pane::LIST)),
         KeyBinding::new(secondary!(","), OpenSettings, Some(pane::LIST)),
         KeyBinding::new(secondary!(","), OpenSettings, Some(jobs::CONTEXT)),
+        KeyBinding::new("f1", ShowKeys, Some(CONTEXT)),
+        // ? needs no fn key on a Mac, unlike F1; bound last, the palette and the footer show it.
+        KeyBinding::new("?", ShowKeys, Some(pane::LIST)),
     ]);
     // Finder's key for moving what was copied.
     if cfg!(target_os = "macos") {
@@ -295,6 +298,16 @@ impl Workspace {
         .detach();
         self.settings = Some((screen, came_from));
         cx.notify();
+    }
+
+    /// Opens the settings on the Keys page, or turns to it if they're open.
+    fn show_keys(&mut self, _: &ShowKeys, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            self.open_settings(&OpenSettings, window, cx);
+        }
+        if let Some((screen, _)) = &self.settings {
+            screen.update(cx, |screen, cx| screen.show_keys(window, cx));
+        }
     }
 
     /// Opens the settings file in the OS's app for it, making it first if it isn't there.
@@ -568,6 +581,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::close_viewer))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_settings_file))
+            .on_action(cx.listener(Self::show_keys))
             .relative()
             .size_full()
             .bg(theme.background)

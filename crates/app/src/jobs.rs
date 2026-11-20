@@ -30,7 +30,7 @@ use spud_core::{
 
 use crate::pane::{Pane, folder_name};
 use crate::theme as ink;
-use crate::workspace;
+use crate::{settings_screen, workspace};
 
 actions!(
     jobs,
@@ -180,11 +180,12 @@ pub struct Jobs {
 }
 
 /// The commands the footer hints at, each with the word it shows.
-const HINTS: [(&str, &dyn Action); 4] = [
+const HINTS: [(&str, &dyn Action); 5] = [
     ("preview", &workspace::QuickView),
     ("copy", &workspace::CopyTo),
     ("move", &workspace::MoveTo),
     ("commands", &workspace::OpenPalette),
+    ("keys", &settings_screen::ShowKeys),
 ];
 
 impl EventEmitter<JobDone> for Jobs {}

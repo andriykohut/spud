@@ -131,20 +131,36 @@ impl Store {
     pub fn set(setting: &Setting, value: Value, cx: &mut App) {
         cx.update_global::<Store, _>(|store, _| {
             store.settings.set(setting, value);
-            if store.broken.is_some() {
-                return;
-            }
-            let Some(file) = &store.file else {
-                return;
-            };
-            let text = fs::read_to_string(file).unwrap_or_default();
-            let written = core::write(&text, setting, value)
-                .map_err(|problem| format!("{FILE} {problem}"))
-                .and_then(|text| fs::write(file, text).map_err(|e| format!("{FILE}: {e}")));
-            if let Err(why) = written {
-                store.broken = Some(why);
-            }
+            store.save(|text| core::write(text, setting, value));
         });
+    }
+
+    /// Gives `command` the keys `written`, as the file writes them, or with
+    /// `None` its default keys back, and writes that to the file, unless the
+    /// file is broken, in which case it applies unsaved.
+    pub fn set_keys(command: &str, written: Option<&[String]>, cx: &mut App) {
+        cx.update_global::<Store, _>(|store, _| {
+            store.settings.set_keys(command, written);
+            store.save(|text| core::write_keys(text, command, written));
+        });
+    }
+
+    /// Writes the file as `edit` changes its text, unless it's broken;
+    /// a file that can't be changed or written is broken from then on.
+    fn save(&mut self, edit: impl FnOnce(&str) -> Result<String, Problem>) {
+        if self.broken.is_some() {
+            return;
+        }
+        let Some(file) = &self.file else {
+            return;
+        };
+        let text = fs::read_to_string(file).unwrap_or_default();
+        let written = edit(&text)
+            .map_err(|problem| format!("{FILE} {problem}"))
+            .and_then(|text| fs::write(file, text).map_err(|e| format!("{FILE}: {e}")));
+        if let Err(why) = written {
+            self.broken = Some(why);
+        }
     }
 
     /// The settings file, made with its header line first if it isn't there yet.
