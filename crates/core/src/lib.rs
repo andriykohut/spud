@@ -12,6 +12,8 @@ pub mod sort;
 pub mod state;
 pub mod transfer;
 pub mod undo;
+#[cfg(windows)]
+pub mod watch;
 
 pub use marks::Marks;
 pub use sort::{Sort, SortBy};
@@ -102,7 +104,8 @@ fn hidden_by(name: &str, meta: Option<&std::fs::Metadata>) -> bool {
 /// Whether `dir` is on a network mount (SMB, NFS, sshfs or another FUSE
 /// mount, a 9p share such as WSL's `/mnt/c`), where the OS often sends no
 /// notice of changes made from other machines. Always `false` on Windows,
-/// whose shares send them; `false` where it can't be told.
+/// where [`watch::Watcher`] turns shares down itself; `false` where it can't
+/// be told.
 pub fn on_network(dir: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {

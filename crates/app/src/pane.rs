@@ -4488,8 +4488,28 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_file_another_app_writes_to_shows_its_new_size(cx: &mut TestAppContext) {
+    fn a_file_another_app_writes_to_shows_its_new_size_within_a_second(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "watch-grow");
+        ui.watching();
+        fs::write(ui.dir.join("a.txt"), "12345").unwrap();
+        let soon = Duration::from_secs(1);
+        assert!(ui.until_within(soon, |ui| ui.left(("size", 1usize)) == "5"));
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn a_file_another_app_adds_to_a_share_shows_up_within_two_seconds(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, without_bin("share-soon"));
+        ui.watching();
+        fs::write(ui.dir.join("f.txt"), "").unwrap();
+        let soon = Duration::from_secs(2);
+        assert!(ui.until_within(soon, |ui| ui.left("pane-summary").starts_with("7 items")));
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn a_file_another_app_writes_to_on_a_share_shows_its_new_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, without_bin("share-grow"));
         ui.watching();
         fs::write(ui.dir.join("a.txt"), "12345").unwrap();
         assert!(ui.until(|ui| ui.left(("size", 1usize)) == "5"));

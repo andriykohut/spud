@@ -1,12 +1,11 @@
 //! Noticing when anyone changes the folder a pane shows, so the pane can list
-//! it again. The OS's change notices do it where they work. A folder on a
-//! network mount, whose OS often hears nothing of changes made from other
-//! machines, or one the OS can't watch, is instead looked at every second and
-//! listed again every few seconds. Windows always takes that second way: a
-//! watch there keeps a handle open on the folder, so Windows refuses to rename,
-//! move or bin any folder above it, spud's own operations from the other pane
-//! included, and it sends no notice when the folder itself is moved away or an
-//! empty one is deleted.
+//! it again. The OS's change notices do it where they work: `notify` on macOS
+//! and Linux, and on Windows spud's own [`spud_core::watch::Watcher`], which
+//! lets go of the folder whenever another program needs it or a folder above
+//! it. A folder on a network mount, whose OS often hears nothing of changes
+//! made from other machines, or one that can't be watched (on Windows, any
+//! folder on a share), is instead looked at every second and listed again
+//! every few seconds.
 
 use std::{
     path::{Path, PathBuf},
@@ -15,6 +14,7 @@ use std::{
 };
 
 use futures::channel::mpsc::UnboundedSender;
+#[cfg(not(windows))]
 use notify::{
     EventKind, RecursiveMode, Watcher as _,
     event::{AccessKind, AccessMode},
@@ -34,10 +34,9 @@ const GLANCE: Duration = Duration::from_secs(1);
 /// has no receiver. Meant for a thread of its own: watching can block on a
 /// slow or dead drive.
 pub fn watch(dirs: Receiver<PathBuf>, changed: UnboundedSender<()>) {
-    let notices = changed.clone();
-    let mut watcher = if cfg!(windows) {
-        None
-    } else {
+    #[cfg(not(windows))]
+    let mut watcher = {
+        let notices = changed.clone();
         notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             // Listing the folder opens it, which Linux reports too; acting on
             // that would list the folder again and again.
@@ -50,6 +49,8 @@ pub fn watch(dirs: Receiver<PathBuf>, changed: UnboundedSender<()>) {
         })
         .ok()
     };
+    #[cfg(windows)]
+    let mut watcher: Option<spud_core::watch::Watcher> = None;
     let mut shown: Option<PathBuf> = None;
     let mut recheck = false;
     // The shown folder's modified time when last sent for, `None` while it's gone.
@@ -78,12 +79,25 @@ pub fn watch(dirs: Receiver<PathBuf>, changed: UnboundedSender<()>) {
         if shown.as_ref() == Some(&dir) {
             continue;
         }
-        if let (Some(watcher), Some(old)) = (&mut watcher, &shown) {
-            watcher.unwatch(old).ok();
-        }
-        let watched = watcher
-            .as_mut()
-            .is_some_and(|w| w.watch(&dir, RecursiveMode::NonRecursive).is_ok());
+        #[cfg(not(windows))]
+        let watched = {
+            if let (Some(watcher), Some(old)) = (&mut watcher, &shown) {
+                watcher.unwatch(old).ok();
+            }
+            watcher
+                .as_mut()
+                .is_some_and(|w| w.watch(&dir, RecursiveMode::NonRecursive).is_ok())
+        };
+        #[cfg(windows)]
+        let watched = {
+            drop(watcher.take());
+            let notices = changed.clone();
+            watcher = spud_core::watch::Watcher::new(&dir, move || {
+                notices.unbounded_send(()).ok();
+            })
+            .ok();
+            watcher.is_some()
+        };
         recheck = !watched || spud_core::on_network(&dir);
         (stamp, sent) = (modified(&dir), Instant::now());
         shown = Some(dir);
