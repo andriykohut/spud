@@ -7166,7 +7166,9 @@ dependencies = [
 name = "spud-fm"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gpui-kit",
+ "notify",
  "raw-window-handle",
  "spud-core",
  "spud-platform",

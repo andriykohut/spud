@@ -17,7 +17,7 @@ use std::{
 };
 
 /// One directory entry as a pane shows it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub name: String,
     /// `name` lowercased, used for sorting and type-to-find.
@@ -52,6 +52,34 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
         .collect();
     entries.sort_by(|a, b| (!a.is_dir, &a.lower).cmp(&(!b.is_dir, &b.lower)));
     Ok(entries)
+}
+
+/// Whether `dir` is on a network mount (SMB, NFS, sshfs or another FUSE
+/// mount, a 9p share such as WSL's `/mnt/c`), where the OS often sends no
+/// notice of changes made from other machines. Always `false` on Windows,
+/// whose shares send them; `false` where it can't be told.
+pub fn on_network(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        const NETWORK: [u32; 6] = [
+            0x6969,     // NFS
+            0x517B,     // SMB
+            0xFF534D42, // CIFS
+            0xFE534D42, // SMB2
+            0x65735546, // FUSE
+            0x01021997, // 9P
+        ];
+        rustix::fs::statfs(dir).is_ok_and(|s| NETWORK.contains(&(s.f_type as u32)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        rustix::fs::statfs(dir).is_ok_and(|s| s.f_flags & libc::MNT_LOCAL as u32 == 0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = dir;
+        false
+    }
 }
 
 /// Returns the index of the first entry whose name starts with `prefix`,
@@ -131,6 +159,11 @@ mod tests {
     #[test]
     fn listing_a_missing_folder_fails() {
         assert!(list_dir(&std::env::temp_dir().join("spud-core-does-not-exist")).is_err());
+    }
+
+    #[test]
+    fn a_local_folder_is_not_on_a_network_mount() {
+        assert!(!on_network(&std::env::temp_dir()));
     }
 
     #[test]

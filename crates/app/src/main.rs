@@ -16,6 +16,7 @@ mod palette;
 mod pane;
 mod theme;
 mod viewer;
+mod watch;
 mod workspace;
 
 use std::path::PathBuf;

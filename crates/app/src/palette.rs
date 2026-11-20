@@ -26,6 +26,7 @@ pub const LIST: &[Entry] = &[
     ("Open", &pane::Open),
     ("Quick preview", &workspace::QuickView),
     ("Go to the parent folder", &pane::Parent),
+    ("Refresh", &pane::Refresh),
     ("Copy to the other pane", &workspace::CopyTo),
     ("Move to the other pane", &workspace::MoveTo),
     ("Copy", &workspace::CopyFiles),

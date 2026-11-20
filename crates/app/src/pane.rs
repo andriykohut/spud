@@ -3,11 +3,14 @@
 
 use std::{
     collections::HashSet,
+    io, mem,
     ops::Range,
     path::{Component, MAIN_SEPARATOR, Path, PathBuf},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
+use futures::StreamExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::{
@@ -30,6 +33,7 @@ use spud_core::{
 use crate::theme as ink;
 use crate::{
     jobs::{Jobs, Last},
+    watch::watch,
     workspace,
 };
 
@@ -52,6 +56,7 @@ actions!(
         CancelPrompt,
         Rename,
         NewFolder,
+        Refresh,
         ConfirmField,
         CancelField,
         NextClash,
@@ -71,6 +76,9 @@ const FIELD: &str = "NameField";
 const TRANSFER_BAR: &str = "TransferBar";
 /// Characters typed within this gap extend the type-to-find prefix; a longer pause starts a new one.
 const FIND_RESET: Duration = Duration::from_millis(800);
+/// How long the pane waits after a change in its folder for the rest of the
+/// burst, such as a copy's other files, before listing the folder once.
+const BATCH: Duration = Duration::from_millis(250);
 /// Distance in pixels the mouse must travel with the button held before a press becomes a drag.
 #[cfg(windows)]
 const DRAG_THRESHOLD: f32 = 6.;
@@ -95,6 +103,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", NoAction, Some(PROMPT)),
         KeyBinding::new("f2", Rename, Some(LIST)),
         KeyBinding::new(secondary!("shift-n"), NewFolder, Some(LIST)),
+        KeyBinding::new(secondary!("r"), Refresh, Some(LIST)),
         KeyBinding::new("enter", ConfirmField, Some(FIELD)),
         KeyBinding::new("escape", CancelField, Some(FIELD)),
         // The text field passes on keys it has no use for, such as Backspace at the start of the
@@ -107,6 +116,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("*", NoAction, Some(FIELD)),
         KeyBinding::new("f2", NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("shift-n"), NoAction, Some(FIELD)),
+        KeyBinding::new(secondary!("r"), NoAction, Some(FIELD)),
         KeyBinding::new("alt-c", NoAction, Some(FIELD)),
         KeyBinding::new("alt-m", NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("j"), NoAction, Some(FIELD)),
@@ -593,7 +603,13 @@ pub struct Pane {
     bar: Option<(Bar, Entity<InputState>)>,
     /// Where copies and moves go to run.
     jobs: Entity<Jobs>,
+    /// Tells [`watch`]'s thread which folder to watch.
+    watching: mpsc::Sender<PathBuf>,
+    /// The folder changed while it was being listed, so it's listed again once that's done.
+    stale: bool,
     _load: Task<()>,
+    _refresh: Task<()>,
+    _changes: Task<()>,
     _prompt_blur: Subscription,
 }
 
@@ -638,6 +654,19 @@ impl Pane {
             cx.notify();
         });
 
+        let (changed, mut changes) = futures::channel::mpsc::unbounded();
+        let (watching, dirs) = mpsc::channel();
+        std::thread::spawn(move || watch(dirs, changed));
+        let changes = cx.spawn(async move |this, cx| {
+            while changes.next().await.is_some() {
+                cx.background_executor().timer(BATCH).await;
+                while changes.try_recv().is_ok() {}
+                if this.update(cx, Self::refresh).is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut this = Self {
             dir: dir.clone(),
             table,
@@ -651,7 +680,11 @@ impl Pane {
             prompt_focus,
             bar: None,
             jobs,
+            watching,
+            stale: false,
             _load: Task::ready(()),
+            _refresh: Task::ready(()),
+            _changes: changes,
             _prompt_blur: prompt_blur,
         };
         this.navigate(dir, None, HashSet::new(), cx);
@@ -664,10 +697,68 @@ impl Pane {
 
     /// Lists the folder again, keeping the cursor and the marks on the same names.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let (select, _, mark) = self.held(cx);
+        let dir = self.dir.clone();
+        self.navigate(dir, select, mark, cx);
+    }
+
+    /// Lists the folder again without disturbing anything: the cursor and the
+    /// marks stay on their items, and a name being typed to find or being
+    /// edited stays. When the folder is gone, goes up to the nearest folder
+    /// that's still there, or the home folder, and says so.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.table.read(cx).delegate().loading {
+            self.stale = true;
+            return;
+        }
+        let dir = self.dir.clone();
+        let listing = cx.background_executor().spawn({
+            let dir = dir.clone();
+            async move {
+                let result = list_dir(&dir);
+                let up = match &result {
+                    Err(e) if gone(e) => dir
+                        .ancestors()
+                        .skip(1)
+                        .find(|a| a.is_dir())
+                        .map(Path::to_path_buf)
+                        .or_else(std::env::home_dir),
+                    _ => None,
+                };
+                (result, up)
+            }
+        });
+        self._refresh = cx.spawn(async move |this, cx| {
+            let (result, up) = listing.await;
+            this.update(cx, |this, cx| {
+                // A folder opened meanwhile has a listing of its own coming.
+                if this.dir != dir || this.table.read(cx).delegate().loading {
+                    return;
+                }
+                // A folder that couldn't be listed before wasn't seen to go.
+                if let Some(up) = up.filter(|_| this.error.is_none()) {
+                    let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
+                    this.navigate(up, None, HashSet::new(), cx);
+                    this.set_note(format!("{name} was removed"), cx);
+                    return;
+                }
+                let shown = &this.table.read(cx).delegate().entries;
+                if this.error.is_none() && result.as_ref().is_ok_and(|e| e == shown) {
+                    return;
+                }
+                let (select, row, mark) = this.held(cx);
+                this.show(result, select, row, mark, cx);
+            })
+            .ok();
+        });
+    }
+
+    /// The cursor's item and row, and the marked items.
+    fn held(&self, cx: &App) -> (Option<PathBuf>, Option<usize>, HashSet<PathBuf>) {
         let table = self.table.read(cx);
         let files = table.delegate();
-        let select = table
-            .selected_row()
+        let row = table.selected_row();
+        let select = row
             .and_then(|ix| files.entries.get(ix))
             .map(|e| e.path.clone());
         let mark = files
@@ -675,8 +766,7 @@ impl Pane {
             .marked()
             .map(|ix| files.entries[ix].path.clone())
             .collect();
-        let dir = self.dir.clone();
-        self.navigate(dir, select, mark, cx);
+        (select, row, mark)
     }
 
     /// The listed items and the cursor's row for the viewer to step through;
@@ -780,6 +870,7 @@ impl Pane {
             .flatten();
         self.dir = dir.clone();
         self.find.clear();
+        self.watching.send(dir.clone()).ok();
         self.table.update(cx, |t, cx| {
             t.delegate_mut().loading = true;
             cx.notify();
@@ -791,48 +882,66 @@ impl Pane {
         self._load = cx.spawn(async move |this, cx| {
             let result = listing.await;
             this.update(cx, |this, cx| {
-                let entries = match result {
-                    Ok(entries) => {
-                        this.error = None;
-                        entries
-                    }
-                    Err(e) => {
-                        this.error = Some(e.to_string().into());
-                        Vec::new()
-                    }
-                };
-                let last = entries.len().saturating_sub(1);
-                let row = select
-                    .and_then(|p| entries.iter().position(|e| e.path == p))
-                    .or(same_row.map(|row| row.min(last)))
-                    .unwrap_or(0);
-                let has_rows = !entries.is_empty();
-                this.table.update(cx, |t, cx| {
-                    let files = t.delegate_mut();
-                    files.marks = Marks::new(entries.len());
-                    for (ix, entry) in entries.iter().enumerate() {
-                        if mark.contains(&entry.path) {
-                            files.marks.toggle(ix);
-                        }
-                    }
-                    // A rename in progress follows its entry to its new row, or ends if it's gone.
-                    files.rename = files.rename.take().and_then(|(row, input)| {
-                        let path = &files.entries.get(row)?.path;
-                        Some((entries.iter().position(|e| &e.path == path)?, input))
-                    });
-                    files.entries = entries;
-                    files.loading = false;
-                    t.refresh(cx);
-                    if has_rows {
-                        t.set_selected_row(row, cx);
-                    } else {
-                        t.clear_selection(cx);
-                    }
-                });
-                cx.notify();
+                this.show(result, select, same_row, mark, cx);
+                if mem::take(&mut this.stale) {
+                    this.refresh(cx);
+                }
             })
             .ok();
         });
+    }
+
+    /// Shows the listing `result` as the folder's rows, or its error, with the
+    /// cursor on `select`, or else on row `same_row` (the last row if there are
+    /// fewer), or else on the first row; marks the entries at `mark`.
+    fn show(
+        &mut self,
+        result: io::Result<Vec<Entry>>,
+        select: Option<PathBuf>,
+        same_row: Option<usize>,
+        mark: HashSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = match result {
+            Ok(entries) => {
+                self.error = None;
+                entries
+            }
+            Err(e) => {
+                self.error = Some(e.to_string().into());
+                Vec::new()
+            }
+        };
+        let last = entries.len().saturating_sub(1);
+        let row = select
+            .and_then(|p| entries.iter().position(|e| e.path == p))
+            .or(same_row.map(|row| row.min(last)))
+            .unwrap_or(0);
+        let has_rows = !entries.is_empty();
+        self.table.update(cx, |t, cx| {
+            let files = t.delegate_mut();
+            files.marks = Marks::new(entries.len());
+            for (ix, entry) in entries.iter().enumerate() {
+                if mark.contains(&entry.path) {
+                    files.marks.toggle(ix);
+                }
+            }
+            // A rename in progress follows its entry to its new row, or ends if it's gone.
+            files.rename = files.rename.take().and_then(|(row, input)| {
+                let path = &files.entries.get(row)?.path;
+                Some((entries.iter().position(|e| &e.path == path)?, input))
+            });
+            files.entries = entries;
+            files.loading = false;
+            t.refresh(cx);
+            if !has_rows {
+                t.clear_selection(cx);
+            } else if same_row != Some(row) {
+                // Setting the row scrolls to it, so a row that stays isn't set again.
+                t.set_selected_row(row, cx);
+            }
+        });
+        cx.notify();
     }
 
     fn open(&mut self, _: &Open, _: &mut Window, cx: &mut Context<Self>) {
@@ -1473,6 +1582,7 @@ impl Render for Pane {
             .on_action(cx.listener(Self::cancel_prompt))
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::new_folder))
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .on_action(cx.listener(Self::confirm_field))
             .on_action(cx.listener(Self::cancel_field))
             .on_action(cx.listener(|this, _: &NextClash, _, cx| this.cycle_clash(false, cx)))
@@ -1790,6 +1900,14 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Whether listing a folder failed because it's no longer there: removed,
+/// moved away, or on a drive that's gone.
+fn gone(e: &io::Error) -> bool {
+    // ERROR_INVALID_DRIVE and ERROR_NOT_READY: the drive letter is gone, or the drive holds no disk.
+    e.kind() == io::ErrorKind::NotFound
+        || cfg!(windows) && matches!(e.raw_os_error(), Some(15 | 21))
+}
+
 fn prompt_text(prompt: &Prompt) -> String {
     match prompt {
         Prompt::DeletePermanently(paths) => format!(
@@ -1990,6 +2108,8 @@ mod tests {
 
         /// Opens a workspace on `dir` and `other`, focuses `dir`'s pane and waits for the listings.
         fn open_pair(cx: &'a mut TestAppContext, dir: PathBuf, other: PathBuf) -> Self {
+            // The panes' watch threads wake them from outside the test's scheduler.
+            cx.executor().allow_parking();
             let dirs = [dir.clone(), other.clone()];
             let (window, workspace) = cx.update(|cx| {
                 gpui_kit::init(cx);
@@ -2061,6 +2181,21 @@ mod tests {
         fn wait(&mut self) -> &mut Self {
             self.cx.run_until_parked();
             self
+        }
+
+        /// Lets the panes hear of changes made to their folders from outside
+        /// spud, until `done` holds or 5 s pass; whether it came to hold.
+        fn until(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> bool {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                self.cx.executor().advance_clock(BATCH);
+                self.cx.run_until_parked();
+                if done(self) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
         }
 
         /// Whether the element with `id` is on screen.
@@ -3103,6 +3238,66 @@ mod tests {
         assert_eq!(ui.left(("size", 0usize)), "");
         assert_eq!(ui.left(("size", 1usize)), "5");
         assert_eq!(ui.left(("modified", 1usize)), format_modified(then));
+    }
+
+    #[gpui_kit::test]
+    fn a_file_another_app_adds_shows_up(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "watch-add");
+        fs::write(ui.dir.join("f.txt"), "").unwrap();
+        assert!(ui.until(|ui| ui.left("pane-summary").starts_with("7 items")));
+    }
+
+    #[gpui_kit::test]
+    fn when_another_app_removes_an_item_the_cursor_and_marks_stay_on_theirs(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "watch-remove");
+        ui.press("down insert");
+        assert_eq!(ui.left("pane-position"), "3 / 6");
+        fs::remove_dir_all(ui.dir.join("dir")).unwrap();
+        assert!(ui.until(|ui| ui.left("pane-position") == "2 / 5"));
+        assert_eq!(ui.targets(), ["a.txt"]);
+        assert_eq!(ui.press("escape").targets(), ["b.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_change_keeps_the_name_being_typed(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "watch-find");
+        ui.press("c");
+        fs::write(ui.dir.join("f.txt"), "").unwrap();
+        assert!(ui.until(|ui| ui.left("pane-summary").starts_with("7 items")));
+        assert_eq!(ui.left("pane-find"), "find: c");
+    }
+
+    #[gpui_kit::test]
+    fn a_removed_folder_sends_the_pane_up_to_its_parent(cx: &mut TestAppContext) {
+        let root = sample_dir("watch-gone");
+        let mut ui = Ui::open_in(cx, root.join("dir"));
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        assert!(ui.until(|ui| ui.left("pane-path") == root.display().to_string()));
+        assert_eq!(ui.note(), "dir was removed");
+        drop(ui);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_moved_away_sends_the_pane_up_to_its_parent(cx: &mut TestAppContext) {
+        let root = sample_dir("watch-moved");
+        let mut ui = Ui::open_in(cx, root.join("dir"));
+        fs::rename(root.join("dir"), root.join("moved")).unwrap();
+        assert!(ui.until(|ui| ui.left("pane-path") == root.display().to_string()));
+        assert_eq!(ui.note(), "dir was removed");
+        drop(ui);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_r_lists_the_folder_again(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "refresh");
+        fs::write(ui.dir.join("f.txt"), "").unwrap();
+        // Without the clock moving on, a change notice can't list the folder.
+        ui.press("secondary-r");
+        assert!(ui.left("pane-summary").starts_with("7 items"));
     }
 
     #[gpui_kit::test]

@@ -17,6 +17,8 @@ drag = "2.1.1"
 raw-window-handle = "0.6.2"
 trash = "5.4.0"
 jiff = "1.0.0"
+futures = "0.3.34"
+notify = "8.2.2"
 windows-sys = "0.61.2"
 # The `windows` 0.62 line pairs with windows-core 0.62; its #[implement] macro names windows_core.
 windows = "0.62.2"

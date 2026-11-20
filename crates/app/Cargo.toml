@@ -7,6 +7,8 @@ edition.workspace = true
 spud-core.workspace = true
 spud-platform.workspace = true
 gpui-kit.workspace = true
+futures.workspace = true
+notify.workspace = true
 
 # Dragging files out: spud's own code on Windows and X11; GPUI's on macOS and Wayland.
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
