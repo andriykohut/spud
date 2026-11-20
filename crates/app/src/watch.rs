@@ -64,5 +64,10 @@ pub fn watch(dirs: Receiver<PathBuf>, changed: UnboundedSender<()>) {
             .is_some_and(|w| w.watch(&dir, RecursiveMode::NonRecursive).is_ok());
         recheck = !watched || spud_core::on_network(&dir);
         shown = Some(dir);
+        // The pane lists the folder while the watch starts, and a change made in
+        // between sends no notice; one more listing, from now on, catches it.
+        if changed.unbounded_send(()).is_err() {
+            return;
+        }
     }
 }
