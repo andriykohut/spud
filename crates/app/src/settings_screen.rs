@@ -236,60 +236,61 @@ impl Render for SettingsScreen {
             })
             .or_else(|| store.problems.first().cloned());
 
-        let sidebar =
-            v_flex()
-                .flex_none()
-                .w(px(160.))
-                .pt(px(4.))
-                .children(Page::ALL.iter().enumerate().map(|(ix, page)| {
-                    let current = !searching && ix == self.page;
-                    let has_matches = shown.iter().any(|s| s.page == *page);
-                    h_flex()
-                        .id(("settings-page", ix))
-                        .relative()
-                        .h(px(24.))
-                        .px(px(14.))
-                        .cursor_pointer()
-                        .text_color(rgb(if current {
-                            ink::BRIGHT
-                        } else if searching && !has_matches {
-                            ink::FAINT
-                        } else {
-                            ink::QUIET
-                        }))
-                        .when(current, |row| {
-                            row.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(5.))
-                                    .bottom(px(5.))
-                                    .w(px(2.))
-                                    .rounded(px(1.))
-                                    .bg(theme.blue),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.search
-                                .update(cx, |search, cx| search.set_value("", window, cx));
-                            this.page = ix;
-                            this.selected = 0;
-                            cx.notify();
-                        }))
-                        .child(page.title())
-                }));
+        let sidebar = v_flex()
+            .flex_none()
+            .w(ink::scaled(160.))
+            .pt(ink::scaled(4.))
+            .children(Page::ALL.iter().enumerate().map(|(ix, page)| {
+                let current = !searching && ix == self.page;
+                let has_matches = shown.iter().any(|s| s.page == *page);
+                h_flex()
+                    .id(("settings-page", ix))
+                    .relative()
+                    .h(ink::scaled(24.))
+                    .px(ink::scaled(14.))
+                    .cursor_pointer()
+                    .text_color(rgb(if current {
+                        ink::BRIGHT
+                    } else if searching && !has_matches {
+                        ink::FAINT
+                    } else {
+                        ink::QUIET
+                    }))
+                    .when(current, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(ink::scaled(5.))
+                                .bottom(ink::scaled(5.))
+                                .w(ink::scaled(2.))
+                                .rounded(ink::scaled(1.))
+                                .bg(theme.blue),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.search
+                            .update(cx, |search, cx| search.set_value("", window, cx));
+                        this.page = ix;
+                        this.selected = 0;
+                        cx.notify();
+                    }))
+                    .child(page.title())
+            }));
 
-        let mut rows = v_flex().flex_1().min_w_0().pt(px(4.));
+        let mut rows = v_flex().flex_1().min_w_0().pt(ink::scaled(4.));
         let mut heading = None;
         for (ix, setting) in shown.iter().copied().enumerate() {
             if searching && heading != Some(setting.page) {
                 heading = Some(setting.page);
                 rows = rows.child(
                     div()
-                        .h(px(24.))
-                        .px(px(14.))
-                        .pt(px(6.))
-                        .text_size(px(10.5))
+                        .id(("settings-heading", ix))
+                        .test_support()
+                        .h(ink::scaled(24.))
+                        .px(ink::scaled(14.))
+                        .pt(ink::scaled(6.))
+                        .text_size(ink::scaled(10.5))
                         .text_color(rgb(ink::FAINT))
                         .child(setting.page.title().to_uppercase()),
                 );
@@ -304,8 +305,8 @@ impl Render for SettingsScreen {
                     .aria_label(format!("{}: {}", setting.label, setting.show(value)))
                     .test_support()
                     .relative()
-                    .h(px(24.))
-                    .px(px(14.))
+                    .h(ink::scaled(24.))
+                    .px(ink::scaled(14.))
                     .gap_2()
                     .when(selected, |row| {
                         row.child(div().absolute().inset_0().bg(rgb(if in_list {
@@ -318,10 +319,10 @@ impl Render for SettingsScreen {
                                 div()
                                     .absolute()
                                     .left_0()
-                                    .top(px(4.))
-                                    .bottom(px(4.))
-                                    .w(px(2.))
-                                    .rounded(px(1.))
+                                    .top(ink::scaled(4.))
+                                    .bottom(ink::scaled(4.))
+                                    .w(ink::scaled(2.))
+                                    .rounded(ink::scaled(1.))
                                     .bg(theme.blue),
                             )
                         })
@@ -332,11 +333,12 @@ impl Render for SettingsScreen {
                         let back = ev.modifiers().shift;
                         this.change(|s, v| s.next(v, back), cx);
                     }))
-                    .child(div().w(px(8.)).text_color(theme.blue).child(if changed {
-                        "•"
-                    } else {
-                        ""
-                    }))
+                    .child(
+                        div()
+                            .w(ink::scaled(8.))
+                            .text_color(theme.blue)
+                            .child(if changed { "•" } else { "" }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -361,8 +363,8 @@ impl Render for SettingsScreen {
         if shown.is_empty() {
             rows = rows.child(
                 div()
-                    .px(px(22.))
-                    .pt(px(6.))
+                    .px(ink::scaled(22.))
+                    .pt(ink::scaled(6.))
                     .text_color(rgb(ink::FAINT))
                     .child("No settings match"),
             );
@@ -372,16 +374,18 @@ impl Render for SettingsScreen {
             .id("settings")
             .test_support()
             .size_full()
-            .rounded_t(px(6.))
+            .rounded_t(ink::scaled(6.))
             .bg(rgb(ink::PANE))
-            .text_size(px(13.))
+            .text_size(ink::scaled(13.))
             .on_action(cx.listener(Self::close))
             .child(
                 h_flex()
+                    .id("settings-title")
+                    .test_support()
                     .flex_none()
-                    .h(px(32.))
-                    .px(px(14.))
-                    .text_size(px(11.))
+                    .h(ink::scaled(32.))
+                    .px(ink::scaled(14.))
+                    .text_size(ink::scaled(11.))
                     .text_color(rgb(ink::FAINT))
                     .child(div().flex_1().child("SETTINGS"))
                     .child("Esc"),
@@ -389,8 +393,8 @@ impl Render for SettingsScreen {
             .child(
                 div()
                     .flex_none()
-                    .px(px(8.))
-                    .pb(px(6.))
+                    .px(ink::scaled(8.))
+                    .pb(ink::scaled(6.))
                     .key_context(SEARCH)
                     .on_action(cx.listener(Self::enter_list))
                     // A one-line field does nothing with Down, so it moves into the list.
@@ -406,8 +410,8 @@ impl Render for SettingsScreen {
                     .aria_label(warning.clone())
                     .test_support()
                     .flex_none()
-                    .px(px(14.))
-                    .pb(px(6.))
+                    .px(ink::scaled(14.))
+                    .pb(ink::scaled(6.))
                     .text_color(theme.danger)
                     .child(warning)
             }))
@@ -448,11 +452,13 @@ impl Render for SettingsScreen {
             )
             .child(
                 h_flex()
+                    .id("settings-footer")
+                    .test_support()
                     .flex_none()
-                    .h(px(28.))
-                    .px(px(14.))
+                    .h(ink::scaled(28.))
+                    .px(ink::scaled(14.))
                     .gap_2()
-                    .text_size(px(12.))
+                    .text_size(ink::scaled(12.))
                     .text_color(rgb(ink::QUIET))
                     .child(
                         div()

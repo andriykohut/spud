@@ -44,6 +44,7 @@ fn main() {
             gpui_kit::init(cx);
             theme::init(cx);
             Store::init(spud_core::settings::dir(), cx);
+            theme::follow_text_size(cx);
             pane::bind_keys(cx);
             workspace::bind_keys(cx);
             jobs::bind_keys(cx);

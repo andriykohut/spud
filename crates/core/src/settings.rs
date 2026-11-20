@@ -18,16 +18,18 @@ use toml_edit::{DocumentMut, Item};
 pub enum Page {
     General,
     Files,
+    Look,
 }
 
 impl Page {
-    pub const ALL: [Page; 2] = [Page::General, Page::Files];
+    pub const ALL: [Page; 3] = [Page::General, Page::Files, Page::Look];
 
     /// The page's name on the screen.
     pub fn title(self) -> &'static str {
         match self {
             Page::General => "General",
             Page::Files => "Files",
+            Page::Look => "Look",
         }
     }
 
@@ -36,6 +38,7 @@ impl Page {
         match self {
             Page::General => "general",
             Page::Files => "files",
+            Page::Look => "look",
         }
     }
 }
@@ -50,6 +53,8 @@ pub enum Kind {
         options: &'static [(&'static str, &'static str)],
         default: usize,
     },
+    /// A whole number from `min` to `max`.
+    Number { min: i64, max: i64, default: i64 },
 }
 
 /// One setting.
@@ -106,14 +111,34 @@ pub const DEFAULT_SORT: Setting = Setting {
     words: "order column",
 };
 
-/// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 4] = [&REOPEN, &SHOW_HIDDEN, &FOLDERS_ON_TOP, &DEFAULT_SORT];
+/// The size of spud's text in pixels; everything spud draws scales with it.
+pub const TEXT_SIZE: Setting = Setting {
+    key: "text_size",
+    page: Page::Look,
+    label: "Text size",
+    kind: Kind::Number {
+        min: 10,
+        max: 20,
+        default: 13,
+    },
+    words: "font zoom scale bigger smaller larger",
+};
 
-/// A setting's value: a switch's state or the index of a choice's option.
+/// Every setting, in the order the screen lists them within a page.
+pub const ALL: [&Setting; 5] = [
+    &REOPEN,
+    &SHOW_HIDDEN,
+    &FOLDERS_ON_TOP,
+    &DEFAULT_SORT,
+    &TEXT_SIZE,
+];
+
+/// A setting's value: a switch's state, the index of a choice's option or a number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
     Switch(bool),
     Choice(usize),
+    Number(i64),
 }
 
 impl Setting {
@@ -126,21 +151,23 @@ impl Setting {
         match self.kind {
             Kind::Switch { default } => Value::Switch(default),
             Kind::Choice { default, .. } => Value::Choice(default),
+            Kind::Number { default, .. } => Value::Number(default),
         }
     }
 
-    /// How the screen shows `value`: `on`, `off`, or the option's label.
-    pub fn show(&self, value: Value) -> &'static str {
+    /// How the screen shows `value`: `on`, `off`, the option's label or the number.
+    pub fn show(&self, value: Value) -> String {
         match (&self.kind, value) {
-            (_, Value::Switch(true)) => "on",
-            (_, Value::Switch(false)) => "off",
-            (Kind::Choice { options, .. }, Value::Choice(ix)) => options[ix].1,
-            (Kind::Switch { .. }, Value::Choice(_)) => "",
+            (_, Value::Switch(on)) => if on { "on" } else { "off" }.into(),
+            (Kind::Choice { options, .. }, Value::Choice(ix)) => options[ix].1.into(),
+            (_, Value::Number(n)) => n.to_string(),
+            (_, Value::Choice(_)) => String::new(),
         }
     }
 
-    /// The value after Space or a step: a switch flipped, or a choice's next
-    /// option (the previous one when `back`), wrapping around.
+    /// The value after Space or a step: a switch flipped, a choice's next
+    /// option (the previous one when `back`), wrapping around, or a number
+    /// one up (down when `back`), stopping at its ends.
     pub fn next(&self, value: Value, back: bool) -> Value {
         match (&self.kind, value) {
             (_, Value::Switch(on)) => Value::Switch(!on),
@@ -148,7 +175,10 @@ impl Setting {
                 let n = options.len();
                 Value::Choice(if back { (ix + n - 1) % n } else { (ix + 1) % n })
             }
-            (Kind::Switch { .. }, Value::Choice(_)) => self.default_value(),
+            (Kind::Number { min, max, .. }, Value::Number(n)) => {
+                Value::Number(if back { n - 1 } else { n + 1 }.clamp(*min, *max))
+            }
+            _ => self.default_value(),
         }
     }
 
@@ -167,6 +197,11 @@ impl Setting {
                     let values: Vec<&str> = options.iter().map(|(value, _)| *value).collect();
                     format!("`{}` is one of {}", self.name(), values.join(", "))
                 }),
+            Kind::Number { min, max, .. } => item
+                .as_integer()
+                .filter(|n| (min..=max).contains(&n))
+                .map(Value::Number)
+                .ok_or_else(|| format!("`{}` is a whole number from {min} to {max}", self.name())),
         }
     }
 
@@ -175,7 +210,8 @@ impl Setting {
         match (&self.kind, value) {
             (Kind::Choice { options, .. }, Value::Choice(ix)) => toml_edit::value(options[ix].0),
             (_, Value::Switch(on)) => toml_edit::value(on),
-            (Kind::Switch { .. }, Value::Choice(_)) => toml_edit::value(false),
+            (_, Value::Number(n)) => toml_edit::value(n),
+            (_, Value::Choice(_)) => toml_edit::value(false),
         }
     }
 }
@@ -218,6 +254,14 @@ impl Settings {
         match (&setting.kind, self.get(setting)) {
             (Kind::Choice { options, .. }, Value::Choice(ix)) => options[ix].0,
             _ => "",
+        }
+    }
+
+    /// A number's value; 0 for a setting that isn't a number.
+    pub fn number(&self, setting: &Setting) -> i64 {
+        match self.get(setting) {
+            Value::Number(n) => n,
+            _ => 0,
         }
     }
 
@@ -398,6 +442,35 @@ mod tests {
         assert!(settings.switch(&REOPEN));
         assert!(settings.switch(&FOLDERS_ON_TOP));
         assert_eq!(settings.choice(&DEFAULT_SORT), "name");
+        assert_eq!(settings.number(&TEXT_SIZE), 13);
+    }
+
+    #[test]
+    fn a_file_sets_a_number() {
+        let (settings, problems) = load("[look]\ntext_size = 16\n");
+
+        assert_eq!(problems, []);
+        assert_eq!(settings.number(&TEXT_SIZE), 16);
+    }
+
+    #[test]
+    fn a_number_out_of_range_or_not_whole_keeps_the_last_good_one() {
+        let mut previous = Settings::default();
+        previous.set(&TEXT_SIZE, Value::Number(15));
+        let wanted = "`look.text_size` is a whole number from 10 to 20";
+
+        for text in ["[look]\ntext_size = 40\n", "[look]\ntext_size = 15.5\n"] {
+            let (settings, problems) = Settings::load(text, &previous).unwrap();
+
+            assert_eq!(settings.number(&TEXT_SIZE), 15, "{text}");
+            assert_eq!(
+                problems,
+                [Problem {
+                    line: 2,
+                    message: wanted.into()
+                }]
+            );
+        }
     }
 
     #[test]
@@ -522,10 +595,27 @@ mod tests {
     }
 
     #[test]
+    fn numbers_step_by_one_and_stop_at_their_ends() {
+        assert_eq!(TEXT_SIZE.next(Value::Number(13), false), Value::Number(14));
+        assert_eq!(TEXT_SIZE.next(Value::Number(13), true), Value::Number(12));
+        assert_eq!(TEXT_SIZE.next(Value::Number(20), false), Value::Number(20));
+        assert_eq!(TEXT_SIZE.next(Value::Number(10), true), Value::Number(10));
+    }
+
+    #[test]
+    fn a_number_is_written_as_one() {
+        let written = write("", &TEXT_SIZE, Value::Number(16)).unwrap();
+
+        assert!(written.ends_with("\n[look]\ntext_size = 16\n"), "{written}");
+        assert_eq!(load(&written).0.number(&TEXT_SIZE), 16);
+    }
+
+    #[test]
     fn values_show_as_on_off_or_their_label() {
         assert_eq!(REOPEN.show(Value::Switch(true)), "on");
         assert_eq!(REOPEN.show(Value::Switch(false)), "off");
         assert_eq!(DEFAULT_SORT.show(Value::Choice(4)), "Modified newest first");
+        assert_eq!(TEXT_SIZE.show(Value::Number(13)), "13");
     }
 
     #[test]

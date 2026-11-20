@@ -5,13 +5,36 @@
 //! The colours UI Kit has a slot for live in `ink.json`, in UI Kit's theme
 //! format; the ones it has no slot for are the constants here. Views take
 //! every colour from one of the two.
+//!
+//! Sizes follow the Text size setting: it sets the theme's font size, which
+//! UI Kit makes GPUI's rem, so UI Kit's parts scale with it, and spud's own
+//! sizes are given through [`scaled`] to do the same.
 
 use std::borrow::Cow;
 
 use gpui_kit::{
-    component::{Theme, ThemeRegistry},
+    component::{ActiveTheme as _, Theme, ThemeRegistry},
     *,
 };
+use spud_core::settings::TEXT_SIZE;
+
+use crate::settings::Store;
+
+actions!(ink, [BiggerText, SmallerText, DefaultTextSize]);
+
+/// The text size spud's own sizes are given at: Ink's, and the setting's default.
+pub(crate) const BASE: f32 = 13.;
+
+/// A size of `pixels` at the default text size, growing and shrinking with
+/// the text size.
+pub(crate) fn scaled(pixels: f32) -> Rems {
+    rems(pixels / BASE)
+}
+
+/// [`scaled`] in pixels at the window's text size, for what takes pixels.
+pub(crate) fn scaled_px(pixels: f32, window: &Window) -> Pixels {
+    window.rem_size() * (pixels / BASE)
+}
 
 /// The surface of the pane that has the focus.
 pub(crate) const PANE: u32 = 0x101114;
@@ -54,4 +77,43 @@ pub(crate) fn init(cx: &mut App) {
         .expect("ink.json");
     let ink = registry.themes()["Ink"].clone();
     Theme::global_mut(cx).apply_config(&ink);
+}
+
+/// Sizes the text, and with it everything spud and UI Kit draw, as the Text
+/// size setting says, now and whenever it changes; binds the keys that step
+/// it, which work everywhere.
+pub(crate) fn follow_text_size(cx: &mut App) {
+    size_text(cx);
+    cx.observe_global::<Store>(size_text).detach();
+    cx.bind_keys([
+        KeyBinding::new(secondary!("+"), BiggerText, None),
+        // Bound last, so that the palette shows it: the key that has + on it.
+        KeyBinding::new(secondary!("="), BiggerText, None),
+        KeyBinding::new(secondary!("-"), SmallerText, None),
+        KeyBinding::new(secondary!("0"), DefaultTextSize, None),
+    ]);
+    cx.on_action(|_: &BiggerText, cx| step_text(false, cx));
+    cx.on_action(|_: &SmallerText, cx| step_text(true, cx));
+    cx.on_action(|_: &DefaultTextSize, cx| {
+        Store::set(&TEXT_SIZE, TEXT_SIZE.default_value(), cx);
+    });
+}
+
+fn step_text(smaller: bool, cx: &mut App) {
+    let size = Store::get(cx).get(&TEXT_SIZE);
+    Store::set(&TEXT_SIZE, TEXT_SIZE.next(size, smaller), cx);
+}
+
+fn size_text(cx: &mut App) {
+    let size = px(Store::get(cx).number(&TEXT_SIZE) as f32);
+    let theme = cx.theme();
+    if theme.font_size == size {
+        return;
+    }
+    // The monospaced font keeps its size relative to the text, as Ink sets them.
+    let mono = size * (theme.mono_font_size / theme.font_size);
+    let theme = Theme::global_mut(cx);
+    theme.font_size = size;
+    theme.mono_font_size = mono;
+    cx.refresh_windows();
 }

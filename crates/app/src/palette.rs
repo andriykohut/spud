@@ -16,7 +16,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::{jobs, pane, settings_screen, workspace};
+use crate::{jobs, pane, settings_screen, theme, workspace};
 
 /// A command as the palette lists it: its name and the action it runs.
 pub type Entry = (&'static str, &'static dyn Action);
@@ -32,6 +32,9 @@ pub const LIST: &[Entry] = &[
     ("Sort by modified", &pane::SortByModified),
     ("Reverse sort", &pane::ReverseSort),
     ("Show or hide hidden files", &pane::ToggleHidden),
+    ("Bigger text", &theme::BiggerText),
+    ("Smaller text", &theme::SmallerText),
+    ("Default text size", &theme::DefaultTextSize),
     ("Go to a folder", &pane::GoToPath),
     ("Copy to the other pane", &workspace::CopyTo),
     ("Move to the other pane", &workspace::MoveTo),
@@ -154,7 +157,7 @@ impl Palette {
         let theme = cx.theme();
         div()
             .absolute()
-            .top(px(48.))
+            .top(theme::scaled(48.))
             .left_0()
             .right_0()
             .flex()
@@ -162,7 +165,7 @@ impl Palette {
             .child(
                 div()
                     .occlude()
-                    .w(px(560.))
+                    .w(theme::scaled(560.))
                     .bg(theme.popover)
                     .shadow_lg()
                     .child(

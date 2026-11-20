@@ -88,8 +88,8 @@ const TRANSFER_BAR: &str = "TransferBar";
 const PATH_BAR: &str = "PathBar";
 /// How many of the folders a typed path could be heading for are listed under it.
 const SUGGESTIONS: usize = 8;
-/// The size of the path bar's text.
-const PATH_TEXT: Pixels = px(12.);
+/// The size of the path bar's text, at the default text size.
+const PATH_TEXT: f32 = 12.;
 /// Characters typed within this gap extend the type-to-find prefix; a longer pause starts a new one.
 const FIND_RESET: Duration = Duration::from_millis(800);
 /// How long the pane waits after a change in its folder for the rest of the
@@ -182,16 +182,19 @@ struct Files {
     cursor: Option<usize>,
     active: bool,
     name_width: Pixels,
+    /// How much bigger than at the default text size the columns are drawn.
+    scale: f32,
     /// The order `entries` are in.
     sort: Sort,
     /// The pane, told when a header is clicked and when a drag out of the window fails.
     pane: WeakEntity<Pane>,
 }
 
-/// The widths of the Size and Modified columns, paddings included.
-const SIZE_WIDTH: Pixels = px(84.);
-const MODIFIED_WIDTH: Pixels = px(124.);
-const ROW_HEIGHT: Pixels = px(22.);
+/// The widths of the Size and Modified columns, paddings included, and the
+/// rows' height, at the default text size.
+const SIZE_WIDTH: f32 = 84.;
+const MODIFIED_WIDTH: f32 = 124.;
+const ROW_HEIGHT: f32 = 22.;
 
 impl TableDelegate for Files {
     fn columns_count(&self, _: &App) -> usize {
@@ -204,8 +207,8 @@ impl TableDelegate for Files {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let edges = |left: f32, right: f32| Edges {
-            left: px(left),
-            right: px(right),
+            left: px(left) * self.scale,
+            right: px(right) * self.scale,
             ..Default::default()
         };
         let column = match col_ix {
@@ -213,11 +216,11 @@ impl TableDelegate for Files {
                 .width(self.name_width)
                 .paddings(edges(14., 8.)),
             1 => Column::new("size", "SIZE")
-                .width(SIZE_WIDTH)
+                .width(px(SIZE_WIDTH) * self.scale)
                 .paddings(edges(0., 8.))
                 .text_right(),
             _ => Column::new("modified", "MODIFIED")
-                .width(MODIFIED_WIDTH)
+                .width(px(MODIFIED_WIDTH) * self.scale)
                 .paddings(edges(6., 14.))
                 .text_right(),
         };
@@ -244,7 +247,7 @@ impl TableDelegate for Files {
         let way = ways[usize::from(self.sort.descending)];
         let arrow = || {
             div()
-                .text_size(px(7.))
+                .text_size(ink::scaled(7.))
                 .child(if self.sort.descending { "▼" } else { "▲" })
         };
         let pane = self.pane.clone();
@@ -259,7 +262,7 @@ impl TableDelegate for Files {
             .w_full()
             .gap_1()
             .when(col_ix > 0, |th| th.justify_end())
-            .text_size(px(10.5))
+            .text_size(ink::scaled(10.5))
             .when(sorted, |th| {
                 th.text_color(rgb(if self.active {
                     ink::BRIGHT
@@ -406,10 +409,10 @@ impl TableDelegate for Files {
                     div()
                         .absolute()
                         .left_0()
-                        .top(px(3.))
-                        .bottom(px(3.))
-                        .w(px(2.))
-                        .rounded(px(1.))
+                        .top(ink::scaled(3.))
+                        .bottom(ink::scaled(3.))
+                        .w(ink::scaled(2.))
+                        .rounded(ink::scaled(1.))
                         .bg(tick),
                 )
             })
@@ -417,9 +420,9 @@ impl TableDelegate for Files {
                 row.child(
                     div()
                         .absolute()
-                        .left(px(6.))
-                        .top(px(9.))
-                        .size(px(4.))
+                        .left(ink::scaled(6.))
+                        .top(ink::scaled(9.))
+                        .size(ink::scaled(4.))
                         .rounded_full()
                         .bg(marked),
                 )
@@ -736,6 +739,7 @@ impl Pane {
             cursor: None,
             active: false,
             name_width: px(360.),
+            scale: 1.,
             sort,
             pane: cx.weak_entity(),
         };
@@ -1871,21 +1875,24 @@ impl Render for Pane {
         };
         let cursor = table.selected_row();
         // Half the window, less the margin and the gap the workspace leaves.
-        let width = window.viewport_size().width / 2. - px(7.);
-        let name_width = (width - SIZE_WIDTH - MODIFIED_WIDTH).max(px(120.));
+        let scaled = |pixels: f32| ink::scaled_px(pixels, window);
+        let scale = window.rem_size() / px(ink::BASE);
+        let width = window.viewport_size().width / 2. - scaled(6.) - px(1.);
+        let name_width = (width - scaled(SIZE_WIDTH) - scaled(MODIFIED_WIDTH)).max(scaled(120.));
         self.table.update(cx, |table, cx| {
             let files = table.delegate_mut();
             files.cursor = cursor;
             files.active = active;
-            if files.name_width != name_width {
+            if files.name_width != name_width || files.scale != scale {
                 files.name_width = name_width;
+                files.scale = scale;
                 table.refresh(cx);
             }
         });
         let theme = cx.theme();
         let mut parts = path_parts(&self.dir);
         // A path too long for the bar loses its outer folders, so the folder shown stays in view.
-        let room = width - px(28.);
+        let room = width - scaled(28.);
         // The bar's text takes the font the window's text style gives it, as measured here.
         let inherited = window.text_style().font();
         let text_width = |text: &str, weight: FontWeight| {
@@ -1903,11 +1910,11 @@ impl Render for Pane {
             let text = SharedString::from(text.to_string());
             window
                 .text_system()
-                .shape_line(text, PATH_TEXT, &[run], None)
+                .shape_line(text, scaled(PATH_TEXT), &[run], None)
                 .width()
         };
         // Each part but the last is followed by a separator and its margins.
-        let separator = text_width(MAIN_SEPARATOR_STR, FontWeight::NORMAL) + px(12.);
+        let separator = text_width(MAIN_SEPARATOR_STR, FontWeight::NORMAL) + scaled(12.);
         let fits = |parts: &[(String, PathBuf)]| {
             let Some(((shown, _), outer)) = parts.split_last() else {
                 return true;
@@ -1981,7 +1988,7 @@ impl Render for Pane {
                 root
             })
             .size_full()
-            .rounded_t(px(6.))
+            .rounded_t(ink::scaled(6.))
             .bg(rgb(if active {
                 ink::PANE
             } else {
@@ -1993,10 +2000,10 @@ impl Render for Pane {
                     .aria_label(self.dir.display().to_string())
                     .test_support()
                     .flex_none()
-                    .h(px(32.))
-                    .px(px(14.))
+                    .h(ink::scaled(32.))
+                    .px(ink::scaled(14.))
                     .overflow_hidden()
-                    .text_size(PATH_TEXT)
+                    .text_size(ink::scaled(PATH_TEXT))
                     .text_color(rgb(ink::QUIET))
                     .map(|bar| match &self.go_to {
                         Some(go_to) => {
@@ -2043,7 +2050,7 @@ impl Render for Pane {
                                             }))
                                             .child(
                                                 div()
-                                                    .mx(px(6.))
+                                                    .mx(ink::scaled(6.))
                                                     .text_color(rgb(ink::SEPARATOR))
                                                     .child(MAIN_SEPARATOR.to_string()),
                                             )
@@ -2068,8 +2075,8 @@ impl Render for Pane {
             .child(
                 div().flex_1().min_h_0().child(
                     DataTable::new(&self.table)
-                        .with_size(gpui_kit::component::Size::Size(ROW_HEIGHT))
-                        .header_row_height(ROW_HEIGHT)
+                        .with_size(gpui_kit::component::Size::Size(scaled(ROW_HEIGHT)))
+                        .header_row_height(scaled(ROW_HEIGHT))
                         .bordered(false)
                         // The cursor row and the pane's tone already show where the focus is.
                         .focus_ring(false),
@@ -2078,22 +2085,24 @@ impl Render for Pane {
             .child(match &self.prompt {
                 Some(prompt) => {
                     let text = prompt_text(prompt);
-                    div().child(
-                        div()
-                            .id("pane-prompt")
-                            .aria_label(text.clone())
-                            .track_focus(&self.prompt_focus)
-                            .key_context(PROMPT)
-                            .h(px(26.))
-                            .px(px(14.))
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .bg(theme.danger.opacity(0.12))
-                            .text_color(theme.danger)
-                            .child(text)
-                            .test_support(),
-                    )
+                    div()
+                        .child(
+                            div()
+                                .id("pane-prompt")
+                                .aria_label(text.clone())
+                                .track_focus(&self.prompt_focus)
+                                .key_context(PROMPT)
+                                .h(ink::scaled(26.))
+                                .px(ink::scaled(14.))
+                                .flex()
+                                .items_center()
+                                .text_size(ink::scaled(12.))
+                                .bg(theme.danger.opacity(0.12))
+                                .text_color(theme.danger)
+                                .child(text)
+                                .test_support(),
+                        )
+                        .into_any_element()
                 }
                 None => match &self.bar {
                     Some((bar, input)) => {
@@ -2115,10 +2124,12 @@ impl Render for Pane {
                             ),
                         };
                         h_flex()
-                            .min_h(px(26.))
-                            .px(px(14.))
+                            .id("pane-bar")
+                            .test_support()
+                            .min_h(ink::scaled(26.))
+                            .px(ink::scaled(14.))
                             .gap_2()
-                            .text_size(px(12.))
+                            .text_size(ink::scaled(12.))
                             .text_color(rgb(ink::FILE))
                             .child(label)
                             .child(name_field(input, message, cx))
@@ -2137,11 +2148,14 @@ impl Render for Pane {
                                         .child(div().ml_2().child("Tab")),
                                 )
                             })
+                            .into_any_element()
                     }
                     None => h_flex()
+                        .id("pane-status")
+                        .test_support()
                         .flex_none()
-                        .h(px(26.))
-                        .px(px(14.))
+                        .h(ink::scaled(26.))
+                        .px(ink::scaled(14.))
                         .gap_3()
                         .overflow_hidden()
                         .font_family(mono)
@@ -2187,7 +2201,8 @@ impl Render for Pane {
                                 .aria_label(position.clone())
                                 .child(position)
                                 .test_support(),
-                        ),
+                        )
+                        .into_any_element(),
                 },
             })
             .children(self.suggestion_list(cx))
@@ -2203,19 +2218,19 @@ impl Pane {
             return None;
         }
         let more = go_to.suggestions.len().saturating_sub(SUGGESTIONS);
-        let row = || h_flex().h(ROW_HEIGHT).px(px(10.));
+        let row = || h_flex().h(ink::scaled(ROW_HEIGHT)).px(ink::scaled(10.));
         Some(
             v_flex()
                 .id("suggestions")
                 .occlude()
                 .absolute()
-                .top(px(32.))
-                .left(px(8.))
-                .right(px(8.))
-                .py(px(4.))
-                .rounded(px(4.))
+                .top(ink::scaled(32.))
+                .left(ink::scaled(8.))
+                .right(ink::scaled(8.))
+                .py(ink::scaled(4.))
+                .rounded(ink::scaled(4.))
                 .bg(cx.theme().muted)
-                .text_size(px(13.))
+                .text_size(ink::scaled(13.))
                 .text_color(rgb(ink::FILE))
                 .children(go_to.suggestions.iter().take(SUGGESTIONS).enumerate().map(
                     |(ix, name)| {
@@ -2434,7 +2449,7 @@ mod tests {
     use core::prelude::v1::test;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
     use spud_core::state::{Start, State};
-    use std::fs;
+    use std::{collections::HashMap, fs};
 
     /// What the UI should call the place deleted items go to here.
     #[cfg(any(windows, target_os = "linux"))]
@@ -2670,6 +2685,7 @@ mod tests {
                 gpui_kit::init(cx);
                 crate::theme::init(cx);
                 Store::init(Some(config.clone()), cx);
+                crate::theme::follow_text_size(cx);
                 crate::settings_screen::bind_keys(cx);
                 bind_keys(cx);
                 crate::workspace::bind_keys(cx);
@@ -3159,6 +3175,38 @@ mod tests {
                     .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
                     .collect()
             })
+        }
+
+        /// Every element with an id drawn in the window, by its id path, and
+        /// where it's drawn. The paths read like `pane-note` or
+        /// `settings/setting#0`, with the pane's view as `@7` where it matters.
+        fn drawn(&mut self) -> HashMap<String, Bounds<Pixels>> {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .elements()
+                        .iter()
+                        .map(|e| {
+                            let path: Vec<String> = e
+                                .path()
+                                .iter()
+                                .map(|id| match id {
+                                    ElementId::Name(name) => name.to_string(),
+                                    ElementId::NamedInteger(name, ix) => format!("{name}#{ix}"),
+                                    ElementId::Integer(ix) => ix.to_string(),
+                                    ElementId::View(view) => format!("@{}", view.as_u64()),
+                                    other => format!("{other:?}"),
+                                })
+                                // The window's frame, around everything.
+                                .skip_while(|id| id != "root")
+                                .skip(1)
+                                .collect();
+                            (path.join("/"), e.bounds())
+                        })
+                        .collect()
+                })
+                .unwrap()
         }
 
         /// The right pane's item names in the order it lists them.
@@ -4124,12 +4172,33 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_long_path_keeps_the_folder_shown_in_the_path_bar(cx: &mut TestAppContext) {
-        let root = sample_dir("long-path");
-        let deep = root
-            .join("a-folder-with-a-rather-long-name-here")
-            .join("WWWWWWWWWWWWWWWWWWWWWWWWWWW");
+        let deep = [
+            "a-folder-with-a-rather-long-name-here",
+            "WWWWWWWWWWWWWWWWWWWWWWWWWWW",
+        ];
+        long_path_fits(cx, "long-path", deep, "");
+    }
+
+    #[gpui_kit::test]
+    fn a_long_path_keeps_the_folder_shown_at_a_bigger_text_size(cx: &mut TestAppContext) {
+        // Measured at the default size, both would fit; drawn at 20, only the last one does.
+        let deep = ["x".repeat(20), "y".repeat(20)];
+        long_path_fits(cx, "long-path-big", deep, "[look]\ntext_size = 20\n");
+    }
+
+    /// Opens a pane on `deep`, two folders down a sample folder, with the
+    /// settings file holding `settings`, and checks that the folder shown
+    /// fits in the path bar.
+    fn long_path_fits(
+        cx: &mut TestAppContext,
+        name: &str,
+        deep: [impl AsRef<Path>; 2],
+        settings: &str,
+    ) {
+        let root = sample_dir(name);
+        let deep = root.join(&deep[0]).join(&deep[1]);
         fs::create_dir_all(&deep).unwrap();
-        let mut ui = Ui::open_in(cx, deep);
+        let mut ui = Ui::open_in_set(cx, deep, settings);
         let bar = ui.left_bounds("pane-path").unwrap();
         let parts = (0usize..)
             .take_while(|&ix| ui.left_bounds(("path-part", ix)).is_some())
@@ -5563,5 +5632,179 @@ mod tests {
             .cx
             .read(|cx| crate::settings::start(&[], &dir, Some(&state), cx));
         assert_eq!(start.focused, 1);
+    }
+
+    #[gpui_kit::test]
+    fn the_zoom_keys_step_the_text_size_and_the_zero_key_puts_it_back(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-keys");
+        ui.press("secondary-= secondary-+");
+        assert!(
+            ui.settings_file().contains("[look]\ntext_size = 15\n"),
+            "{}",
+            ui.settings_file()
+        );
+        ui.press("secondary-- secondary-- secondary-- secondary--");
+        assert!(ui.settings_file().contains("text_size = 11\n"));
+        ui.press("secondary-0");
+        assert!(!ui.settings_file().contains("text_size"));
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_screen_steps_the_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-screen");
+        ui.press("secondary-,").type_text("text size");
+        assert_eq!(ui.settings_rows(), ["Text size: 13"]);
+        ui.press("down right right");
+        assert_eq!(ui.settings_rows(), ["Text size: 15"]);
+        ui.press("secondary-0");
+        assert_eq!(
+            ui.settings_rows(),
+            ["Text size: 13"],
+            "the keys work here too"
+        );
+    }
+
+    /// The elements drawn now whose height doesn't grow by 20/13 when the
+    /// text size goes from 13 to 20 with the zoom keys, with their heights.
+    fn unscaled(ui: &mut Ui) -> Vec<String> {
+        let before = ui.press("secondary-0").drawn();
+        ui.press(
+            "secondary-= secondary-= secondary-= secondary-= secondary-= secondary-= secondary-=",
+        );
+        assert!(ui.settings_file().contains("text_size = 20"));
+        let after = ui.drawn();
+        assert!(
+            after.len() >= before.len() * 3 / 4,
+            "{} drawn of {}",
+            after.len(),
+            before.len()
+        );
+        let mut unscaled: Vec<String> = before
+            .iter()
+            // The title bar stays the height of the window's own buttons, and what fills the
+            // window's height (the lists, the viewer) is as tall as the window, not the text.
+            .filter(|(path, b)| {
+                b.size.height > px(0.) && b.size.height < px(120.) && !path.contains("title-bar")
+            })
+            .filter_map(|(path, b)| {
+                let a = after.get(path)?;
+                let wanted = b.size.height * (20. / 13.);
+                let tail = path.rsplit('/').take(3).collect::<Vec<_>>();
+                // Layout snaps to whole pixels, so a row far down can be a pixel and a bit off.
+                ((a.size.height - wanted).abs() > px(2.)).then(|| {
+                    format!(
+                        "{}: {} -> {}",
+                        tail.join(" < "),
+                        b.size.height,
+                        a.size.height
+                    )
+                })
+            })
+            .collect();
+        unscaled.sort();
+        unscaled
+    }
+
+    #[gpui_kit::test]
+    fn the_panes_grow_with_the_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-panes");
+        ui.press("down insert");
+        ui.pane
+            .update(ui.cx, |pane, cx| pane.set_note("a note".into(), cx));
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new());
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_screen_grows_with_the_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-settings");
+        ui.press("secondary-, down");
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new());
+        ui.type_text("o");
+        assert!(
+            ui.drawn()
+                .keys()
+                .any(|path| path.contains("settings-heading"))
+        );
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new(), "searching");
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_grows_with_the_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-palette");
+        ui.press("secondary-shift-p");
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new());
+    }
+
+    #[gpui_kit::test]
+    fn the_viewer_grows_with_the_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-viewer");
+        fs::write(ui.dir.join("a.txt"), "one\ntwo\n").unwrap();
+        ui.press("down space");
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new());
+    }
+
+    #[gpui_kit::test]
+    fn the_jobs_drawer_grows_with_the_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-jobs");
+        fs::write(ui.other.join("a.txt"), "x").unwrap();
+        ui.press("down alt-c enter").press("secondary-j");
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new());
+    }
+
+    #[gpui_kit::test]
+    fn the_bars_and_fields_grow_with_the_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-bars");
+        ui.press("down f2");
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new(), "rename");
+        ui.press("escape alt-c");
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new(), "copy bar");
+        ui.press("escape secondary-l").type_text("d");
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new(), "path field");
+        ui.press("escape shift-delete");
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new(), "prompt");
+    }
+
+    #[gpui_kit::test]
+    fn a_window_opens_at_the_text_size_the_settings_say(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in_set(cx, sample_dir("zoom-start"), "[look]\ntext_size = 20\n");
+        let bar = ui.left_bounds("pane-path").unwrap();
+        assert!(
+            (bar.size.height - px(32. * 20. / 13.)).abs() < px(1.),
+            "{bar:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_columns_widen_with_the_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-columns");
+        let before = ui.left_bounds(("sort-by", 1usize)).unwrap().size.width;
+        ui.press(
+            "secondary-= secondary-= secondary-= secondary-= secondary-= secondary-= secondary-=",
+        );
+        let after = ui.left_bounds(("sort-by", 1usize)).unwrap().size.width;
+        assert!(
+            (after - before * (20. / 13.)).abs() < px(2.),
+            "{before} -> {after}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_steps_the_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-palette-commands");
+        ui.press("secondary-shift-p")
+            .type_text("bigger text")
+            .press("enter");
+        assert!(ui.settings_file().contains("text_size = 14\n"));
+        ui.press("secondary-shift-p")
+            .type_text("smaller text")
+            .press("enter")
+            .press("secondary-shift-p")
+            .type_text("smaller text")
+            .press("enter");
+        assert!(ui.settings_file().contains("text_size = 12\n"));
+        ui.press("secondary-shift-p")
+            .type_text("default text size")
+            .press("enter");
+        assert!(!ui.settings_file().contains("text_size"));
     }
 }

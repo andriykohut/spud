@@ -598,18 +598,26 @@ impl Render for Workspace {
                 )
             })
             .map(|this| match (&self.settings, &self.viewer) {
-                (Some((screen, _)), _) => {
-                    this.child(div().flex_1().min_h_0().px(px(6.)).child(screen.clone()))
-                }
-                (None, Some((viewer, _))) => {
-                    this.child(div().flex_1().min_h_0().px(px(6.)).child(viewer.clone()))
-                }
+                (Some((screen, _)), _) => this.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .px(ink::scaled(6.))
+                        .child(screen.clone()),
+                ),
+                (None, Some((viewer, _))) => this.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .px(ink::scaled(6.))
+                        .child(viewer.clone()),
+                ),
                 (None, None) => this
                     .child(
                         h_flex()
                             .flex_1()
                             .min_h_0()
-                            .px(px(6.))
+                            .px(ink::scaled(6.))
                             .gap(px(1.))
                             .child(
                                 div()

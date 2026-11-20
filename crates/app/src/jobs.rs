@@ -217,8 +217,8 @@ impl Jobs {
             window.highest_precedence_binding_for_action_in(action, self.hints_at.as_ref()?)?;
         let key = Kbd::format(binding.keystrokes().first()?.as_keystroke());
         let cap = div()
-            .px(px(5.))
-            .rounded(px(3.))
+            .px(ink::scaled(5.))
+            .rounded(ink::scaled(3.))
             .bg(cx.theme().muted)
             .text_color(rgb(ink::FOLDER_INACTIVE))
             .child(key.clone());
@@ -723,8 +723,8 @@ impl Jobs {
                 "" => format!("{verb} {what}: {status}"),
                 to => format!("{verb} {what} to {to}: {status}"),
             })
-            .h(px(CONFLICT_ROW))
-            .px(px(14.))
+            .h(ink::scaled(CONFLICT_ROW))
+            .px(ink::scaled(14.))
             .gap_3()
             .when(
                 focused && ix == self.selected && self.conflict.is_none(),
@@ -732,7 +732,7 @@ impl Jobs {
             )
             .child(
                 div()
-                    .w(px(36.))
+                    .w(ink::scaled(36.))
                     .text_color(theme.muted_foreground)
                     .child(verb),
             )
@@ -744,7 +744,7 @@ impl Jobs {
                     .whitespace_nowrap()
                     .child(
                         div()
-                            .max_w(px(260.))
+                            .max_w(ink::scaled(260.))
                             .overflow_hidden()
                             .text_ellipsis()
                             .child(what),
@@ -764,14 +764,14 @@ impl Jobs {
             )
             .child(
                 div()
-                    .w(px(120.))
-                    .h(px(2.))
+                    .w(ink::scaled(120.))
+                    .h(ink::scaled(2.))
                     .bg(rgb(ink::CURSOR))
                     .child(div().h_full().bg(fill).w(relative(fraction))),
             )
             .child(
                 div()
-                    .w(px(240.))
+                    .w(ink::scaled(240.))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -802,8 +802,8 @@ impl Jobs {
             .child(row)
             .when(ix == self.selected && conflicts > 0, |this| {
                 let header = h_flex()
-                    .pl(px(CONFLICT_INDENT))
-                    .pr(px(14.))
+                    .pl(ink::scaled(CONFLICT_INDENT))
+                    .pr(ink::scaled(14.))
                     .gap_3()
                     .font_family(mono)
                     .text_size(theme.mono_font_size)
@@ -811,13 +811,13 @@ impl Jobs {
                     .child(div().flex_1().child(
                         "o overwrite · u overwrite older · k keep both · s skip · Shift+key: all",
                     ))
-                    .child(div().w(px(CONFLICT_SIDE)).child("new"))
-                    .child(div().w(px(CONFLICT_SIDE)).child("existing"));
+                    .child(div().w(ink::scaled(CONFLICT_SIDE)).child("new"))
+                    .child(div().w(ink::scaled(CONFLICT_SIDE)).child("existing"));
                 let shown = conflicts.min(CONFLICT_ROWS) as f32;
                 this.child(header).child(
                     uniform_list("conflicts", conflicts, cx.processor(Self::conflict_rows))
                         .track_scroll(&self.conflict_scroll)
-                        .h(px(CONFLICT_ROW * shown)),
+                        .h(ink::scaled(CONFLICT_ROW * shown)),
                 )
             })
     }
@@ -848,12 +848,12 @@ impl Jobs {
                 let (new, existing) = (describe(&c.new), describe(&c.existing));
                 let side = |(size, date): (String, String)| {
                     h_flex()
-                        .w(px(CONFLICT_SIDE))
+                        .w(ink::scaled(CONFLICT_SIDE))
                         .gap_2()
                         .font_family(theme.mono_font_family.clone())
                         .text_size(theme.mono_font_size)
                         .text_color(theme.muted_foreground)
-                        .child(div().w(px(64.)).flex().justify_end().child(size))
+                        .child(div().w(ink::scaled(64.)).flex().justify_end().child(size))
                         .child(date)
                 };
                 let no_bin = c
@@ -872,9 +872,9 @@ impl Jobs {
                             .map_or(String::new(), |tag| format!(" ({tag})"))
                     ))
                     .w_full()
-                    .h(px(CONFLICT_ROW))
-                    .pl(px(CONFLICT_INDENT))
-                    .pr(px(14.))
+                    .h(ink::scaled(CONFLICT_ROW))
+                    .pl(ink::scaled(CONFLICT_INDENT))
+                    .pr(ink::scaled(14.))
                     .gap_3()
                     .text_color(rgb(ink::FILE))
                     .when(focused && self.conflict == Some(i), |row| {
@@ -1173,8 +1173,8 @@ impl Render for Jobs {
                 .child(self.summary())
                 .children(self.fraction().map(|fraction| {
                     div()
-                        .w(px(140.))
-                        .h(px(2.))
+                        .w(ink::scaled(140.))
+                        .h(ink::scaled(2.))
                         .bg(rgb(ink::CURSOR))
                         .child(div().h_full().bg(theme.blue).w(relative(fraction)))
                 }))
@@ -1191,16 +1191,18 @@ impl Render for Jobs {
                     h_flex()
                         .id(("hint", ix))
                         .aria_label(format!("{word} {key}"))
-                        .gap(px(5.))
+                        .gap(ink::scaled(5.))
                         .child(cap)
                         .child(word)
                         .test_support(),
                 )
             });
         let footer = h_flex()
+            .id("jobs-footer")
+            .test_support()
             .flex_none()
-            .h(px(30.))
-            .px(px(20.))
+            .h(ink::scaled(30.))
+            .px(ink::scaled(20.))
             .gap_3()
             .font_family(theme.mono_font_family.clone())
             .text_size(theme.mono_font_size)
@@ -1249,7 +1251,7 @@ impl Render for Jobs {
                         .when(rows.is_empty(), |this| {
                             this.child(
                                 div()
-                                    .px(px(14.))
+                                    .px(ink::scaled(14.))
                                     .py_1()
                                     .text_color(theme.muted_foreground)
                                     .child("No jobs"),

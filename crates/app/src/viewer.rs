@@ -404,7 +404,7 @@ impl Render for Viewer {
                         .gap_4()
                         .child(
                             div()
-                                .w(px(96.))
+                                .w(ink::scaled(96.))
                                 .text_color(theme.muted_foreground)
                                 .child(*key),
                         )
@@ -444,15 +444,17 @@ impl Render for Viewer {
             .on_action(cx.listener(|this, _: &Top, w, cx| this.scroll(Scroll::Top, w, cx)))
             .on_action(cx.listener(|this, _: &Bottom, w, cx| this.scroll(Scroll::Bottom, w, cx)))
             .size_full()
-            .rounded_t(px(6.))
+            .rounded_t(ink::scaled(6.))
             .bg(rgb(ink::PANE))
             .child(
                 h_flex()
+                    .id("viewer-bar")
+                    .test_support()
                     .flex_none()
-                    .h(px(32.))
-                    .px(px(14.))
+                    .h(ink::scaled(32.))
+                    .px(ink::scaled(14.))
                     .gap_4()
-                    .text_size(px(12.))
+                    .text_size(ink::scaled(12.))
                     .child(
                         div()
                             .id("viewer-title")
