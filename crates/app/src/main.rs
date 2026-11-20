@@ -12,6 +12,7 @@ macro_rules! secondary {
 
 mod clipboard;
 mod jobs;
+mod keys;
 mod palette;
 mod pane;
 mod settings;
@@ -50,6 +51,8 @@ fn main() {
             jobs::bind_keys(cx);
             viewer::bind_keys(cx);
             settings_screen::bind_keys(cx);
+            // After every default key, which the settings file's keys build on.
+            keys::follow(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

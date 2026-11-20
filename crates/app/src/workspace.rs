@@ -56,13 +56,6 @@ pub(crate) const COPY_PATHS: &str = if cfg!(target_os = "macos") {
 /// How often, at most, what spud remembers is written while things change.
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 
-/// How notes name the paste key.
-const PASTE: &str = if cfg!(target_os = "macos") {
-    "⌘V"
-} else {
-    "Ctrl+V"
-};
-
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", SwitchPane, Some(CONTEXT)),
@@ -359,7 +352,10 @@ impl Workspace {
         });
         let note = match &put {
             Err(e) => format!("Couldn't use the clipboard: {e}"),
-            Ok(_) if cut => format!("Cut {what} · {PASTE} in another folder moves {them}"),
+            Ok(_) if cut => match crate::keys::shown(&PasteFiles, cx) {
+                Some(paste) => format!("Cut {what} · {paste} in another folder moves {them}"),
+                None => format!("Cut {what}"),
+            },
             Ok(_) => format!("Copied {what}"),
         };
         self.set_put(put.ok(), cx);

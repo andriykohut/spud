@@ -15,7 +15,9 @@ use gpui_kit::*;
 use notify::{RecursiveMode, Watcher as _};
 use spud_core::{
     Sort,
-    settings::{self as core, DEFAULT_SORT, FOLDERS_ON_TOP, REOPEN, Setting, Settings, Value},
+    settings::{
+        self as core, DEFAULT_SORT, FOLDERS_ON_TOP, KEYS, Problem, REOPEN, Setting, Settings, Value,
+    },
     state::{self, Start, State},
 };
 
@@ -104,7 +106,18 @@ impl Store {
             }
         };
         match Settings::load(&text, &self.settings) {
-            Ok((settings, problems)) => {
+            Ok((settings, mut problems)) => {
+                for unknown in settings
+                    .keys()
+                    .iter()
+                    .filter(|k| crate::keys::command(&k.command).is_none())
+                {
+                    problems.push(Problem {
+                        line: unknown.line,
+                        message: format!("`{KEYS}.{}` isn't a command", unknown.command),
+                    });
+                }
+                problems.sort_by_key(|p| p.line);
                 self.settings = settings;
                 self.problems = problems.iter().map(|p| format!("{FILE} {p}")).collect();
                 self.broken = None;

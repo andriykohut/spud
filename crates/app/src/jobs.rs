@@ -58,12 +58,6 @@ pub(crate) const CONTEXT: &str = "Jobs";
 const QUIT: &str = "QuitPrompt";
 /// How often running jobs' progress is read for the strip and the drawer.
 const TICK: Duration = Duration::from_millis(250);
-/// How notes name the undo key.
-const UNDO: &str = if cfg!(target_os = "macos") {
-    "⌘Z"
-} else {
-    "Ctrl+Z"
-};
 /// Readings kept for the speed, so it averages over the last three seconds.
 const SAMPLES: usize = 12;
 /// Height of a job's row and of a row in its conflict list, and how many
@@ -481,11 +475,10 @@ impl Jobs {
             let (_, what, _) = job.parts();
             let to = job.dests.first().and_then(|d| d.parent());
             let to = to.map(folder_name).unwrap_or_default();
-            let undo = if undoable {
-                format!(" \u{b7} {UNDO} undoes")
-            } else {
-                String::new()
-            };
+            let key = undoable
+                .then(|| crate::keys::shown(&workspace::Undo, cx))
+                .flatten();
+            let undo = key.map_or_else(String::new, |key| format!(" \u{b7} {key} undoes"));
             message = Some(format!("Copied {what} to {to}{undo}"));
         }
         cx.emit(JobDone {

@@ -229,14 +229,37 @@ impl fmt::Display for Problem {
     }
 }
 
+/// The table of the settings file that gives commands their own keys.
+pub const KEYS: &str = "keys";
+
+/// The keys the settings file gives a command, which replace its default ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandKeys {
+    /// The command's name, as in `rename = "F2"`; whether spud has such a
+    /// command is for the app to say.
+    pub command: String,
+    /// In GPUI's spelling (see [`crate::keys::gpui`]); none for a command
+    /// given no key.
+    pub keys: Vec<String>,
+    /// Where it's given, counted from 1.
+    pub line: usize,
+}
+
 /// The value of every setting.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
     /// The values that differ from their defaults, by [`Setting::name`].
     values: HashMap<String, Value>,
+    /// The commands given their own keys, in the file's order.
+    keys: Vec<CommandKeys>,
 }
 
 impl Settings {
+    /// The commands the file gives their own keys, in the file's order.
+    pub fn keys(&self) -> &[CommandKeys] {
+        &self.keys
+    }
+
     pub fn get(&self, setting: &Setting) -> Value {
         self.values
             .get(&setting.name())
@@ -296,6 +319,29 @@ impl Settings {
                 });
                 continue;
             };
+            if table_name == KEYS {
+                for (command, item) in table.iter() {
+                    let line = line(
+                        table
+                            .key(command)
+                            .and_then(|k| k.span())
+                            .or_else(|| item.span()),
+                    );
+                    match read_keys(command, item) {
+                        Ok(keys) => settings.keys.push(CommandKeys {
+                            command: command.into(),
+                            keys,
+                            line,
+                        }),
+                        Err(message) => {
+                            problems.push(Problem { line, message });
+                            let kept = previous.keys.iter().find(|k| k.command == command);
+                            settings.keys.extend(kept.cloned());
+                        }
+                    }
+                }
+                continue;
+            }
             for (key, item) in table.iter() {
                 let line = line(
                     table
@@ -324,6 +370,27 @@ impl Settings {
         }
         Ok((settings, problems))
     }
+}
+
+/// The keys `item` gives `command` in the settings file, in GPUI's spelling.
+fn read_keys(command: &str, item: &Item) -> Result<Vec<String>, String> {
+    let not_keys = || {
+        format!(
+            "`{KEYS}.{command}` is a key or a list of keys, such as \"F2\" or [\"F2\", \"Ctrl+R\"]"
+        )
+    };
+    let written: Vec<&str> = match (item.as_str(), item.as_array()) {
+        (Some(key), _) => vec![key],
+        (_, Some(keys)) => keys
+            .iter()
+            .map(|key| key.as_str().ok_or_else(not_keys))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(not_keys()),
+    };
+    written
+        .into_iter()
+        .map(|key| crate::keys::gpui(key).map_err(|why| format!("`{KEYS}.{command}`: {why}")))
+        .collect()
 }
 
 /// The first line of a settings file spud creates.
@@ -443,6 +510,89 @@ mod tests {
         assert!(settings.switch(&FOLDERS_ON_TOP));
         assert_eq!(settings.choice(&DEFAULT_SORT), "name");
         assert_eq!(settings.number(&TEXT_SIZE), 13);
+    }
+
+    #[test]
+    fn a_file_gives_commands_their_own_keys() {
+        let text =
+            "[keys]\nrename = \"Ctrl+R\"\ndelete = [\"Delete\", \"Mod+D\"]\nquick_preview = []\n";
+        let (settings, problems) = load(text);
+
+        assert_eq!(problems, []);
+        let command = |command: &str, keys: &[&str], line| CommandKeys {
+            command: command.into(),
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            line,
+        };
+        let mod_d = if cfg!(target_os = "macos") {
+            "cmd-d"
+        } else {
+            "ctrl-d"
+        };
+        assert_eq!(
+            settings.keys(),
+            [
+                command("rename", &["ctrl-r"], 2),
+                command("delete", &["delete", mod_d], 3),
+                command("quick_preview", &[], 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_that_cant_be_read_keeps_the_last_good_ones() {
+        let (previous, _) = load("[keys]\nrename = \"Ctrl+R\"\n");
+        let text = "# mine\n[keys]\nrename = [\"F2\", \"Ctrl+Foo\"]\n";
+
+        let (settings, problems) = Settings::load(text, &previous).unwrap();
+
+        assert_eq!(settings.keys()[0].keys, ["ctrl-r"]);
+        assert_eq!(
+            problems,
+            [Problem {
+                line: 3,
+                message: "`keys.rename`: \"Ctrl+Foo\": Foo isn't a key".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_command_newly_given_a_bad_key_keeps_its_defaults() {
+        let (settings, problems) = load("[keys]\nrename = \"Hyper+R\"\n");
+
+        assert_eq!(settings.keys(), []);
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn keys_are_text() {
+        let wanted =
+            "`keys.rename` is a key or a list of keys, such as \"F2\" or [\"F2\", \"Ctrl+R\"]";
+        for text in ["[keys]\nrename = 5\n", "[keys]\nrename = [\"F2\", 5]\n"] {
+            let (settings, problems) = load(text);
+
+            assert_eq!(settings.keys(), [], "{text}");
+            assert_eq!(
+                problems,
+                [Problem {
+                    line: 2,
+                    message: wanted.into()
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn writing_a_setting_keeps_the_keys() {
+        let text = "[keys]\nrename = \"Ctrl+R\"\n";
+
+        let written = write(text, &SHOW_HIDDEN, Value::Switch(true)).unwrap();
+
+        assert!(
+            written.contains("[keys]\nrename = \"Ctrl+R\"\n"),
+            "{written}"
+        );
+        assert_eq!(load(&written).0.keys().len(), 1);
     }
 
     #[test]

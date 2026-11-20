@@ -2925,6 +2925,7 @@ mod tests {
                 crate::workspace::bind_keys(cx);
                 crate::jobs::bind_keys(cx);
                 crate::viewer::bind_keys(cx);
+                crate::keys::follow(cx);
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
@@ -3547,6 +3548,11 @@ mod tests {
         /// Writes the settings file by hand, as an editor would.
         fn edit_settings(&self, text: &str) {
             fs::write(self.config.join("settings.toml"), text).unwrap();
+        }
+
+        /// How many commands the settings give their own keys.
+        fn own_keys(&mut self) -> usize {
+            self.cx.update(|cx| Store::get(cx).keys().len())
         }
 
         /// Clicks the left pane's header of column `col`: 0 Name, 1 Size, 2 Modified.
@@ -6546,5 +6552,196 @@ mod tests {
         let at = ui.below_rows();
         ui.drop_files(&files, at);
         assert!(ui.exists("x.txt"));
+    }
+    /// The left pane on a fresh sample folder, with `keys` as the settings file's [keys] table.
+    fn with_keys<'a>(cx: &'a mut TestAppContext, name: &str, keys: &str) -> Ui<'a> {
+        Ui::open_in_set(cx, sample_dir(name), &format!("[keys]\n{keys}\n"))
+    }
+
+    #[gpui_kit::test]
+    fn a_key_from_the_settings_file_runs_its_command(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-own", r#"rename = "F6""#);
+        let targets = ui.press("down f6").type_text("z").press("enter").targets();
+        assert_eq!(targets, ["z.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_command_given_keys_loses_its_default_ones(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-replace", r#"rename = "F6""#);
+        // With no name field open, typing finds an item.
+        let targets = ui.press("down f2").type_text("e").targets();
+        assert_eq!(targets, ["e.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn listing_the_default_key_keeps_it(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-both", r#"rename = ["F2", "F6"]"#);
+        let targets = ui.press("down f2").type_text("y").press("enter").targets();
+        assert_eq!(targets, ["y.txt"]);
+        let targets = ui.press("f6").type_text("z").press("enter").targets();
+        assert_eq!(targets, ["z.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn an_empty_list_leaves_a_command_without_a_key(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-none", "rename = []");
+        let targets = ui.press("down f2").type_text("e").targets();
+        assert_eq!(targets, ["e.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_key_another_command_had_moves_to_this_one(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-taken", r#"rename = "Alt+C""#);
+        let targets = ui
+            .press("down alt-c")
+            .type_text("z")
+            .press("enter")
+            .targets();
+        assert_eq!(targets, ["z.txt"]);
+        assert!(!ui.other.join("a.txt").exists(), "nothing copied");
+        ui.press("secondary-shift-p")
+            .type_text("copy to the other pane");
+        assert_eq!(ui.command(0).unwrap(), "Copy to the other pane ");
+    }
+
+    #[gpui_kit::test]
+    fn mod_is_cmd_on_a_mac_and_ctrl_elsewhere(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-mod", r#"new_folder = "Mod+Shift+K""#);
+        ui.press("secondary-shift-k")
+            .type_text("made")
+            .press("enter");
+        assert!(ui.exists("made"));
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_shows_a_commands_first_own_key(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-palette", r#"rename = ["F6", "F7"]"#);
+        ui.press("secondary-shift-p").type_text("rename");
+        assert_eq!(ui.command(0).unwrap(), "Rename F6");
+    }
+
+    #[gpui_kit::test]
+    fn the_footer_shows_a_commands_own_key(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-footer", r#"copy_to_the_other_pane = "F5""#);
+        assert_eq!(ui.left(("hint", 1usize)), "copy F5");
+    }
+
+    #[gpui_kit::test]
+    fn a_command_spud_doesnt_have_is_a_problem(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-unknown", r#"renam = "F6""#);
+        assert_eq!(
+            ui.note(),
+            "settings.toml line 2: `keys.renam` isn't a command"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn keys_follow_a_hand_edit(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "keys-edit");
+        ui.edit_settings("[keys]\nrename = \"F6\"\n");
+        assert!(ui.until(|ui| ui.own_keys() == 1));
+        let targets = ui.press("down f6").type_text("z").press("enter").targets();
+        assert_eq!(targets, ["z.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn taking_a_line_out_brings_the_default_back(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-back", r#"rename = "F6""#);
+        ui.edit_settings("");
+        assert!(ui.until(|ui| ui.own_keys() == 0));
+        let targets = ui.press("down f2").type_text("z").press("enter").targets();
+        assert_eq!(targets, ["z.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_plain_key_still_types_in_a_name_field(cx: &mut TestAppContext) {
+        // Text fields bind A with a modifier, not on its own.
+        let mut ui = with_keys(cx, "keys-typing", r#"mark_all = "A""#);
+        let targets = ui
+            .press("down f2")
+            .type_text("data")
+            .press("enter")
+            .targets();
+        assert_eq!(targets, ["data.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_plain_key_still_types_in_the_palette(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-palette-typing", r#"show_jobs = "J""#);
+        ui.press("secondary-shift-p").type_text("jobs");
+        assert!(ui.command(0).is_some());
+        assert!(!ui.shows("jobs-drawer"));
+    }
+
+    #[gpui_kit::test]
+    fn a_text_fields_own_keys_stay_its_own(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-field-own", r#"invert_marks = "Mod+A""#);
+        ui.press("down f2 secondary-a")
+            .type_text("whole")
+            .press("enter");
+        assert!(ui.exists("whole"), "Mod+A selected the whole name");
+        ui.press("insert secondary-a");
+        assert_eq!(
+            ui.targets().len(),
+            ui.listed().len() - 1,
+            "and inverts marks in the list"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn jobs_drawer_commands_take_keys_too(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in_set(cx, sample_dir("keys-jobs"), "[keys]\nskip = \"X\"\n");
+        fs::write(ui.other.join("a.txt"), "old file").unwrap();
+        ui.press("down alt-c enter").press("secondary-j x");
+        assert_eq!(ui.other_says("a.txt"), "old file");
+        assert!(!ui.shows("jobs-strip"));
+    }
+
+    #[gpui_kit::test]
+    fn commands_that_work_everywhere_take_keys_too(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-global", r#"bigger_text = "F7""#);
+        ui.press("secondary-j f7");
+        assert!(
+            ui.settings_file().contains("text_size = 14\n"),
+            "{}",
+            ui.settings_file()
+        );
+        assert!(
+            ui.settings_file().contains("bigger_text = \"F7\""),
+            "the keys stay"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_undo_note_names_the_undo_key(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-undo-note", r#"undo = "F9""#);
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.below_rows();
+        ui.drop_files(&files, at);
+        assert!(ui.note().ends_with("\u{b7} F9 undoes"), "{}", ui.note());
+    }
+
+    #[gpui_kit::test]
+    fn without_an_undo_key_the_note_doesnt_name_one(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-undo-none", "undo = []");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.below_rows();
+        ui.drop_files(&files, at);
+        let folder = ui.dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(ui.note(), format!("Copied x.txt to {folder}"));
+    }
+
+    #[gpui_kit::test]
+    fn the_cut_note_names_the_paste_key(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-paste-note", r#"paste = "F10""#);
+        ui.press("down secondary-x");
+        assert_eq!(ui.note(), "Cut a.txt \u{b7} F10 in another folder moves it");
+    }
+
+    #[gpui_kit::test]
+    fn a_key_taken_from_paste_leaves_the_cut_note_without_it(cx: &mut TestAppContext) {
+        let mut ui = with_keys(cx, "keys-taken-note", r#"rename = "Mod+V""#);
+        ui.press("down secondary-x");
+        assert_eq!(ui.note(), "Cut a.txt");
     }
 }
