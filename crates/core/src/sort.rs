@@ -15,21 +15,76 @@ pub enum SortBy {
     Modified,
 }
 
-/// A listing's order: the column and which way round.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The names of the six orders, as the settings and state files write them:
+/// each column the way round it starts, then reversed.
+pub const NAMES: [&str; 6] = [
+    "name",
+    "name-reversed",
+    "size",
+    "size-reversed",
+    "modified",
+    "modified-reversed",
+];
+
+/// A listing's order: the column, which way round, and whether folders
+/// come before the files. The default is names A→Z, folders first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sort {
     pub by: SortBy,
     /// Z→A, largest first or newest first.
     pub descending: bool,
+    pub folders_first: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Self::by(SortBy::Name)
+    }
 }
 
 impl Sort {
+    /// The order's name in [`NAMES`].
+    pub fn name(self) -> &'static str {
+        let column = match self.by {
+            SortBy::Name => 0,
+            SortBy::Size => 2,
+            SortBy::Modified => 4,
+        };
+        let reversed = self.descending != Self::by(self.by).descending;
+        NAMES[column + usize::from(reversed)]
+    }
+
+    /// The order named `name` in [`NAMES`], folders first; `None` for any other name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let (column, reversed) = match name.strip_suffix("-reversed") {
+            Some(column) => (column, true),
+            None => (name, false),
+        };
+        let by = match column {
+            "name" => SortBy::Name,
+            "size" => SortBy::Size,
+            "modified" => SortBy::Modified,
+            _ => return None,
+        };
+        let sort = Self::by(by);
+        Some(if reversed { sort.reversed() } else { sort })
+    }
+
+    /// The same order with folders first, or sorted in among the files.
+    pub fn with_folders_first(self, folders_first: bool) -> Self {
+        Self {
+            folders_first,
+            ..self
+        }
+    }
+
     /// Sorting by `by` the way round it starts: names A→Z, sizes largest
     /// first, dates newest first.
     pub fn by(by: SortBy) -> Self {
         Self {
             by,
             descending: by != SortBy::Name,
+            folders_first: true,
         }
     }
 
@@ -52,7 +107,8 @@ impl Sort {
     }
 
     /// Puts `entries` in this order. Items with the same size or date go by
-    /// name A→Z either way round; an item with no date counts as the oldest.
+    /// name A→Z either way round; an item with no date counts as the oldest,
+    /// and a folder counts as empty.
     pub fn apply(self, entries: &mut [Entry]) {
         entries.sort_by(|a, b| self.compare(a, b));
     }
@@ -61,15 +117,21 @@ impl Sort {
         // Names that natural order can't tell apart, such as `a` and `A`, fall back to plain
         // character order so that the listing doesn't depend on the order the OS gave.
         let by_name = || natural(&a.lower, &b.lower).then_with(|| a.name.cmp(&b.name));
+        // Folders show no size, so they count as empty: among themselves they keep to name
+        // order, A→Z either way round.
+        let size = |e: &Entry| if e.is_dir { 0 } else { e.size };
         let key = match self.by {
             SortBy::Name => by_name(),
-            // Folders show no size, so they keep to name order, A→Z either way round.
-            SortBy::Size if a.is_dir && b.is_dir => return by_name(),
-            SortBy::Size => a.size.cmp(&b.size),
+            SortBy::Size => size(a).cmp(&size(b)),
             SortBy::Modified => a.modified.cmp(&b.modified),
         };
         let key = if self.descending { key.reverse() } else { key };
-        b.is_dir.cmp(&a.is_dir).then(key).then_with(by_name)
+        let folders = if self.folders_first {
+            b.is_dir.cmp(&a.is_dir)
+        } else {
+            Ordering::Equal
+        };
+        folders.then(key).then_with(by_name)
     }
 }
 
@@ -302,5 +364,78 @@ mod tests {
         assert!(Sort::by(SortBy::Size).descending);
         assert!(Sort::by(SortBy::Modified).descending);
         assert_eq!(Sort::by(SortBy::Name), Sort::default());
+    }
+
+    fn mixed(sort: Sort) -> Sort {
+        Sort {
+            folders_first: false,
+            ..sort
+        }
+    }
+
+    #[test]
+    fn folders_can_sort_in_among_the_files() {
+        let entries = vec![
+            file("b.txt", 0, None),
+            folder("a-dir", 0),
+            file("c.txt", 0, None),
+            folder("d-dir", 0),
+        ];
+
+        assert_eq!(
+            sorted(mixed(Sort::default()), entries),
+            ["a-dir", "b.txt", "c.txt", "d-dir"]
+        );
+    }
+
+    #[test]
+    fn folders_among_the_files_count_as_empty_under_size() {
+        let entries = vec![
+            folder("src", 0),
+            file("big", 300, None),
+            file("a-empty", 0, None),
+        ];
+
+        assert_eq!(
+            sorted(mixed(Sort::by(SortBy::Size)), entries),
+            ["big", "a-empty", "src"]
+        );
+    }
+
+    #[test]
+    fn folders_among_the_files_go_by_their_dates_under_modified() {
+        let entries = vec![
+            file("old", 0, Some(100)),
+            folder("dir", 200),
+            file("new", 0, Some(300)),
+        ];
+
+        assert_eq!(
+            sorted(mixed(Sort::by(SortBy::Modified)), entries),
+            ["new", "dir", "old"]
+        );
+    }
+
+    #[test]
+    fn folders_go_first_unless_asked_otherwise() {
+        assert!(Sort::default().folders_first);
+        assert!(Sort::by(SortBy::Size).folders_first);
+    }
+
+    #[test]
+    fn each_order_has_a_name_it_is_found_by() {
+        for name in NAMES {
+            assert_eq!(Sort::from_name(name).map(Sort::name), Some(name));
+        }
+        assert_eq!(Sort::from_name("size"), Some(Sort::by(SortBy::Size)));
+        assert_eq!(
+            Sort::from_name("size-reversed"),
+            Some(Sort::by(SortBy::Size).reversed())
+        );
+        assert_eq!(
+            Sort::from_name("name-reversed").map(|s| s.descending),
+            Some(true)
+        );
+        assert_eq!(Sort::from_name("sideways"), None);
     }
 }

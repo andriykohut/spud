@@ -6,7 +6,9 @@ pub mod goto;
 mod marks;
 pub mod ops;
 pub mod recycle;
+pub mod settings;
 pub mod sort;
+pub mod state;
 pub mod transfer;
 pub mod undo;
 

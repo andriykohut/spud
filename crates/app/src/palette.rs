@@ -16,7 +16,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::{jobs, pane, workspace};
+use crate::{jobs, pane, settings_screen, workspace};
 
 /// A command as the palette lists it: its name and the action it runs.
 pub type Entry = (&'static str, &'static dyn Action);
@@ -62,6 +62,8 @@ pub const LIST: &[Entry] = &[
     ("Mark to the bottom", &pane::MarkToEnd),
     ("Switch to the other pane", &workspace::SwitchPane),
     ("Show jobs", &jobs::ToggleJobs),
+    ("Settings", &settings_screen::OpenSettings),
+    ("Open the settings file", &settings_screen::OpenSettingsFile),
 ];
 
 /// What the palette offers from the jobs drawer.
@@ -213,7 +215,7 @@ fn ranked(entries: &[Entry], query: &str, recent: &[&str]) -> Vec<Entry> {
 /// How well `query` matches `name`, higher being better, or `None` unless
 /// its letters appear in `name` in order, ignoring case and spaces. Letters
 /// at the start of a word and letters right after the previous one count more.
-fn score(query: &str, name: &str) -> Option<i32> {
+pub(crate) fn score(query: &str, name: &str) -> Option<i32> {
     let name: Vec<char> = name.to_lowercase().chars().collect();
     let (mut score, mut from, mut last) = (0, 0, None);
     for wanted in query.to_lowercase().chars().filter(|c| !c.is_whitespace()) {

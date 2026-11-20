@@ -30,3 +30,6 @@ objc2-foundation = { version = "0.3.2", default-features = false }
 x11rb = "0.14.0"
 arboard = { version = "3.7.0", default-features = false }
 clipboard-win = { version = "5.4.3", features = ["std"] }
+# Edits the settings file in place, keeping the user's comments and layout.
+toml_edit = "0.25.19"
+dirs = "7.0.0"

@@ -26,6 +26,8 @@ use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
     Entry, Marks, Sort, SortBy, find_prefix, format_modified, format_size, goto, list_dir, ops,
     recycle::BIN,
+    settings::FOLDERS_ON_TOP,
+    state::{Cursor, PaneState},
     transfer::{self, Clash, Transfer},
     undo::Done,
 };
@@ -33,6 +35,7 @@ use spud_core::{
 use crate::theme as ink;
 use crate::{
     jobs::{Jobs, Last},
+    settings::Store,
     watch::watch,
     workspace,
 };
@@ -695,12 +698,15 @@ pub struct Pane {
 }
 
 impl Pane {
+    /// A pane showing `start`'s folder in its order, with the cursor on its
+    /// cursor item.
     pub fn new(
-        dir: PathBuf,
+        start: PaneState,
         jobs: Entity<Jobs>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let PaneState { dir, sort, cursor } = start;
         let files = Files {
             entries: Vec::new(),
             marks: Marks::default(),
@@ -711,7 +717,7 @@ impl Pane {
             cursor: None,
             active: false,
             name_width: px(360.),
-            sort: Sort::default(),
+            sort,
             pane: cx.weak_entity(),
         };
         // A click on a header sorts by its column; selecting the column would take the cursor
@@ -730,6 +736,14 @@ impl Pane {
         )
         .detach();
         cx.observe(&table, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<Store>(|this, cx| {
+            let on_top = Store::get(cx).switch(&FOLDERS_ON_TOP);
+            let sort = this.sort(cx);
+            if sort.folders_first != on_top {
+                this.set_sort(sort.with_folders_first(on_top), cx);
+            }
+        })
+        .detach();
         let prompt_focus = cx.focus_handle();
         // Clicking elsewhere answers a prompt with "no".
         let prompt_blur = cx.on_blur(&prompt_focus, window, |this, _, cx| {
@@ -771,8 +785,27 @@ impl Pane {
             _changes: changes,
             _prompt_blur: prompt_blur,
         };
-        this.navigate(dir, None, HashSet::new(), cx);
+        let select = cursor.as_ref().map(|c| dir.join(&c.name));
+        let row = cursor.map(|c| c.row);
+        this.list(dir, select, row, HashSet::new(), cx);
         this
+    }
+
+    /// The pane as spud remembers it between launches.
+    pub fn remembered(&self, cx: &App) -> PaneState {
+        let table = self.table.read(cx);
+        let cursor = table.selected_row().and_then(|row| {
+            let entry = table.delegate().entries.get(row)?;
+            Some(Cursor {
+                name: entry.name.clone(),
+                row,
+            })
+        });
+        PaneState {
+            dir: self.dir.clone(),
+            sort: self.sort(cx),
+            cursor,
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -976,6 +1009,20 @@ impl Pane {
         let same_row = (dir == self.dir)
             .then(|| self.table.read(cx).selected_row())
             .flatten();
+        self.list(dir, select, same_row, mark, cx);
+    }
+
+    /// Lists `dir` on a background thread, then selects the entry at
+    /// `select`, or else row `row`, and marks the entries at `mark` once the
+    /// listing arrives.
+    fn list(
+        &mut self,
+        dir: PathBuf,
+        select: Option<PathBuf>,
+        row: Option<usize>,
+        mark: HashSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         self.dir = dir.clone();
         self.find.clear();
         self.watching.send(dir.clone()).ok();
@@ -991,7 +1038,7 @@ impl Pane {
         self._load = cx.spawn(async move |this, cx| {
             let result = listing.await;
             this.update(cx, |this, cx| {
-                this.show(result, select, same_row, mark, cx);
+                this.show(result, select, row, mark, cx);
                 if mem::take(&mut this.stale) {
                     this.refresh(cx);
                 }
@@ -1047,7 +1094,7 @@ impl Pane {
             t.refresh(cx);
             if !has_rows {
                 t.clear_selection(cx);
-            } else if same_row != Some(row) {
+            } else if same_row != Some(row) || t.selected_row() != Some(row) {
                 // Setting the row scrolls to it, so a row that stays isn't set again.
                 t.set_selected_row(row, cx);
             }
@@ -2344,6 +2391,7 @@ mod tests {
     use crate::{clipboard::Held, workspace::Workspace};
     use core::prelude::v1::test;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use spud_core::state::{Start, State};
     use std::fs;
 
     /// What the UI should call the place deleted items go to here.
@@ -2381,12 +2429,15 @@ mod tests {
         /// The right pane, the default destination of copies and moves.
         other_pane: Entity<Pane>,
         other: PathBuf,
+        /// The settings folder, a scratch one next to `dir`.
+        config: PathBuf,
     }
 
     impl Drop for Ui<'_> {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
             let _ = fs::remove_dir_all(&self.other);
+            let _ = fs::remove_dir_all(&self.config);
         }
     }
 
@@ -2523,12 +2574,40 @@ mod tests {
 
         /// Opens a workspace on `dir` and `other`, focuses `dir`'s pane and waits for the listings.
         fn open_pair(cx: &'a mut TestAppContext, dir: PathBuf, other: PathBuf) -> Self {
+            let start = Start {
+                panes: [dir.clone(), other.clone()].map(|dir| PaneState {
+                    dir,
+                    sort: Sort::default(),
+                    cursor: None,
+                }),
+                focused: 0,
+                window: None,
+            };
+            Self::open_started(cx, dir, other, start, false)
+        }
+
+        /// Opens a workspace on `dir` and `other` as `start` says; with
+        /// `remembering`, what spud remembers goes to `state.toml` in the
+        /// scratch settings folder.
+        fn open_started(
+            cx: &'a mut TestAppContext,
+            dir: PathBuf,
+            other: PathBuf,
+            start: Start,
+            remembering: bool,
+        ) -> Self {
             // The panes' watch threads wake them from outside the test's scheduler.
             cx.executor().allow_parking();
-            let dirs = [dir.clone(), other.clone()];
+            let mut config = dir.clone().into_os_string();
+            config.push("-config");
+            let config = PathBuf::from(config);
+            let _ = fs::remove_dir_all(&config);
+            let state_file = remembering.then(|| config.join("state.toml"));
             let (window, workspace) = cx.update(|cx| {
                 gpui_kit::init(cx);
                 crate::theme::init(cx);
+                Store::init(Some(config.clone()), cx);
+                crate::settings_screen::bind_keys(cx);
                 bind_keys(cx);
                 crate::workspace::bind_keys(cx);
                 crate::jobs::bind_keys(cx);
@@ -2541,7 +2620,7 @@ mod tests {
                     ..Default::default()
                 };
                 gpui_kit::open_window(options, cx, |window, cx| {
-                    cx.new(|cx| Workspace::new(dirs, window, cx))
+                    cx.new(|cx| Workspace::new(start, state_file, window, cx))
                 })
                 .unwrap()
             });
@@ -2554,6 +2633,7 @@ mod tests {
                 dir,
                 other_pane,
                 other,
+                config,
             }
         }
 
@@ -2971,6 +3051,29 @@ mod tests {
                     label
                 })
                 .unwrap()
+        }
+
+        /// The settings screen's rows as their labels say them, `Folders on top: on`.
+        fn settings_rows(&mut self) -> Vec<String> {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    (0usize..)
+                        .map_while(|ix| window.try_find(("setting", ix)))
+                        .map(|row| row.label().unwrap_or_default().to_string())
+                        .collect()
+                })
+                .unwrap()
+        }
+
+        /// The settings file's text; empty when there's none.
+        fn settings_file(&self) -> String {
+            fs::read_to_string(self.config.join("settings.toml")).unwrap_or_default()
+        }
+
+        /// Writes the settings file by hand, as an editor would.
+        fn edit_settings(&self, text: &str) {
+            fs::write(self.config.join("settings.toml"), text).unwrap();
         }
 
         /// Clicks the left pane's header of column `col`: 0 Name, 1 Size, 2 Modified.
@@ -4875,5 +4978,320 @@ mod tests {
             .type_text("made")
             .press("enter");
         assert!(ui.other.join("made").is_dir());
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_key_opens_the_screen_and_esc_goes_back_to_the_pane(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-open");
+        ui.press("secondary-,");
+        assert!(ui.shows("settings"));
+        assert_eq!(ui.settings_rows(), ["Reopen where I left off: on"]);
+        ui.press("escape");
+        assert!(!ui.shows("settings"));
+        assert_eq!(
+            ui.press("down").targets(),
+            ["a.txt"],
+            "keys reach the list again"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_opens_the_settings(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-palette");
+        ui.press("secondary-shift-p")
+            .type_text("settings")
+            .press("enter");
+        assert!(ui.shows("settings"));
+    }
+
+    #[gpui_kit::test]
+    fn space_flips_a_switch_and_the_file_holds_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-flip");
+        ui.press("secondary-, down space");
+        assert_eq!(ui.settings_rows(), ["Reopen where I left off: off"]);
+        assert!(
+            ui.settings_file().contains("[general]\nreopen = false\n"),
+            "{}",
+            ui.settings_file()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn left_and_right_step_through_a_choice(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-step");
+        ui.press("secondary-, down secondary-down down right");
+        assert_eq!(ui.settings_rows()[1], "Default sort: Name Z→A");
+        assert!(
+            ui.settings_file()
+                .contains("default_sort = \"name-reversed\"")
+        );
+        ui.press("left left");
+        assert_eq!(ui.settings_rows()[1], "Default sort: Modified oldest first");
+    }
+
+    #[gpui_kit::test]
+    fn delete_puts_a_setting_back_and_takes_its_line_out(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-reset");
+        ui.press("secondary-, down space delete");
+        assert_eq!(ui.settings_rows(), ["Reopen where I left off: on"]);
+        assert!(
+            !ui.settings_file().contains("reopen"),
+            "{}",
+            ui.settings_file()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_value_changes_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-click");
+        ui.press("secondary-,");
+        ui.cx
+            .update_window(ui.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click_with_modifiers(("setting", 0usize), NONE, cx);
+            })
+            .unwrap();
+        assert_eq!(ui.settings_rows(), ["Reopen where I left off: off"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_search_finds_settings_on_every_page_and_esc_clears_it_then_closes(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "settings-search");
+        ui.press("secondary-,").type_text("top");
+        assert_eq!(ui.settings_rows(), ["Folders on top: on"]);
+        ui.press("escape");
+        assert_eq!(ui.settings_rows(), ["Reopen where I left off: on"]);
+        assert!(!ui.press("escape").shows("settings"));
+    }
+
+    #[gpui_kit::test]
+    fn the_search_wants_its_letters_within_one_word_not_spread_over_many(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-words");
+        ui.press("secondary-,").type_text("sort");
+        assert_eq!(
+            ui.settings_rows(),
+            ["Folders on top: on", "Default sort: Name A→Z"],
+            "not Reopen, whose words have s, o, r, t only across several of them"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_letter_typed_in_the_list_goes_to_the_search(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-letter");
+        ui.press("secondary-, down t o p");
+        assert_eq!(ui.settings_rows(), ["Folders on top: on"]);
+    }
+
+    #[gpui_kit::test]
+    fn up_from_the_first_setting_goes_back_to_the_search(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-up");
+        // Space in the search types a space; in the list it would flip the setting.
+        ui.press("secondary-, down up space");
+        assert_eq!(ui.settings_rows(), ["Reopen where I left off: on"]);
+        ui.type_text("default");
+        assert_eq!(ui.settings_rows(), ["Default sort: Name A→Z"]);
+    }
+
+    #[gpui_kit::test]
+    fn turning_folders_on_top_off_sorts_them_in_at_once(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-folders");
+        ui.press("secondary-, down secondary-down space escape");
+        assert_eq!(
+            ui.listed(),
+            ["a.txt", "b.txt", "c.txt", "d.txt", "dir", "e.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_hand_edit_to_the_settings_file_applies_at_once(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-edit");
+        ui.edit_settings("[files]\nfolders_on_top = false\n");
+        assert!(ui.until(|ui| ui.listed()[4] == "dir"), "{:?}", ui.listed());
+    }
+
+    #[gpui_kit::test]
+    fn a_broken_settings_file_is_told_of_and_left_alone(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-broken");
+        ui.edit_settings("[files\n");
+        assert!(
+            ui.until(|ui| ui.note().starts_with("settings.toml line 1")),
+            "{}",
+            ui.note()
+        );
+        ui.press("secondary-, down space");
+        assert_eq!(
+            ui.settings_rows(),
+            ["Reopen where I left off: off"],
+            "applies unsaved"
+        );
+        assert!(ui.label_of("settings-warning").contains("aren't saved"));
+        assert_eq!(ui.settings_file(), "[files\n");
+    }
+
+    #[gpui_kit::test]
+    fn an_unknown_setting_in_the_file_is_named(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-unknown");
+        ui.edit_settings("[files]\nwhatever = 1\n");
+        assert!(
+            ui.until(|ui| ui.note() == "settings.toml line 2: unknown setting `files.whatever`")
+        );
+        ui.press("secondary-,");
+        assert_eq!(
+            ui.label_of("settings-warning"),
+            "settings.toml line 2: unknown setting `files.whatever`"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_file_is_made_with_its_header_when_asked_for(cx: &mut TestAppContext) {
+        let ui = Ui::open(cx, "settings-made");
+        let made = ui.cx.update(|cx| Store::file_made(cx)).unwrap();
+        assert_eq!(
+            fs::read_to_string(made).unwrap(),
+            spud_core::settings::HEADER
+        );
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_remembers_each_pane_its_order_cursor_and_focus(cx: &mut TestAppContext) {
+        let dir = sized_dir("remember");
+        let mut other = dir.clone().into_os_string();
+        other.push("-to");
+        let other = PathBuf::from(other);
+        fs::create_dir_all(&other).unwrap();
+        let start = Start {
+            panes: [dir.clone(), other.clone()].map(|dir| PaneState {
+                dir,
+                sort: Sort::default(),
+                cursor: None,
+            }),
+            focused: 0,
+            window: None,
+        };
+        let mut ui = Ui::open_started(cx, dir.clone(), other.clone(), start, true);
+        ui.click_header(1).press("down down tab");
+        assert!(ui.close_window());
+        let state =
+            State::read(&fs::read_to_string(ui.config.join("state.toml")).unwrap()).unwrap();
+        let left = state.panes[0].clone().unwrap();
+        assert_eq!(left.dir, dir);
+        assert_eq!(left.sort.name(), "size");
+        assert_eq!(
+            left.cursor.map(|c| (c.name, c.row)),
+            Some(("c.txt".into(), 2))
+        );
+        assert_eq!(state.panes[1].clone().unwrap().dir, other);
+        assert_eq!(state.focused, 1);
+        assert!(state.window.is_some());
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_starts_in_its_remembered_order_on_its_cursor_item(cx: &mut TestAppContext) {
+        let dir = sized_dir("start");
+        let mut other = dir.clone().into_os_string();
+        other.push("-to");
+        let other = PathBuf::from(other);
+        fs::create_dir_all(&other).unwrap();
+        let start = Start {
+            panes: [
+                PaneState {
+                    dir: dir.clone(),
+                    sort: Sort::by(SortBy::Size),
+                    cursor: Some(Cursor {
+                        name: "a.txt".into(),
+                        row: 0,
+                    }),
+                },
+                PaneState {
+                    dir: other.clone(),
+                    sort: Sort::default(),
+                    cursor: None,
+                },
+            ],
+            focused: 1,
+            window: None,
+        };
+        let mut ui = Ui::open_started(cx, dir, other, start, false);
+        assert_eq!(
+            ui.listed(),
+            ["dir", "b.txt", "c.txt", "a.txt", "d.txt", "e.txt"]
+        );
+        assert_eq!(ui.targets(), ["a.txt"]);
+        ui.press("secondary-shift-n")
+            .type_text("made")
+            .press("enter");
+        assert!(
+            ui.other.join("made").is_dir(),
+            "the right pane has the focus"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_cursor_item_thats_gone_leaves_the_cursor_on_its_row(cx: &mut TestAppContext) {
+        let dir = sample_dir("start-gone");
+        let mut other = dir.clone().into_os_string();
+        other.push("-to");
+        let other = PathBuf::from(other);
+        fs::create_dir_all(&other).unwrap();
+        let start = Start {
+            panes: [
+                PaneState {
+                    dir: dir.clone(),
+                    sort: Sort::default(),
+                    cursor: Some(Cursor {
+                        name: "gone.txt".into(),
+                        row: 3,
+                    }),
+                },
+                PaneState {
+                    dir: other.clone(),
+                    sort: Sort::default(),
+                    cursor: None,
+                },
+            ],
+            focused: 0,
+            window: None,
+        };
+        let mut ui = Ui::open_started(cx, dir, other, start, false);
+        assert_eq!(ui.targets(), ["c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn without_reopening_panes_start_in_the_default_sort_from_the_settings(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "settings-start");
+        ui.edit_settings(
+            "[general]\nreopen = false\n\n[files]\ndefault_sort = \"size\"\nfolders_on_top = false\n",
+        );
+        assert!(ui.until(|ui| {
+            ui.cx
+                .read(|cx| !Store::get(cx).switch(&spud_core::settings::REOPEN))
+        }));
+        let state = ui.config.join("state.toml");
+        fs::write(&state, "focused = 1\n").unwrap();
+        let dir = ui.dir.clone();
+        let start = ui
+            .cx
+            .read(|cx| crate::settings::start(&[], &dir, Some(&state), cx));
+        assert_eq!(start.focused, 0, "nothing remembered");
+        assert_eq!(
+            start.panes[0].sort,
+            Sort::by(SortBy::Size).with_folders_first(false)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn with_reopening_spud_starts_from_what_it_remembered(cx: &mut TestAppContext) {
+        let ui = Ui::open(cx, "settings-reopen");
+        let state = ui.config.join("state.toml");
+        fs::write(&state, "focused = 1\n").unwrap();
+        let dir = ui.dir.clone();
+        let start = ui
+            .cx
+            .read(|cx| crate::settings::start(&[], &dir, Some(&state), cx));
+        assert_eq!(start.focused, 1);
     }
 }

@@ -2,9 +2,10 @@
 //! above the jobs strip, or the viewer over the whole window. It owns what
 //! spans both panes: moving focus between them, copying and moving from one
 //! to the other, the clipboard, undoing the last operation, the command
-//! palette, and keeping each pane up to date with changes made from elsewhere.
+//! palette, keeping each pane up to date with changes made from elsewhere,
+//! and remembering how the window was left for the next launch.
 
-use std::path::PathBuf;
+use std::{fs, path::PathBuf, time::Duration};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -12,7 +13,10 @@ use gpui_kit::{
     *,
 };
 
-use spud_core::transfer::Transfer;
+use spud_core::{
+    state::{Place, Start, State},
+    transfer::Transfer,
+};
 
 use crate::theme as ink;
 use crate::{
@@ -20,6 +24,8 @@ use crate::{
     jobs::{self, JobDone, Jobs, ToggleJobs},
     palette::{self, Palette},
     pane::{self, Changed, Pane},
+    settings::Store,
+    settings_screen::{Closed, OpenSettings, OpenSettingsFile, SettingsScreen},
     viewer::{CloseViewer, Viewer},
 };
 
@@ -47,6 +53,9 @@ pub(crate) const COPY_PATHS: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-shift-c"
 };
+/// How often, at most, what spud remembers is written while things change.
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+
 /// How notes name the paste key.
 const PASTE: &str = if cfg!(target_os = "macos") {
     "⌘V"
@@ -69,6 +78,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("v"), PasteFiles, Some(pane::LIST)),
         KeyBinding::new(COPY_PATHS, CopyPaths, Some(pane::LIST)),
         KeyBinding::new("space", QuickView, Some(pane::LIST)),
+        KeyBinding::new(secondary!(","), OpenSettings, Some(pane::LIST)),
+        KeyBinding::new(secondary!(","), OpenSettings, Some(jobs::CONTEXT)),
     ]);
     // Finder's key for moving what was copied.
     if cfg!(target_os = "macos") {
@@ -95,23 +106,60 @@ pub struct Workspace {
     put: Option<Put>,
     /// The open viewer and the pane it was opened from.
     viewer: Option<(Entity<Viewer>, Entity<Pane>)>,
+    /// The open settings screen and where the focus was before it opened.
+    settings: Option<(Entity<SettingsScreen>, FocusHandle)>,
+    /// Where what spud remembers between launches goes; `None` when the OS
+    /// has no place for it.
+    state_file: Option<PathBuf>,
+    /// The pane that last had the focus: 0 left, 1 right.
+    focused: usize,
+    /// Whether a write of what spud remembers is waiting to happen.
+    saving: bool,
+    /// What the panes were last told is wrong with the settings file.
+    told: Option<String>,
+    _save: Task<()>,
 }
 
 impl Workspace {
-    /// Opens a pane on each of `dirs`, left then right, with the left one focused.
-    pub fn new(dirs: [PathBuf; 2], window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Opens the left and right panes as `start` says, with the focus in
+    /// its focused pane. What spud remembers for the next launch is written
+    /// to `state_file` as it changes and when the window closes.
+    pub fn new(
+        start: Start,
+        state_file: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let jobs = cx.new(Jobs::new);
-        let panes = dirs.map(|dir| cx.new(|cx| Pane::new(dir, jobs.clone(), window, cx)));
-        panes[0].focus_handle(cx).focus(window, cx);
+        let panes = start
+            .panes
+            .map(|pane| cx.new(|cx| Pane::new(pane, jobs.clone(), window, cx)));
+        let focused = start.focused.min(1);
+        panes[focused].focus_handle(cx).focus(window, cx);
         let list = panes[0].focus_handle(cx);
         jobs.update(cx, |jobs, _| jobs.hint_keys_of(list));
         for pane in &panes {
             cx.subscribe(pane, Self::on_changed).detach();
+            cx.observe_in(pane, window, |this, _, window, cx| {
+                this.save_soon(window, cx)
+            })
+            .detach();
         }
+        cx.observe_window_bounds(window, |this, window, cx| this.save_soon(window, cx))
+            .detach();
+        cx.observe_global_in::<Store>(window, Self::tell_settings_problem)
+            .detach();
+        // A settings file that was already wrong at launch is told of too.
+        cx.defer_in(window, Self::tell_settings_problem);
         cx.subscribe(&jobs, Self::on_job_done).detach();
         let closing = jobs.clone();
+        let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            closing.update(cx, |jobs, cx| jobs.allow_close(window, cx))
+            let close = closing.update(cx, |jobs, cx| jobs.allow_close(window, cx));
+            if close {
+                this.update(cx, |this, cx| this.save(window, cx)).ok();
+            }
+            close
         });
         // shortcut: text copied inside spud, in a name field, leaves cut rows dimmed until
         // the window is next activated or something is pasted; poll the clipboard if it matters.
@@ -132,7 +180,88 @@ impl Workspace {
             recent: Vec::new(),
             put: None,
             viewer: None,
+            settings: None,
+            state_file,
+            focused,
+            saving: false,
+            told: None,
+            _save: Task::ready(()),
         }
+    }
+
+    /// Says in the focused pane's status line what's wrong with the settings
+    /// file, once each time a reload finds something new wrong with it.
+    fn tell_settings_problem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = cx.global::<Store>();
+        let problem = store
+            .broken
+            .clone()
+            .or_else(|| store.problems.first().cloned());
+        if problem == self.told {
+            return;
+        }
+        self.told.clone_from(&problem);
+        if let Some(problem) = problem {
+            let active = self.active_and_other(window, cx).0.clone();
+            active.update(cx, |pane, cx| pane.set_note(problem, cx));
+        }
+    }
+
+    /// Writes what spud remembers in a moment, folding in whatever else
+    /// changes meanwhile.
+    fn save_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.saving = true;
+        self._save = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(SAVE_EVERY).await;
+            this.update_in(cx, |this, window, cx| this.save(window, cx))
+                .ok();
+        });
+    }
+
+    /// Writes what spud remembers: the window's place, the focused pane,
+    /// and each pane's folder, order and cursor item.
+    fn save(&mut self, window: &Window, cx: &App) {
+        self.saving = false;
+        let [left, right] = &self.panes;
+        if left.focus_handle(cx).contains_focused(window, cx) {
+            self.focused = 0;
+        } else if right.focus_handle(cx).contains_focused(window, cx) {
+            self.focused = 1;
+        }
+        let Some(file) = &self.state_file else {
+            return;
+        };
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, true),
+        };
+        let state = State {
+            window: Some(Place {
+                x: f32::from(bounds.origin.x),
+                y: f32::from(bounds.origin.y),
+                width: f32::from(bounds.size.width),
+                height: f32::from(bounds.size.height),
+                maximized,
+                display: window
+                    .display(cx)
+                    .and_then(|d| d.uuid().ok())
+                    .map(|uuid| uuid.to_string()),
+            }),
+            focused: self.focused,
+            panes: self
+                .panes
+                .each_ref()
+                .map(|p| Some(p.read(cx).remembered(cx))),
+        };
+        // shortcut: a state file that can't be written isn't reported; the next launch
+        // starts fresh.
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir).ok();
+        }
+        fs::write(file, state.write()).ok();
     }
 
     /// Opens the viewer on the focused pane's cursor item, unless Space is
@@ -156,6 +285,41 @@ impl Workspace {
             pane.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Opens the settings screen over the whole window.
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        let came_from = window
+            .focused(cx)
+            .unwrap_or_else(|| self.panes[self.focused].focus_handle(cx));
+        let screen = cx.new(|cx| SettingsScreen::new(window, cx));
+        cx.subscribe_in(&screen, window, |this, _, _: &Closed, window, cx| {
+            if let Some((_, came_from)) = this.settings.take() {
+                came_from.focus(window, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        self.settings = Some((screen, came_from));
+        cx.notify();
+    }
+
+    /// Opens the settings file in the OS's app for it, making it first if it isn't there.
+    fn open_settings_file(
+        &mut self,
+        _: &OpenSettingsFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match Store::file_made(cx) {
+            Ok(file) => cx.open_with_system(&file),
+            Err(e) => {
+                let active = self.active_and_other(window, cx).0.clone();
+                active.update(cx, |pane, cx| {
+                    pane.set_note(format!("Couldn't make the settings file: {e}"), cx)
+                });
+            }
+        }
     }
 
     /// Remembers `put` as what spud has on the clipboard, dimming its items
@@ -406,6 +570,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_paths))
             .on_action(cx.listener(Self::quick_view))
             .on_action(cx.listener(Self::close_viewer))
+            .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::open_settings_file))
             .relative()
             .size_full()
             .bg(theme.background)
@@ -431,11 +597,14 @@ impl Render for Workspace {
                         }),
                 )
             })
-            .map(|this| match &self.viewer {
-                Some((viewer, _)) => {
+            .map(|this| match (&self.settings, &self.viewer) {
+                (Some((screen, _)), _) => {
+                    this.child(div().flex_1().min_h_0().px(px(6.)).child(screen.clone()))
+                }
+                (None, Some((viewer, _))) => {
                     this.child(div().flex_1().min_h_0().px(px(6.)).child(viewer.clone()))
                 }
-                None => this
+                (None, None) => this
                     .child(
                         h_flex()
                             .flex_1()

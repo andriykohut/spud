@@ -1,0 +1,168 @@
+//! The settings spud runs with. They're read from the settings file at
+//! start and again whenever anything changes that file, so a hand edit
+//! applies at once; the settings screen changes them through [`Store::set`],
+//! which writes the file. Views read them from the [`Store`] global and
+//! observe it to follow changes.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use futures::StreamExt as _;
+use gpui_kit::*;
+use notify::{RecursiveMode, Watcher as _};
+use spud_core::{
+    Sort,
+    settings::{self as core, DEFAULT_SORT, FOLDERS_ON_TOP, REOPEN, Setting, Settings, Value},
+    state::{self, Start, State},
+};
+
+/// How long the store waits after the file changes, for the rest of an
+/// editor's save, before reading it.
+const SETTLE: Duration = Duration::from_millis(100);
+
+/// The file's name in the settings folder.
+pub const FILE: &str = "settings.toml";
+
+/// The settings and what's wrong with their file.
+pub struct Store {
+    pub settings: Settings,
+    /// The settings file; `None` when the OS has no place for it.
+    pub file: Option<PathBuf>,
+    /// Why the file can't be read or written. Until it's fixed nothing in
+    /// it applies and nothing writes it; changes made in spud apply unsaved.
+    pub broken: Option<String>,
+    /// Lines of the file that didn't apply, and why.
+    pub problems: Vec<String>,
+    _watcher: Option<notify::RecommendedWatcher>,
+    _reload: Task<()>,
+}
+
+impl Global for Store {}
+
+impl Store {
+    /// Reads the settings file in `dir` into the app's global store and
+    /// keeps reading it whenever anything in `dir` changes. Creates `dir` if
+    /// it's missing, so a file made there later is noticed; when `dir` is
+    /// `None` or can't be made or watched, the settings stay as read.
+    pub fn init(dir: Option<PathBuf>, cx: &mut App) {
+        let file = dir.as_ref().map(|d| d.join(FILE));
+        let (changed, mut changes) = futures::channel::mpsc::unbounded();
+        let watcher = dir.as_ref().and_then(|dir| {
+            fs::create_dir_all(dir).ok()?;
+            let mut watcher = notify::recommended_watcher(move |_| {
+                changed.unbounded_send(()).ok();
+            })
+            .ok()?;
+            watcher.watch(dir, RecursiveMode::NonRecursive).ok()?;
+            // A settings file linked from a dotfiles folder changes over there.
+            let target = dir.join(FILE).canonicalize().ok();
+            if let Some(linked) = target.as_ref().and_then(|t| t.parent())
+                && linked != dir.canonicalize().ok()?.as_path()
+            {
+                watcher.watch(linked, RecursiveMode::NonRecursive).ok();
+            }
+            Some(watcher)
+        });
+        let reload = cx.spawn(async move |cx| {
+            while changes.next().await.is_some() {
+                cx.background_executor().timer(SETTLE).await;
+                while changes.try_recv().is_ok() {}
+                cx.update(|cx| cx.update_global::<Store, _>(|store, _| store.read()));
+            }
+        });
+        let mut store = Store {
+            settings: Settings::default(),
+            file,
+            broken: None,
+            problems: Vec::new(),
+            _watcher: watcher,
+            _reload: reload,
+        };
+        store.read();
+        cx.set_global(store);
+    }
+
+    /// The settings spud runs with.
+    pub fn get(cx: &App) -> &Settings {
+        &cx.global::<Store>().settings
+    }
+
+    /// Reads the file again; a missing file means every setting at its default.
+    fn read(&mut self) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        let text = match fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                self.broken = Some(format!("{FILE}: {e}"));
+                return;
+            }
+        };
+        match Settings::load(&text, &self.settings) {
+            Ok((settings, problems)) => {
+                self.settings = settings;
+                self.problems = problems.iter().map(|p| format!("{FILE} {p}")).collect();
+                self.broken = None;
+            }
+            Err(problem) => self.broken = Some(format!("{FILE} {problem}")),
+        }
+    }
+
+    /// Sets `setting` to `value` and writes it to the file, unless the file
+    /// is broken, in which case it applies unsaved.
+    pub fn set(setting: &Setting, value: Value, cx: &mut App) {
+        cx.update_global::<Store, _>(|store, _| {
+            store.settings.set(setting, value);
+            if store.broken.is_some() {
+                return;
+            }
+            let Some(file) = &store.file else {
+                return;
+            };
+            let text = fs::read_to_string(file).unwrap_or_default();
+            let written = core::write(&text, setting, value)
+                .map_err(|problem| format!("{FILE} {problem}"))
+                .and_then(|text| fs::write(file, text).map_err(|e| format!("{FILE}: {e}")));
+            if let Err(why) = written {
+                store.broken = Some(why);
+            }
+        });
+    }
+
+    /// The settings file, made with its header line first if it isn't there yet.
+    ///
+    /// # Errors
+    ///
+    /// When the OS has no place for it or it can't be made.
+    pub fn file_made(cx: &App) -> io::Result<PathBuf> {
+        let file = cx.global::<Store>().file.clone().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "the OS has no place for settings")
+        })?;
+        if !file.exists() {
+            fs::write(&file, core::HEADER)?;
+        }
+        Ok(file)
+    }
+}
+
+/// How spud starts with the folders given on the command line, `args`: as
+/// it was left, from `state_file`, when the settings say to reopen, else in
+/// `cwd` with the default sort. A state file that's missing or can't be read
+/// counts as nothing remembered.
+pub fn start(args: &[PathBuf], cwd: &Path, state_file: Option<&Path>, cx: &App) -> Start {
+    let settings = Store::get(cx);
+    let remembered = settings
+        .switch(&REOPEN)
+        .then(|| fs::read_to_string(state_file?).ok())
+        .flatten()
+        .and_then(|text| State::read(&text));
+    let default_sort = Sort::from_name(settings.choice(&DEFAULT_SORT))
+        .unwrap_or_default()
+        .with_folders_first(settings.switch(&FOLDERS_ON_TOP));
+    state::start(args, remembered, default_sort, cwd)
+}

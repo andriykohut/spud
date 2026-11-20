@@ -1,0 +1,543 @@
+//! What the user can change and the file that holds it. Every setting is
+//! declared once in [`ALL`]: its key in the file, its label and page on the
+//! settings screen, its kind and default. Loading, writing, the screen and
+//! its search all work from that table, so a new setting is one entry there
+//! plus whatever reads it.
+//!
+//! The file is TOML, one table per page (`[files]`), and holds only the
+//! settings that differ from their defaults. Writes edit it in place, so the
+//! user's comments and layout survive.
+
+use std::{collections::HashMap, fmt, path::PathBuf};
+
+use toml_edit::{DocumentMut, Item};
+
+/// A group of settings, shown as one page of the settings screen and
+/// written as one table of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    General,
+    Files,
+}
+
+impl Page {
+    pub const ALL: [Page; 2] = [Page::General, Page::Files];
+
+    /// The page's name on the screen.
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::General => "General",
+            Page::Files => "Files",
+        }
+    }
+
+    /// The page's table in the file.
+    pub fn table(self) -> &'static str {
+        match self {
+            Page::General => "general",
+            Page::Files => "files",
+        }
+    }
+}
+
+/// What values a setting takes.
+#[derive(Debug)]
+pub enum Kind {
+    /// On or off.
+    Switch { default: bool },
+    /// One of `options`, each its value in the file and its label on the screen.
+    Choice {
+        options: &'static [(&'static str, &'static str)],
+        default: usize,
+    },
+}
+
+/// One setting.
+#[derive(Debug)]
+pub struct Setting {
+    /// Its key within its page's table.
+    pub key: &'static str,
+    pub page: Page,
+    pub label: &'static str,
+    pub kind: Kind,
+    /// More words the screen's search finds it by.
+    pub words: &'static str,
+}
+
+pub const REOPEN: Setting = Setting {
+    key: "reopen",
+    page: Page::General,
+    label: "Reopen where I left off",
+    kind: Kind::Switch { default: true },
+    words: "restore session last folders window startup launch",
+};
+
+pub const FOLDERS_ON_TOP: Setting = Setting {
+    key: "folders_on_top",
+    page: Page::Files,
+    label: "Folders on top",
+    kind: Kind::Switch { default: true },
+    words: "directories first sort order",
+};
+
+pub const DEFAULT_SORT: Setting = Setting {
+    key: "default_sort",
+    page: Page::Files,
+    label: "Default sort",
+    kind: Kind::Choice {
+        options: &[
+            ("name", "Name A→Z"),
+            ("name-reversed", "Name Z→A"),
+            ("size", "Size largest first"),
+            ("size-reversed", "Size smallest first"),
+            ("modified", "Modified newest first"),
+            ("modified-reversed", "Modified oldest first"),
+        ],
+        default: 0,
+    },
+    words: "order column",
+};
+
+/// Every setting, in the order the screen lists them within a page.
+pub const ALL: [&Setting; 3] = [&REOPEN, &FOLDERS_ON_TOP, &DEFAULT_SORT];
+
+/// A setting's value: a switch's state or the index of a choice's option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Value {
+    Switch(bool),
+    Choice(usize),
+}
+
+impl Setting {
+    /// The setting's full name, as messages name it: `files.folders_on_top`.
+    pub fn name(&self) -> String {
+        format!("{}.{}", self.page.table(), self.key)
+    }
+
+    pub fn default_value(&self) -> Value {
+        match self.kind {
+            Kind::Switch { default } => Value::Switch(default),
+            Kind::Choice { default, .. } => Value::Choice(default),
+        }
+    }
+
+    /// How the screen shows `value`: `on`, `off`, or the option's label.
+    pub fn show(&self, value: Value) -> &'static str {
+        match (&self.kind, value) {
+            (_, Value::Switch(true)) => "on",
+            (_, Value::Switch(false)) => "off",
+            (Kind::Choice { options, .. }, Value::Choice(ix)) => options[ix].1,
+            (Kind::Switch { .. }, Value::Choice(_)) => "",
+        }
+    }
+
+    /// The value after Space or a step: a switch flipped, or a choice's next
+    /// option (the previous one when `back`), wrapping around.
+    pub fn next(&self, value: Value, back: bool) -> Value {
+        match (&self.kind, value) {
+            (_, Value::Switch(on)) => Value::Switch(!on),
+            (Kind::Choice { options, .. }, Value::Choice(ix)) => {
+                let n = options.len();
+                Value::Choice(if back { (ix + n - 1) % n } else { (ix + 1) % n })
+            }
+            (Kind::Switch { .. }, Value::Choice(_)) => self.default_value(),
+        }
+    }
+
+    /// The value `item` gives the setting, or what values it takes.
+    fn read(&self, item: &Item) -> Result<Value, String> {
+        match &self.kind {
+            Kind::Switch { .. } => item
+                .as_bool()
+                .map(Value::Switch)
+                .ok_or_else(|| format!("`{}` is true or false", self.name())),
+            Kind::Choice { options, .. } => item
+                .as_str()
+                .and_then(|text| options.iter().position(|(value, _)| *value == text))
+                .map(Value::Choice)
+                .ok_or_else(|| {
+                    let values: Vec<&str> = options.iter().map(|(value, _)| *value).collect();
+                    format!("`{}` is one of {}", self.name(), values.join(", "))
+                }),
+        }
+    }
+
+    /// `value` as the file writes it.
+    fn item(&self, value: Value) -> Item {
+        match (&self.kind, value) {
+            (Kind::Choice { options, .. }, Value::Choice(ix)) => toml_edit::value(options[ix].0),
+            (_, Value::Switch(on)) => toml_edit::value(on),
+            (Kind::Switch { .. }, Value::Choice(_)) => toml_edit::value(false),
+        }
+    }
+}
+
+/// A problem with the settings file: where it is and what's wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub line: usize,
+    pub message: String,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.message)
+    }
+}
+
+/// The value of every setting.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Settings {
+    /// The values that differ from their defaults, by [`Setting::name`].
+    values: HashMap<String, Value>,
+}
+
+impl Settings {
+    pub fn get(&self, setting: &Setting) -> Value {
+        self.values
+            .get(&setting.name())
+            .copied()
+            .unwrap_or_else(|| setting.default_value())
+    }
+
+    /// A switch's state; `false` for a setting that isn't a switch.
+    pub fn switch(&self, setting: &Setting) -> bool {
+        matches!(self.get(setting), Value::Switch(true))
+    }
+
+    /// A choice's value as the file writes it; empty for a setting that isn't a choice.
+    pub fn choice(&self, setting: &Setting) -> &'static str {
+        match (&setting.kind, self.get(setting)) {
+            (Kind::Choice { options, .. }, Value::Choice(ix)) => options[ix].0,
+            _ => "",
+        }
+    }
+
+    pub fn set(&mut self, setting: &Setting, value: Value) {
+        if value == setting.default_value() {
+            self.values.remove(&setting.name());
+        } else {
+            self.values.insert(setting.name(), value);
+        }
+    }
+
+    /// Reads the settings file's `text`. Settings it doesn't mention take
+    /// their defaults. A value that isn't one the setting takes, or a key
+    /// that isn't a setting, is a problem: that setting keeps its value in
+    /// `previous` and the rest still apply.
+    ///
+    /// # Errors
+    ///
+    /// When `text` isn't TOML, with where; then nothing in it applies.
+    pub fn load(text: &str, previous: &Settings) -> Result<(Settings, Vec<Problem>), Problem> {
+        let doc = toml_edit::Document::parse(text).map_err(|e| problem(text, e))?;
+        let mut settings = Settings::default();
+        let mut problems = Vec::new();
+        let line =
+            |span: Option<std::ops::Range<usize>>| line_at(text, span.map_or(0, |s| s.start));
+        for (table_name, item) in doc.iter() {
+            let Some(table) = item.as_table_like() else {
+                let span = doc.as_table().key(table_name).and_then(|k| k.span());
+                problems.push(Problem {
+                    line: line(span),
+                    message: format!("unknown setting `{table_name}`"),
+                });
+                continue;
+            };
+            for (key, item) in table.iter() {
+                let line = line(
+                    table
+                        .key(key)
+                        .and_then(|k| k.span())
+                        .or_else(|| item.span()),
+                );
+                let found = ALL
+                    .iter()
+                    .find(|s| s.page.table() == table_name && s.key == key);
+                let Some(setting) = found else {
+                    problems.push(Problem {
+                        line,
+                        message: format!("unknown setting `{table_name}.{key}`"),
+                    });
+                    continue;
+                };
+                match setting.read(item) {
+                    Ok(value) => settings.set(setting, value),
+                    Err(message) => {
+                        problems.push(Problem { line, message });
+                        settings.set(setting, previous.get(setting));
+                    }
+                }
+            }
+        }
+        Ok((settings, problems))
+    }
+}
+
+/// The first line of a settings file spud creates.
+pub const HEADER: &str = if cfg!(target_os = "macos") {
+    "# spud.fm settings: only what differs from the defaults. Cmd+, shows them all.\n"
+} else {
+    "# spud.fm settings: only what differs from the defaults. Ctrl+, shows them all.\n"
+};
+
+/// The settings file's `text` with `setting` set to `value`, changing only
+/// that line: a value back at its default takes its line out, and its
+/// table's header too once the table is empty. Empty `text` (no file yet)
+/// starts with [`HEADER`].
+///
+/// # Errors
+///
+/// When `text` isn't TOML, with where; a file that can't be read can't be
+/// changed without losing what's in it.
+pub fn write(text: &str, setting: &Setting, value: Value) -> Result<String, Problem> {
+    let text = if text.is_empty() { HEADER } else { text };
+    let mut doc: DocumentMut = text.parse().map_err(|e| problem(text, e))?;
+    let table_name = setting.page.table();
+    if value == setting.default_value() {
+        if let Some(table) = doc.get_mut(table_name).and_then(Item::as_table_like_mut) {
+            table.remove(setting.key);
+            if table.is_empty() {
+                doc.remove(table_name);
+            }
+        }
+    } else {
+        // A blank line between tables, as people write them.
+        let mut prefix = String::from("\n");
+        if doc.is_empty() {
+            // In a file with no settings yet, its comments are the document's trailing text,
+            // which prints after the tables; they stay above the first one instead.
+            prefix.insert_str(0, doc.trailing().as_str().unwrap_or(""));
+            doc.set_trailing("");
+        }
+        let item = doc.entry(table_name).or_insert_with(|| {
+            let mut table = toml_edit::Table::new();
+            table.decor_mut().set_prefix(prefix);
+            Item::Table(table)
+        });
+        let Some(table) = item.as_table_like_mut() else {
+            return Err(Problem {
+                line: 0,
+                message: format!("`{table_name}` isn't a table"),
+            });
+        };
+        table.insert(setting.key, setting.item(value));
+    }
+    // A table taken out from the top leaves the blank line that was before the next one.
+    Ok(doc.to_string().trim_start_matches('\n').to_owned())
+}
+
+/// What a TOML error says, at its line.
+fn problem(text: &str, error: toml_edit::TomlError) -> Problem {
+    Problem {
+        line: line_at(text, error.span().map_or(0, |s| s.start)),
+        message: error.message().to_owned(),
+    }
+}
+
+/// The line, counted from 1, that byte `offset` of `text` is on.
+fn line_at(text: &str, offset: usize) -> usize {
+    text.as_bytes()[..offset.min(text.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
+}
+
+/// The folder holding the settings file: `~/.config/spud` on Linux and
+/// macOS (`$XDG_CONFIG_HOME` when it's set), `%APPDATA%\spud` on Windows.
+/// `None` when the OS doesn't say where the home folder is.
+pub fn dir() -> Option<PathBuf> {
+    let config = if cfg!(target_os = "macos") {
+        // `dirs` would say ~/Library/Application Support; techies' dotfiles live in ~/.config.
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| Some(std::env::home_dir()?.join(".config")))
+    } else {
+        dirs::config_dir()
+    };
+    Some(config?.join("spud"))
+}
+
+/// The folder for what spud remembers between launches:
+/// `$XDG_STATE_HOME/spud` (`~/.local/state/spud`) on Linux,
+/// `~/Library/Application Support/spud` on macOS and `%LOCALAPPDATA%\spud`
+/// on Windows. `None` when the OS doesn't say.
+pub fn state_dir() -> Option<PathBuf> {
+    let base = if cfg!(target_os = "linux") {
+        dirs::state_dir()
+    } else if cfg!(target_os = "macos") {
+        dirs::data_dir()
+    } else {
+        dirs::data_local_dir()
+    };
+    Some(base?.join("spud"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(text: &str) -> (Settings, Vec<Problem>) {
+        Settings::load(text, &Settings::default()).unwrap()
+    }
+
+    #[test]
+    fn settings_start_at_their_defaults() {
+        let settings = Settings::default();
+
+        assert!(settings.switch(&REOPEN));
+        assert!(settings.switch(&FOLDERS_ON_TOP));
+        assert_eq!(settings.choice(&DEFAULT_SORT), "name");
+    }
+
+    #[test]
+    fn a_file_sets_switches_and_choices() {
+        let (settings, problems) = load(
+            "[general]\nreopen = false\n\n[files]\nfolders_on_top = false\ndefault_sort = \"size-reversed\"\n",
+        );
+
+        assert_eq!(problems, []);
+        assert!(!settings.switch(&REOPEN));
+        assert!(!settings.switch(&FOLDERS_ON_TOP));
+        assert_eq!(settings.choice(&DEFAULT_SORT), "size-reversed");
+    }
+
+    #[test]
+    fn dotted_keys_and_inline_tables_count_too() {
+        let (settings, problems) =
+            load("general.reopen = false\nfiles = { folders_on_top = false }\n");
+
+        assert_eq!(problems, []);
+        assert!(!settings.switch(&REOPEN));
+        assert!(!settings.switch(&FOLDERS_ON_TOP));
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_says_where() {
+        let problem =
+            Settings::load("[files]\nfolders_on_top true\n", &Settings::default()).unwrap_err();
+
+        assert_eq!(problem.line, 2);
+    }
+
+    #[test]
+    fn an_unknown_key_is_named_with_its_line_and_the_rest_apply() {
+        let (settings, problems) =
+            load("[general]\nreopen = false\nwhatever = 1\n\n[look]\ntheme = \"x\"\n");
+
+        assert!(!settings.switch(&REOPEN));
+        assert_eq!(
+            problems,
+            [
+                Problem {
+                    line: 3,
+                    message: "unknown setting `general.whatever`".into()
+                },
+                Problem {
+                    line: 6,
+                    message: "unknown setting `look.theme`".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bad_value_keeps_the_last_good_one() {
+        let mut previous = Settings::default();
+        previous.set(&FOLDERS_ON_TOP, Value::Switch(false));
+
+        let (settings, problems) = Settings::load(
+            "[files]\nfolders_on_top = \"yes\"\ndefault_sort = \"sideways\"\n",
+            &previous,
+        )
+        .unwrap();
+
+        assert!(!settings.switch(&FOLDERS_ON_TOP), "kept from before");
+        assert_eq!(settings.choice(&DEFAULT_SORT), "name");
+        assert_eq!(
+            problems,
+            [
+                Problem { line: 2, message: "`files.folders_on_top` is true or false".into() },
+                Problem {
+                    line: 3,
+                    message: "`files.default_sort` is one of name, name-reversed, size, size-reversed, modified, modified-reversed".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn writing_changes_only_that_setting_and_keeps_comments() {
+        let text = "# mine\n[files]\n# why\nfolders_on_top = false   # keep\n\n[general]\nreopen = false\n";
+
+        let written = write(text, &DEFAULT_SORT, Value::Choice(2)).unwrap();
+
+        assert_eq!(
+            written,
+            "# mine\n[files]\n# why\nfolders_on_top = false   # keep\ndefault_sort = \"size\"\n\n[general]\nreopen = false\n"
+        );
+    }
+
+    #[test]
+    fn writing_a_default_takes_its_line_out_and_an_emptied_table() {
+        let text = "[files]\nfolders_on_top = false\n\n[general]\nreopen = false\n";
+
+        let written = write(text, &FOLDERS_ON_TOP, Value::Switch(true)).unwrap();
+
+        assert_eq!(written, "[general]\nreopen = false\n");
+    }
+
+    #[test]
+    fn writing_without_a_file_starts_one_with_the_header() {
+        let written = write("", &REOPEN, Value::Switch(false)).unwrap();
+
+        assert_eq!(written, format!("{HEADER}\n[general]\nreopen = false\n"));
+        assert!(!load(&written).0.switch(&REOPEN));
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_is_not_written() {
+        assert!(write("[files\n", &REOPEN, Value::Switch(false)).is_err());
+    }
+
+    #[test]
+    fn switches_flip_and_choices_step_round() {
+        assert_eq!(
+            REOPEN.next(Value::Switch(true), false),
+            Value::Switch(false)
+        );
+        assert_eq!(DEFAULT_SORT.next(Value::Choice(5), false), Value::Choice(0));
+        assert_eq!(DEFAULT_SORT.next(Value::Choice(0), true), Value::Choice(5));
+        assert_eq!(DEFAULT_SORT.next(Value::Choice(1), false), Value::Choice(2));
+    }
+
+    #[test]
+    fn values_show_as_on_off_or_their_label() {
+        assert_eq!(REOPEN.show(Value::Switch(true)), "on");
+        assert_eq!(REOPEN.show(Value::Switch(false)), "off");
+        assert_eq!(DEFAULT_SORT.show(Value::Choice(4)), "Modified newest first");
+    }
+
+    #[test]
+    fn every_setting_has_a_page_table_and_a_unique_name() {
+        let names: std::collections::HashSet<String> = ALL.iter().map(|s| s.name()).collect();
+        assert_eq!(names.len(), ALL.len());
+        for setting in ALL {
+            assert!(Page::ALL.contains(&setting.page));
+        }
+    }
+
+    #[test]
+    fn the_folders_are_named_spud() {
+        assert!(dir().is_some_and(|d| d.ends_with("spud")));
+        assert!(state_dir().is_some_and(|d| d.ends_with("spud")));
+        if cfg!(target_os = "macos") && std::env::var_os("XDG_CONFIG_HOME").is_none() {
+            assert_eq!(
+                dir(),
+                Some(std::env::home_dir().unwrap().join(".config").join("spud"))
+            );
+        }
+    }
+}
