@@ -28,7 +28,7 @@ use spud_core::{
     undo::{self, Done},
 };
 
-use crate::pane::Pane;
+use crate::pane::{Pane, folder_name};
 use crate::theme as ink;
 use crate::workspace;
 
@@ -58,6 +58,12 @@ pub(crate) const CONTEXT: &str = "Jobs";
 const QUIT: &str = "QuitPrompt";
 /// How often running jobs' progress is read for the strip and the drawer.
 const TICK: Duration = Duration::from_millis(250);
+/// How notes name the undo key.
+const UNDO: &str = if cfg!(target_os = "macos") {
+    "⌘Z"
+} else {
+    "Ctrl+Z"
+};
 /// Readings kept for the speed, so it averages over the last three seconds.
 const SAMPLES: usize = 12;
 /// Height of a job's row and of a row in its conflict list, and how many
@@ -128,6 +134,9 @@ struct Job {
     /// For a job that undoes an operation: what the operation did, and the
     /// operation in words. Such a job does only that.
     undo: Option<(Done, String)>,
+    /// Whether the job tells its origin what it did once it finishes
+    /// without problems, as no bar said what it would do.
+    says_done: bool,
     /// The folder the job's items were picked in. Settling a conflict inside
     /// a moved folder moves a nested item; the folders it leaves empty are
     /// removed up to here.
@@ -252,12 +261,24 @@ impl Jobs {
         origin: WeakEntity<Pane>,
         cx: &mut Context<Self>,
     ) {
-        let within = sources
-            .first()
-            .and_then(|s| s.parent())
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
+        let within = picked_in(&sources);
         self.queue(Job::new(how, sources, dests, on_clash, origin, within), cx);
+    }
+
+    /// Queues copying `sources`, dropped on `origin`, to `dests`, as
+    /// [`Jobs::add`] does with clashes left to decide on; once it finishes
+    /// without problems, it tells `origin` what it copied.
+    pub fn add_dropped(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dests: Vec<PathBuf>,
+        origin: WeakEntity<Pane>,
+        cx: &mut Context<Self>,
+    ) {
+        let within = picked_in(&sources);
+        let mut job = Job::new(Transfer::Copy, sources, dests, Clash::Ask, origin, within);
+        job.says_done = true;
+        self.queue(job, cx);
     }
 
     fn queue(&mut self, job: Job, cx: &mut Context<Self>) {
@@ -419,7 +440,7 @@ impl Jobs {
             return;
         };
         let job = &self.list[ix];
-        let (changed, message) = match &job.undo {
+        let (changed, mut message) = match &job.undo {
             Some((done, what)) => (done.folders(), Some(undone(what, &report))),
             None => {
                 let moved_from = job.sources.iter().filter(|_| job.how == Transfer::Move);
@@ -437,6 +458,8 @@ impl Jobs {
                 (changed, None)
             }
         };
+        let clean = !report.has_problems() && !report.cancelled;
+        let mut undoable = false;
         if matches!(&self.last, Last::Running(p) if Arc::ptr_eq(p, progress)) {
             let placed = std::mem::take(&mut report.placed);
             let made = std::mem::take(&mut report.made);
@@ -448,10 +471,22 @@ impl Jobs {
                     made,
                     at,
                 };
+                undoable = true;
                 Last::Did(done, format!("{verb} of {what} to {to}"))
             } else {
                 Last::Nothing
             };
+        }
+        if job.says_done && clean {
+            let (_, what, _) = job.parts();
+            let to = job.dests.first().and_then(|d| d.parent());
+            let to = to.map(folder_name).unwrap_or_default();
+            let undo = if undoable {
+                format!(" \u{b7} {UNDO} undoes")
+            } else {
+                String::new()
+            };
+            message = Some(format!("Copied {what} to {to}{undo}"));
         }
         cx.emit(JobDone {
             origin: job.origin.clone(),
@@ -950,6 +985,15 @@ impl Jobs {
     }
 }
 
+/// The folder the items `sources` were picked in: the first one's.
+fn picked_in(sources: &[PathBuf]) -> PathBuf {
+    sources
+        .first()
+        .and_then(|s| s.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+}
+
 /// What the status line says after undoing `what`, naming the items left alone.
 fn undone(what: &str, report: &Report) -> String {
     let verb = if report.cancelled {
@@ -1019,6 +1063,7 @@ impl Job {
             on_clash,
             for_good: false,
             undo: None,
+            says_done: false,
             within,
             disks,
             origin,

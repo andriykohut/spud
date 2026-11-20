@@ -186,7 +186,10 @@ struct Files {
     scale: f32,
     /// The order `entries` are in.
     sort: Sort,
-    /// The pane, told when a header is clicked and when a drag out of the window fails.
+    /// The folder row lit as where files dragged over the pane would go.
+    drop_row: Option<usize>,
+    /// The pane, told when a header is clicked, when files are dragged over
+    /// a folder row, and when a drag out of the window fails.
     pane: WeakEntity<Pane>,
 }
 
@@ -394,6 +397,7 @@ impl TableDelegate for Files {
             (ink::CURSOR_INACTIVE, rgb(ink::TICK_INACTIVE).into())
         };
         let marked = theme.yellow;
+        let accent = theme.blue;
         let renaming = self.rename.as_ref().is_some_and(|(row, _)| *row == row_ix);
         let row = div()
             .id(("row", row_ix))
@@ -426,11 +430,36 @@ impl TableDelegate for Files {
                         .rounded_full()
                         .bg(marked),
                 )
+            })
+            .when(self.drop_row == Some(row_ix), |row| {
+                row.child(
+                    div()
+                        .id(("drop-row", row_ix))
+                        .test_support()
+                        .absolute()
+                        .inset_0()
+                        .bg(accent.opacity(0.14)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(ink::scaled(3.))
+                        .bottom(ink::scaled(3.))
+                        .w(ink::scaled(2.))
+                        .rounded(ink::scaled(1.))
+                        .bg(accent),
+                )
             });
         // Clicks and drags in the rename field edit the name, not the marks.
         if renaming {
             return row;
         }
+        // The pane decides whether the row is a folder's that takes the files (see
+        // `Pane::drop_target`).
+        let row = row.on_drag_move(cx.listener(claim_drop::<ExternalPaths>(row_ix)));
+        #[cfg(not(windows))]
+        let row = row.on_drag_move(cx.listener(claim_drop::<DraggedRows>(row_ix)));
         let row = row
             .on_mouse_down(
                 MouseButton::Left,
@@ -553,6 +582,55 @@ pub(crate) struct DraggedRows {
     row: usize,
 }
 
+#[cfg(not(windows))]
+impl DraggedRows {
+    /// The items being dragged; none once their list is gone.
+    fn paths(&self, cx: &App) -> Vec<PathBuf> {
+        self.table.upgrade().map_or_else(Vec::new, |table| {
+            let files = table.read(cx).delegate();
+            files.dragged(self.row).map(|e| e.path.clone()).collect()
+        })
+    }
+}
+
+/// An element over all of `pane` that hands it files let go of over it.
+///
+/// GPUI's own `on_drop` takes only drops on an element it counts as hovered,
+/// and after a key press it counts none hovered until the mouse moves; a drag
+/// from another app doesn't count as moving it. So a drop right after typing
+/// would be lost.
+fn drop_catcher(pane: WeakEntity<Pane>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble
+                    && cx.has_active_drag()
+                    && bounds.contains(&ev.position)
+                {
+                    let _ = pane.update(cx, Pane::take_drop);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+/// What row `row` does as files dragged over the pane, as a drag of `T`,
+/// move: tells the pane they're on it while the pointer is.
+fn claim_drop<T: 'static>(
+    row: usize,
+) -> impl Fn(&mut TableState<Files>, &DragMoveEvent<T>, &mut Window, &mut Context<TableState<Files>>)
++ 'static {
+    move |table, ev, _, cx| {
+        if ev.bounds.contains(&ev.event.position) {
+            let pane = table.delegate().pane.clone();
+            let _ = pane.update(cx, |pane, cx| pane.drag_over_row(row, cx));
+        }
+    }
+}
+
 /// What a drag out of a file list shows at the pointer while inside the
 /// window: the file's name, or how many items go.
 #[cfg(not(windows))]
@@ -652,6 +730,22 @@ struct GoTo {
     _lookup: Task<()>,
 }
 
+/// Files being dragged over a pane.
+struct Dropping {
+    paths: Vec<PathBuf>,
+    /// The row under the pointer.
+    row: Option<usize>,
+}
+
+/// Where files dragged over a pane would go.
+struct DropTarget {
+    folder: PathBuf,
+    /// The folder's row, when they'd go into a listed folder rather than the one shown.
+    row: Option<usize>,
+    /// The ones that would be copied: those not in `folder` already.
+    going: Vec<PathBuf>,
+}
+
 /// Folders whose contents a file operation in a pane changed.
 pub struct Changed(pub Vec<PathBuf>);
 
@@ -705,6 +799,8 @@ pub struct Pane {
     /// The text field in the bottom bar and what it's for.
     bar: Option<(Bar, Entity<InputState>)>,
     go_to: Option<GoTo>,
+    /// Files being dragged over the pane.
+    dropping: Option<Dropping>,
     /// Whether hidden items are listed, as the settings said when the folder was last listed.
     show_hidden: bool,
     /// Where copies and moves go to run.
@@ -741,6 +837,7 @@ impl Pane {
             name_width: px(360.),
             scale: 1.,
             sort,
+            drop_row: None,
             pane: cx.weak_entity(),
         };
         // A click on a header sorts by its column; selecting the column would take the cursor
@@ -805,6 +902,7 @@ impl Pane {
             prompt_focus,
             bar: None,
             go_to: None,
+            dropping: None,
             show_hidden: Store::get(cx).switch(&SHOW_HIDDEN),
             jobs,
             watching,
@@ -970,17 +1068,7 @@ impl Pane {
     /// they come from. A copy into its own folder gets a number, as
     /// `a (2).txt`; a move into its own folder leaves it be.
     pub fn paste(&mut self, how: Transfer, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let mut by_folder: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
-        for source in sources {
-            let (Some(from), Some(_)) = (source.parent(), source.file_name()) else {
-                continue;
-            };
-            match by_folder.iter_mut().find(|(f, _)| f == from) {
-                Some((_, group)) => group.push(source),
-                None => by_folder.push((from.to_path_buf(), vec![source])),
-            }
-        }
-        for (from, sources) in by_folder {
+        for (from, sources) in by_folder(sources) {
             let here = same_folder(&from, &self.dir);
             if here && how == Transfer::Move {
                 continue;
@@ -1003,6 +1091,71 @@ impl Pane {
             let origin = cx.weak_entity();
             self.jobs.update(cx, |jobs, cx| {
                 jobs.add(how, sources, dests, Clash::Ask, origin, cx);
+            });
+        }
+    }
+
+    /// Notes the files at `paths` being dragged over the pane, or with
+    /// `None` that none are; a drag without files counts as none.
+    fn drag_over(&mut self, paths: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
+        let dropping = paths
+            .filter(|paths| !paths.is_empty())
+            .map(|paths| Dropping { paths, row: None });
+        if self.dropping.is_none() && dropping.is_none() {
+            return;
+        }
+        // Each move starts over; a folder row under the pointer claims it after this.
+        self.dropping = dropping;
+        cx.notify();
+    }
+
+    /// Notes the files dragged over the pane being on row `row`.
+    fn drag_over_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        if let Some(dropping) = &mut self.dropping {
+            dropping.row = Some(row);
+            cx.notify();
+        }
+    }
+
+    /// Where the files `dropping` says would go: into the folder row they're
+    /// on, unless it's one of them, or else into the folder shown.
+    fn drop_target(&self, dropping: &Dropping, cx: &App) -> DropTarget {
+        let entries = &self.table.read(cx).delegate().entries;
+        let row = dropping.row.filter(|&ix| {
+            entries
+                .get(ix)
+                .is_some_and(|e| e.is_dir && !dropping.paths.contains(&e.path))
+        });
+        let folder = row.map_or_else(|| self.dir.clone(), |ix| entries[ix].path.clone());
+        let going = dropping
+            .paths
+            .iter()
+            .filter(|p| p.parent() != Some(folder.as_path()))
+            .cloned()
+            .collect();
+        DropTarget { folder, row, going }
+    }
+
+    /// Copies the files dragged over the pane, now dropped, where they were
+    /// shown to go: a job per folder they come from.
+    fn take_drop(&mut self, cx: &mut Context<Self>) {
+        let Some(dropping) = self.dropping.take() else {
+            return;
+        };
+        cx.notify();
+        let DropTarget { folder, going, .. } = self.drop_target(&dropping, cx);
+        for (_, sources) in by_folder(going) {
+            let dests: Vec<PathBuf> = sources
+                .iter()
+                .map(|s| folder.join(s.file_name().unwrap_or_default()))
+                .collect();
+            if let Err(problem) = transfer::check(&sources, &dests) {
+                self.set_note(problem, cx);
+                continue;
+            }
+            let origin = cx.weak_entity();
+            self.jobs.update(cx, |jobs, cx| {
+                jobs.add_dropped(sources, dests, origin, cx);
             });
         }
     }
@@ -1874,6 +2027,22 @@ impl Render for Pane {
             _ => count.to_string(),
         };
         let cursor = table.selected_row();
+        // Files dragged over the pane, while a drag is on: a drag that ended elsewhere may not
+        // have said so here.
+        let drop_to = self
+            .dropping
+            .as_ref()
+            .filter(|_| cx.has_active_drag())
+            .map(|dropping| self.drop_target(dropping, cx));
+        let drop_row = drop_to.as_ref().and_then(|to| to.row);
+        let hint = drop_to.as_ref().map(|to| {
+            let name = folder_name(&to.folder);
+            if to.going.is_empty() {
+                format!("Already in {name}")
+            } else {
+                format!("Copy {} to {name}", what(&to.going))
+            }
+        });
         // Half the window, less the margin and the gap the workspace leaves.
         let scaled = |pixels: f32| ink::scaled_px(pixels, window);
         let scale = window.rem_size() / px(ink::BASE);
@@ -1883,6 +2052,7 @@ impl Render for Pane {
             let files = table.delegate_mut();
             files.cursor = cursor;
             files.active = active;
+            files.drop_row = drop_row;
             if files.name_width != name_width || files.scale != scale {
                 files.name_width = name_width;
                 files.scale = scale;
@@ -1890,6 +2060,7 @@ impl Render for Pane {
             }
         });
         let theme = cx.theme();
+        let accent = theme.blue;
         let mut parts = path_parts(&self.dir);
         // A path too long for the bar loses its outer folders, so the folder shown stays in view.
         let room = width - scaled(28.);
@@ -1982,7 +2153,22 @@ impl Render for Pane {
                 Store::set(&SHOW_HIDDEN, Value::Switch(!shown), cx);
             }))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_drag_move(
+                cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    let inside = ev.bounds.contains(&ev.event.position);
+                    let paths = inside.then(|| ev.drag(cx).paths().to_vec());
+                    this.drag_over(paths, cx);
+                }),
+            )
             .map(|root| {
+                #[cfg(not(windows))]
+                let root = root.on_drag_move(cx.listener(
+                    |this, ev: &DragMoveEvent<DraggedRows>, _, cx| {
+                        let inside = ev.bounds.contains(&ev.event.position);
+                        let paths = inside.then(|| ev.drag(cx).paths(cx));
+                        this.drag_over(paths, cx);
+                    },
+                ));
                 #[cfg(target_os = "linux")]
                 let root = root.on_drag_move(cx.listener(Self::drag_out_of_window));
                 root
@@ -2161,51 +2347,75 @@ impl Render for Pane {
                         .font_family(mono)
                         .text_size(theme.mono_font_size)
                         .text_color(rgb(ink::QUIET))
-                        .children(
-                            self.busy
-                                .as_ref()
-                                .map(|busy| div().flex_none().child(busy.to_string())),
-                        )
-                        .children(self.finding().then(|| {
-                            let find = format!("find: {}", self.find);
-                            div()
-                                .id("pane-find")
-                                .flex_none()
-                                .aria_label(find.clone())
-                                .child(find)
-                                .test_support()
-                        }))
-                        .children(self.note.clone().map(|note| {
-                            div()
-                                .id("pane-note")
-                                .flex_none()
-                                .aria_label(note.clone())
-                                .text_color(theme.foreground)
-                                .child(note)
-                                .test_support()
-                        }))
-                        .child(
-                            div()
-                                .id("pane-summary")
-                                .flex_none()
-                                .aria_label(summary.clone())
-                                .when(marked, |summary| summary.text_color(theme.yellow))
-                                .child(summary)
-                                .test_support(),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .id("pane-position")
-                                .flex_none()
-                                .aria_label(position.clone())
-                                .child(position)
-                                .test_support(),
-                        )
+                        .map(|status| match &hint {
+                            // While files are dragged over the pane, it says only where they'd go.
+                            Some(hint) => status.child(
+                                div()
+                                    .id("pane-drop")
+                                    .flex_none()
+                                    .aria_label(hint.clone())
+                                    .text_color(theme.foreground)
+                                    .child(hint.clone())
+                                    .test_support(),
+                            ),
+                            None => status
+                                .children(
+                                    self.busy
+                                        .as_ref()
+                                        .map(|busy| div().flex_none().child(busy.to_string())),
+                                )
+                                .children(self.finding().then(|| {
+                                    let find = format!("find: {}", self.find);
+                                    div()
+                                        .id("pane-find")
+                                        .flex_none()
+                                        .aria_label(find.clone())
+                                        .child(find)
+                                        .test_support()
+                                }))
+                                .children(self.note.clone().map(|note| {
+                                    div()
+                                        .id("pane-note")
+                                        .flex_none()
+                                        .aria_label(note.clone())
+                                        .text_color(theme.foreground)
+                                        .child(note)
+                                        .test_support()
+                                }))
+                                .child(
+                                    div()
+                                        .id("pane-summary")
+                                        .flex_none()
+                                        .aria_label(summary.clone())
+                                        .when(marked, |summary| summary.text_color(theme.yellow))
+                                        .child(summary)
+                                        .test_support(),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .id("pane-position")
+                                        .flex_none()
+                                        .aria_label(position.clone())
+                                        .child(position)
+                                        .test_support(),
+                                ),
+                        })
                         .into_any_element(),
                 },
             })
             .children(self.suggestion_list(cx))
+            .child(drop_catcher(cx.weak_entity()))
+            .children(drop_to.filter(|to| to.row.is_none()).map(|_| {
+                div()
+                    .id("drop-outline")
+                    .test_support()
+                    .absolute()
+                    .inset_0()
+                    .rounded_t(ink::scaled(6.))
+                    .border_1()
+                    .border_color(accent)
+            }))
     }
 }
 
@@ -2412,6 +2622,30 @@ pub fn what(paths: &[PathBuf]) -> String {
             .map_or("1 item".into(), |n| n.to_string_lossy().into_owned()),
         many => format!("{} items", many.len()),
     }
+}
+
+/// How messages name the folder at `path`: its name, or the whole path for a drive's root.
+pub fn folder_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// `sources` grouped by the folder each is in, in the order first met;
+/// paths without a parent or a name are left out.
+fn by_folder(sources: Vec<PathBuf>) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    for source in sources {
+        let (Some(from), Some(_)) = (source.parent(), source.file_name()) else {
+            continue;
+        };
+        match groups.iter_mut().find(|(f, _)| f == from) {
+            Some((_, group)) => group.push(source),
+            None => groups.push((from.to_path_buf(), vec![source])),
+        }
+    }
+    groups
 }
 
 /// Whether `a` and `b` name one folder, however they're spelled.
@@ -3073,6 +3307,166 @@ mod tests {
             self
         }
 
+        /// Files `names` made in the right pane's folder, for a test to drag
+        /// in as if from another app.
+        fn files_elsewhere(&self, names: &[&str]) -> Vec<PathBuf> {
+            names
+                .iter()
+                .map(|name| {
+                    let path = self.other.join(name);
+                    fs::write(&path, *name).unwrap();
+                    path
+                })
+                .collect()
+        }
+
+        /// A spot on the left pane's row `ix`.
+        fn on_row(&mut self, ix: usize) -> Point<Pixels> {
+            self.left_bounds(("row", ix)).unwrap().center()
+        }
+
+        /// A spot in the left pane's empty space, below its rows.
+        fn below_rows(&mut self) -> Point<Pixels> {
+            let left = self.pane.entity_id();
+            self.below_rows_in(left)
+        }
+
+        /// A spot in the right pane's empty space, below its rows.
+        fn below_other_rows(&mut self) -> Point<Pixels> {
+            let right = self.other_pane.entity_id();
+            self.below_rows_in(right)
+        }
+
+        fn below_rows_in(&mut self, pane: EntityId) -> Point<Pixels> {
+            let status = self.bounds_in(pane, "pane-status").unwrap();
+            point(status.center().x, status.top() - px(20.))
+        }
+
+        /// Hands the window file drag events one after another, as the OS
+        /// does, then lets what they started run.
+        fn file_drags(&mut self, events: impl IntoIterator<Item = FileDropEvent>) -> &mut Self {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    for event in events {
+                        window.dispatch_event(PlatformInput::FileDrop(event), cx);
+                    }
+                })
+                .unwrap();
+            self.cx.run_until_parked();
+            self
+        }
+
+        fn file_drag(&mut self, event: FileDropEvent) -> &mut Self {
+            self.file_drags([event])
+        }
+
+        /// Drags the files at `paths` in from another app and holds them at `at`.
+        fn hover_files(&mut self, paths: &[PathBuf], at: Point<Pixels>) -> &mut Self {
+            self.file_drags(hovering(paths, at))
+        }
+
+        /// Drags the files at `paths` in from another app and lets go at `at`.
+        fn drop_files(&mut self, paths: &[PathBuf], at: Point<Pixels>) -> &mut Self {
+            self.file_drags(dropping(paths, at))
+        }
+
+        /// What the left pane's status line says while files are dragged
+        /// over it; empty when it says nothing about a drop.
+        fn drop_hint(&mut self) -> String {
+            let left = self.pane.entity_id();
+            self.label_in(left, "pane-drop")
+        }
+
+        /// The accessible label of the element with `id` drawn by the pane
+        /// `pane`; empty if it isn't shown.
+        fn label_in(&mut self, pane: EntityId, id: impl Into<ElementId>) -> String {
+            let id = id.into();
+            let pane = ElementId::View(pane);
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let elements = window.elements();
+                    let found = elements
+                        .iter()
+                        .find(|e| e.path().last() == Some(&id) && e.path().contains(&pane))?;
+                    Some(found.label().unwrap_or_default().to_string())
+                })
+                .unwrap()
+                .unwrap_or_default()
+        }
+
+        /// The left pane's cursor row.
+        fn cursor_row(&mut self) -> Option<usize> {
+            self.cx
+                .update(|cx| self.pane.read(cx).viewable(cx).map(|(_, row)| row))
+        }
+
+        /// Drags with the mouse from `from` to `to`, holding the button.
+        #[cfg(not(windows))]
+        fn drag_mouse(&mut self, from: Point<Pixels>, to: Point<Pixels>) -> &mut Self {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let none = Modifiers::default();
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: from,
+                            modifiers: none,
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    for at in [from + point(px(0.), px(8.)), to] {
+                        window.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: at,
+                                pressed_button: Some(MouseButton::Left),
+                                modifiers: none,
+                            }),
+                            cx,
+                        );
+                        window.render_frame(cx);
+                    }
+                })
+                .unwrap();
+            self.cx.run_until_parked();
+            self
+        }
+
+        /// Lets go of the mouse button at `at`.
+        #[cfg(not(windows))]
+        fn release_mouse(&mut self, at: Point<Pixels>) -> &mut Self {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: at,
+                            modifiers: Modifiers::default(),
+                            click_count: 1,
+                        }),
+                        cx,
+                    );
+                })
+                .unwrap();
+            self.cx.run_until_parked();
+            self
+        }
+
+        /// Whether the left pane is outlined for files dragged over it.
+        fn outlined(&mut self) -> bool {
+            self.left_bounds("drop-outline").is_some()
+        }
+
+        /// The left pane's rows lit for files dragged over them.
+        fn lit_for_drop(&mut self) -> Vec<usize> {
+            (0..self.listed().len())
+                .filter(|&ix| self.left_bounds(("drop-row", ix)).is_some())
+                .collect()
+        }
+
         /// Clicks row `ix` while holding `modifiers`.
         fn click(&mut self, ix: usize, modifiers: Modifiers) -> &mut Self {
             self.cx
@@ -3245,6 +3639,24 @@ mod tests {
                     .collect()
             })
         }
+    }
+
+    /// The events of the files at `paths` dragged in from another app to `at`.
+    fn hovering(paths: &[PathBuf], at: Point<Pixels>) -> [FileDropEvent; 2] {
+        let paths = ExternalPaths(paths.iter().cloned().collect());
+        [
+            FileDropEvent::Entered {
+                position: at,
+                paths,
+            },
+            FileDropEvent::Pending { position: at },
+        ]
+    }
+
+    /// The events of the files at `paths` dragged in from another app and dropped at `at`.
+    fn dropping(paths: &[PathBuf], at: Point<Pixels>) -> [FileDropEvent; 3] {
+        let [entered, pending] = hovering(paths, at);
+        [entered, pending, FileDropEvent::Submit { position: at }]
     }
 
     /// Cmd on a Mac, Ctrl elsewhere.
@@ -5806,5 +6218,333 @@ mod tests {
             .type_text("default text size")
             .press("enter");
         assert!(!ui.settings_file().contains("text_size"));
+    }
+
+    #[gpui_kit::test]
+    fn files_dropped_on_empty_space_are_copied_into_the_panes_folder(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-here");
+        let files = ui.files_elsewhere(&["x.txt", "y.txt"]);
+        let at = ui.below_rows();
+        ui.drop_files(&files, at);
+        assert_eq!(fs::read_to_string(ui.dir.join("x.txt")).unwrap(), "x.txt");
+        assert!(ui.dir.join("y.txt").is_file());
+        assert!(files.iter().all(|f| f.is_file()), "the originals stay");
+    }
+
+    #[gpui_kit::test]
+    fn files_dropped_on_a_folder_row_go_into_that_folder(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-folder");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.on_row(0);
+        ui.drop_files(&files, at);
+        assert!(ui.dir.join("dir").join("x.txt").is_file());
+        assert!(!ui.exists("x.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn files_dropped_on_a_file_row_go_into_the_panes_folder(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-file-row");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.on_row(1);
+        ui.drop_files(&files, at);
+        assert!(ui.exists("x.txt"));
+        assert!(ui.exists("a.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn files_dropped_on_the_other_pane_go_into_its_folder(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-right");
+        let from = ui.dir.join("a.txt");
+        let right = ui.other_pane.entity_id();
+        let status = ui.bounds_in(right, "pane-status").unwrap();
+        let at = point(status.center().x, status.top() - px(20.));
+        ui.drop_files(&[from], at);
+        assert!(ui.other.join("a.txt").is_file());
+        assert!(ui.exists("a.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn files_over_a_folder_row_light_it_and_say_where_they_go(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-hover-row");
+        let files = ui.files_elsewhere(&["x.txt", "y.txt", "z.txt"]);
+        let at = ui.on_row(0);
+        ui.hover_files(&files, at);
+        assert_eq!(ui.lit_for_drop(), [0]);
+        assert!(!ui.outlined());
+        assert_eq!(ui.drop_hint(), "Copy 3 items to dir");
+    }
+
+    #[gpui_kit::test]
+    fn files_over_empty_space_outline_the_pane_and_say_where_they_go(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-hover-pane");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.below_rows();
+        ui.hover_files(&files, at);
+        assert!(ui.outlined());
+        assert!(ui.lit_for_drop().is_empty());
+        let folder = ui.dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(ui.drop_hint(), format!("Copy x.txt to {folder}"));
+    }
+
+    #[gpui_kit::test]
+    fn files_over_a_file_row_outline_the_pane(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-hover-file");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.on_row(2);
+        ui.hover_files(&files, at);
+        assert!(ui.outlined());
+        assert!(ui.lit_for_drop().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn moving_the_files_off_a_folder_row_moves_the_light(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-hover-move");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let (folder, empty) = (ui.on_row(0), ui.below_rows());
+        ui.hover_files(&files, folder)
+            .file_drag(FileDropEvent::Pending { position: empty });
+        assert!(ui.lit_for_drop().is_empty());
+        assert!(ui.outlined());
+        let folder = ui.dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(ui.drop_hint(), format!("Copy x.txt to {folder}"));
+    }
+
+    #[gpui_kit::test]
+    fn files_over_the_other_pane_leave_this_one_alone(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-hover-other");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let here = ui.below_rows();
+        let right = ui.other_pane.entity_id();
+        let status = ui.bounds_in(right, "pane-status").unwrap();
+        let there = point(status.center().x, status.top() - px(20.));
+        ui.hover_files(&files, here)
+            .file_drag(FileDropEvent::Pending { position: there });
+        assert!(!ui.outlined());
+        assert_eq!(ui.drop_hint(), "");
+        assert!(ui.bounds_in(right, "drop-outline").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn files_taken_back_out_of_the_window_leave_no_trace(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-hover-exit");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.on_row(0);
+        ui.hover_files(&files, at).file_drag(FileDropEvent::Exited);
+        assert!(ui.lit_for_drop().is_empty());
+        assert!(!ui.outlined());
+        assert_eq!(ui.drop_hint(), "");
+        ui.click_at(at);
+        assert!(!ui.dir.join("dir").join("x.txt").exists());
+    }
+
+    #[gpui_kit::test]
+    fn files_let_go_outside_the_panes_go_nowhere(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-outside");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.below_rows();
+        let status = ui.left_bounds("pane-status").unwrap();
+        let outside = point(status.center().x, status.bottom() + px(6.));
+        ui.hover_files(&files, at)
+            .file_drag(FileDropEvent::Submit { position: outside });
+        assert!(!ui.exists("x.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn a_drop_leaves_no_trace(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-after");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.on_row(0);
+        ui.drop_files(&files, at);
+        assert!(ui.lit_for_drop().is_empty());
+        assert!(!ui.outlined());
+        assert_eq!(ui.drop_hint(), "");
+    }
+
+    #[gpui_kit::test]
+    fn files_already_in_the_folder_are_left_alone(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-same");
+        let files = [ui.dir.join("a.txt"), ui.dir.join("b.txt")];
+        let at = ui.below_rows();
+        ui.hover_files(&files, at);
+        let folder = ui.dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(ui.drop_hint(), format!("Already in {folder}"));
+        let before = ui.listed();
+        ui.file_drag(FileDropEvent::Submit { position: at });
+        assert_eq!(ui.listed(), before);
+        assert!(!ui.shows("jobs-strip"));
+    }
+
+    #[gpui_kit::test]
+    fn only_the_items_not_there_yet_count(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-some");
+        let mut files = ui.files_elsewhere(&["x.txt"]);
+        files.push(ui.dir.join("a.txt"));
+        let at = ui.below_rows();
+        ui.hover_files(&files, at);
+        assert!(ui.drop_hint().starts_with("Copy x.txt to "));
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_over_its_own_row_goes_to_the_folder_shown(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-own-row");
+        let files = [ui.dir.join("dir")];
+        let at = ui.on_row(0);
+        ui.hover_files(&files, at);
+        assert!(ui.lit_for_drop().is_empty());
+        assert!(ui.outlined());
+        assert!(ui.drop_hint().starts_with("Already in "));
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_dropped_inside_itself_says_it_cant_go(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-inside");
+        fs::create_dir(ui.dir.join("dir").join("sub")).unwrap();
+        ui.press("enter");
+        let sub = ui.listed().iter().position(|n| n == "sub").unwrap();
+        let (files, at) = ([ui.dir.join("dir")], ui.on_row(sub));
+        ui.drop_files(&files, at);
+        assert_eq!(ui.note(), "Can't put a folder inside itself");
+        assert!(!ui.dir.join("dir").join("sub").join("dir").exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_without_files_is_ignored(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-text");
+        let at = ui.on_row(0);
+        ui.hover_files(&[], at);
+        assert!(ui.lit_for_drop().is_empty());
+        assert!(!ui.outlined());
+        assert_eq!(ui.drop_hint(), "");
+    }
+
+    #[gpui_kit::test]
+    fn a_finished_drop_says_what_it_copied(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-note");
+        let files = ui.files_elsewhere(&["x.txt", "y.txt"]);
+        let at = ui.on_row(0);
+        ui.drop_files(&files, at);
+        let undo = if cfg!(target_os = "macos") {
+            "⌘Z"
+        } else {
+            "Ctrl+Z"
+        };
+        assert_eq!(
+            ui.note(),
+            format!("Copied 2 items to dir \u{b7} {undo} undoes")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn undo_removes_what_a_drop_copied(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-undo");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.below_rows();
+        ui.drop_files(&files, at);
+        assert!(ui.exists("x.txt"));
+        ui.press("secondary-z");
+        assert!(!ui.exists("x.txt"));
+        assert!(files[0].is_file());
+    }
+
+    #[gpui_kit::test]
+    fn only_the_drop_undo_would_undo_says_so(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-two");
+        let (first, second) = (ui.files_elsewhere(&["x.txt"]), [ui.dir.join("a.txt")]);
+        let (left, right) = (ui.below_rows(), ui.below_other_rows());
+        // Both are dropped before either job runs; Ctrl+Z undoes the later one.
+        let events = dropping(&first, left)
+            .into_iter()
+            .chain(dropping(&second, right));
+        ui.file_drags(events);
+        assert!(ui.exists("x.txt") && ui.other.join("a.txt").is_file());
+        let (left, right) = (ui.pane.entity_id(), ui.other_pane.entity_id());
+        assert!(
+            ui.label_in(left, "pane-note")
+                .starts_with("Copied x.txt to ")
+        );
+        assert!(!ui.label_in(left, "pane-note").contains("undoes"));
+        assert!(ui.label_in(right, "pane-note").ends_with("undoes"));
+    }
+
+    #[gpui_kit::test]
+    fn a_drop_onto_names_already_there_leaves_them_to_decide_on(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-clash");
+        fs::write(ui.dir.join("x.txt"), "keep me").unwrap();
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.below_rows();
+        ui.drop_files(&files, at);
+        assert_eq!(fs::read_to_string(ui.dir.join("x.txt")).unwrap(), "keep me");
+        assert!(ui.shows("jobs-strip"));
+        assert_eq!(ui.note(), "");
+    }
+
+    #[gpui_kit::test]
+    fn a_drop_keeps_the_cursor_and_the_marks(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-cursor");
+        ui.press("down insert insert");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.on_row(0);
+        ui.drop_files(&files, at);
+        assert_eq!(ui.targets(), ["a.txt", "b.txt"]);
+        assert_eq!(ui.cursor_row(), Some(3));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui_kit::test]
+    fn rows_dragged_to_the_other_pane_are_copied_there(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drag-across");
+        ui.press("down insert insert");
+        let (from, to) = (ui.on_row(1), ui.below_other_rows());
+        ui.drag_mouse(from, to);
+        let right = ui.other_pane.entity_id();
+        let folder = ui.other.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            ui.label_in(right, "pane-drop"),
+            format!("Copy 2 items to {folder}")
+        );
+        assert!(ui.bounds_in(right, "drop-outline").is_some());
+        assert_eq!(
+            ui.drop_hint(),
+            "",
+            "the pane they come from isn't where they go"
+        );
+        ui.release_mouse(to);
+        assert!(ui.other.join("a.txt").is_file() && ui.other.join("b.txt").is_file());
+        assert!(ui.exists("a.txt"), "the originals stay");
+    }
+
+    #[cfg(not(windows))]
+    #[gpui_kit::test]
+    fn a_row_dragged_onto_a_folder_in_its_pane_is_copied_into_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drag-into");
+        let (from, to) = (ui.on_row(1), ui.on_row(0));
+        ui.drag_mouse(from, to);
+        assert_eq!(ui.lit_for_drop(), [0]);
+        assert_eq!(ui.drop_hint(), "Copy a.txt to dir");
+        ui.release_mouse(to);
+        assert!(ui.dir.join("dir").join("a.txt").is_file());
+        assert!(ui.exists("a.txt"));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui_kit::test]
+    fn a_row_dragged_within_its_folder_goes_nowhere(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drag-stay");
+        let (from, to) = (ui.on_row(1), ui.on_row(3));
+        ui.drag_mouse(from, to);
+        assert!(ui.drop_hint().starts_with("Already in "));
+        let before = ui.listed();
+        ui.release_mouse(to);
+        assert_eq!(ui.listed(), before);
+    }
+
+    #[gpui_kit::test]
+    fn files_dropped_right_after_a_key_press_still_land(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "drop-after-key");
+        ui.press("down");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.below_rows();
+        ui.drop_files(&files, at);
+        assert!(ui.exists("x.txt"));
     }
 }
