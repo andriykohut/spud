@@ -24,7 +24,7 @@ use gpui_kit::{
 #[cfg(any(windows, target_os = "linux"))]
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
-    Entry, Marks, find_prefix, format_modified, format_size, goto, list_dir, ops,
+    Entry, Marks, Sort, SortBy, find_prefix, format_modified, format_size, goto, list_dir, ops,
     recycle::BIN,
     transfer::{self, Clash, Transfer},
     undo::Done,
@@ -62,7 +62,11 @@ actions!(
         ConfirmField,
         CancelField,
         NextClash,
-        PreviousClash
+        PreviousClash,
+        SortByName,
+        SortBySize,
+        SortByModified,
+        ReverseSort
     ]
 );
 
@@ -169,8 +173,9 @@ struct Files {
     cursor: Option<usize>,
     active: bool,
     name_width: Pixels,
-    /// The pane, told when a drag out of the window fails.
-    #[cfg(windows)]
+    /// The order `entries` are in.
+    sort: Sort,
+    /// The pane, told when a header is clicked and when a drag out of the window fails.
     pane: WeakEntity<Pane>,
 }
 
@@ -216,10 +221,60 @@ impl TableDelegate for Files {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        div()
+        // What the header is called, and each way round as its accessible name says it.
+        let (by, name, ways) = match col_ix {
+            0 => (SortBy::Name, "Name", ["A to Z", "Z to A"]),
+            1 => (SortBy::Size, "Size", ["smallest first", "largest first"]),
+            _ => (
+                SortBy::Modified,
+                "Modified",
+                ["oldest first", "newest first"],
+            ),
+        };
+        let sorted = self.sort.by == by;
+        let way = ways[usize::from(self.sort.descending)];
+        let arrow = || {
+            div()
+                .text_size(px(7.))
+                .child(if self.sort.descending { "▼" } else { "▲" })
+        };
+        let pane = self.pane.clone();
+        h_flex()
+            .id(("sort-by", col_ix))
+            .aria_label(if sorted {
+                format!("{name}, {way}")
+            } else {
+                name.to_owned()
+            })
+            .test_support()
             .w_full()
+            .gap_1()
+            .when(col_ix > 0, |th| th.justify_end())
             .text_size(px(10.5))
+            .when(sorted, |th| {
+                th.text_color(rgb(if self.active {
+                    ink::BRIGHT
+                } else {
+                    ink::FOLDER_INACTIVE
+                }))
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |_, _, _, cx| {
+                // The pane re-sorts through this table, so it waits until the click is handled.
+                let pane = pane.clone();
+                cx.defer(move |cx| {
+                    pane.update(cx, |pane, cx| {
+                        let sort = pane.sort(cx).pick(by);
+                        pane.set_sort(sort, cx);
+                    })
+                    .ok();
+                });
+            }))
+            // The arrow goes on the label's inner side, keeping the right-aligned labels flush
+            // with the numbers under them.
+            .when(sorted && col_ix > 0, |th| th.child(arrow()))
             .child(self.column(col_ix, cx).name)
+            .when(sorted && col_ix == 0, |th| th.child(arrow()))
     }
 
     fn render_empty(
@@ -656,10 +711,12 @@ impl Pane {
             cursor: None,
             active: false,
             name_width: px(360.),
-            #[cfg(windows)]
+            sort: Sort::default(),
             pane: cx.weak_entity(),
         };
-        let table = cx.new(|cx| TableState::new(files, window, cx));
+        // A click on a header sorts by its column; selecting the column would take the cursor
+        // row away.
+        let table = cx.new(|cx| TableState::new(files, window, cx).col_selectable(false));
         cx.subscribe_in(
             &table,
             window,
@@ -722,6 +779,29 @@ impl Pane {
         &self.dir
     }
 
+    /// The order the pane lists its folder in.
+    fn sort(&self, cx: &App) -> Sort {
+        self.table.read(cx).delegate().sort
+    }
+
+    /// Lists the folder in the order `sort` from now on, keeping the cursor
+    /// on its item, scrolled into view, and the marks on theirs.
+    fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        let (select, _, mark) = self.held(cx);
+        let (entries, loading) = self.table.update(cx, |t, _| {
+            let files = t.delegate_mut();
+            files.sort = sort;
+            (files.entries.clone(), files.loading)
+        });
+        // A listing on its way is put in order when it arrives; a folder that couldn't be listed
+        // keeps saying why.
+        if loading || self.error.is_some() {
+            cx.notify();
+            return;
+        }
+        self.show(Ok(entries), select, None, mark, cx);
+    }
+
     /// Lists the folder again, keeping the cursor and the marks on the same names.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let (select, _, mark) = self.held(cx);
@@ -739,10 +819,11 @@ impl Pane {
             return;
         }
         let dir = self.dir.clone();
+        let sort = self.sort(cx);
         let listing = cx.background_executor().spawn({
             let dir = dir.clone();
             async move {
-                let result = list_dir(&dir);
+                let result = list_dir(&dir, sort);
                 let up = match &result {
                     Err(e) if gone(e) => dir
                         .ancestors()
@@ -902,9 +983,10 @@ impl Pane {
             t.delegate_mut().loading = true;
             cx.notify();
         });
+        let sort = self.sort(cx);
         let listing = cx
             .background_executor()
-            .spawn(async move { list_dir(&dir) });
+            .spawn(async move { list_dir(&dir, sort) });
         // Replacing the task drops (cancels) any listing still in flight.
         self._load = cx.spawn(async move |this, cx| {
             let result = listing.await;
@@ -929,7 +1011,7 @@ impl Pane {
         mark: HashSet<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let entries = match result {
+        let mut entries = match result {
             Ok(entries) => {
                 self.error = None;
                 entries
@@ -939,6 +1021,8 @@ impl Pane {
                 Vec::new()
             }
         };
+        // A listing started before the sort changed arrives in the old order.
+        self.sort(cx).apply(&mut entries);
         let last = entries.len().saturating_sub(1);
         let row = select
             .and_then(|p| entries.iter().position(|e| e.path == p))
@@ -1789,6 +1873,18 @@ impl Render for Pane {
             .on_action(cx.listener(Self::cancel_field))
             .on_action(cx.listener(|this, _: &NextClash, _, cx| this.cycle_clash(false, cx)))
             .on_action(cx.listener(|this, _: &PreviousClash, _, cx| this.cycle_clash(true, cx)))
+            .on_action(cx.listener(|this, _: &SortByName, _, cx| {
+                this.set_sort(this.sort(cx).pick(SortBy::Name), cx)
+            }))
+            .on_action(cx.listener(|this, _: &SortBySize, _, cx| {
+                this.set_sort(this.sort(cx).pick(SortBy::Size), cx)
+            }))
+            .on_action(cx.listener(|this, _: &SortByModified, _, cx| {
+                this.set_sort(this.sort(cx).pick(SortBy::Modified), cx)
+            }))
+            .on_action(cx.listener(|this, _: &ReverseSort, _, cx| {
+                this.set_sort(this.sort(cx).reversed(), cx)
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .map(|root| {
                 #[cfg(target_os = "linux")]
@@ -1870,7 +1966,15 @@ impl Render for Pane {
                 self.error
                     .clone()
                     .or_else(|| self.op_error.clone())
-                    .map(|e| div().px_3().text_color(theme.danger).child(e)),
+                    .map(|e| {
+                        div()
+                            .id("pane-error")
+                            .aria_label(e.clone())
+                            .test_support()
+                            .px_3()
+                            .text_color(theme.danger)
+                            .child(e)
+                    }),
             )
             .child(
                 div().flex_1().min_h_0().child(
@@ -2755,9 +2859,19 @@ mod tests {
 
         /// Where the left pane's element with `id` is drawn, if it is.
         fn left_bounds(&mut self, id: impl Into<ElementId>) -> Option<Bounds<Pixels>> {
+            let pane = self.pane.entity_id();
+            self.bounds_in(pane, id)
+        }
+
+        /// Where the element with `id` drawn by the pane `pane` is.
+        fn bounds_in(
+            &mut self,
+            pane: EntityId,
+            id: impl Into<ElementId>,
+        ) -> Option<Bounds<Pixels>> {
             let id = id.into();
             // An element's id path runs through the view that drew it.
-            let pane = ElementId::View(self.pane.entity_id());
+            let pane = ElementId::View(pane);
             self.cx
                 .update_window(self.window, |_, window, cx| {
                     window.render_frame(cx);
@@ -2857,6 +2971,28 @@ mod tests {
                     label
                 })
                 .unwrap()
+        }
+
+        /// Clicks the left pane's header of column `col`: 0 Name, 1 Size, 2 Modified.
+        fn click_header(&mut self, col: usize) -> &mut Self {
+            let header = self.left_bounds(("sort-by", col)).expect("header shown");
+            self.click_at(header.center())
+        }
+
+        /// What the left pane's header of column `col` says.
+        fn header(&mut self, col: usize) -> String {
+            self.left(("sort-by", col))
+        }
+
+        /// The left pane's item names in the order it lists them.
+        fn listed(&mut self) -> Vec<String> {
+            self.cx.update(|cx| {
+                let (items, _) = self.pane.read(cx).viewable(cx).unwrap_or_default();
+                items
+                    .iter()
+                    .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect()
+            })
         }
 
         /// File names an operation would act on right now.
@@ -4599,5 +4735,145 @@ mod tests {
         let targets = ui.press("secondary-shift-p escape down").targets();
         assert_eq!(ui.command(0), None);
         assert_eq!(targets, ["a.txt"]);
+    }
+
+    /// A [`sample_dir`] whose files differ in size: `b.txt` 3 bytes, `c.txt` 2,
+    /// `a.txt` 1, `d.txt` and `e.txt` empty.
+    fn sized_dir(name: &str) -> PathBuf {
+        let dir = sample_dir(name);
+        for (file, size) in [("a.txt", 1), ("b.txt", 3), ("c.txt", 2)] {
+            fs::write(dir.join(file), "x".repeat(size)).unwrap();
+        }
+        dir
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_header_sorts_by_its_column_and_again_reverses(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, sized_dir("sort-click"));
+        assert_eq!(
+            ui.listed(),
+            ["dir", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        );
+        ui.click_header(1);
+        assert_eq!(
+            ui.listed(),
+            ["dir", "b.txt", "c.txt", "a.txt", "d.txt", "e.txt"]
+        );
+        ui.click_header(1);
+        assert_eq!(
+            ui.listed(),
+            ["dir", "d.txt", "e.txt", "a.txt", "c.txt", "b.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_headers_say_how_the_pane_is_sorted(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "sort-labels");
+        assert_eq!(ui.header(0), "Name, A to Z");
+        assert_eq!(ui.header(1), "Size");
+        ui.click_header(0);
+        assert_eq!(ui.header(0), "Name, Z to A");
+        ui.click_header(1);
+        assert_eq!(ui.header(0), "Name");
+        assert_eq!(ui.header(1), "Size, largest first");
+        ui.click_header(1);
+        assert_eq!(ui.header(1), "Size, smallest first");
+        ui.click_header(2);
+        assert_eq!(ui.header(2), "Modified, newest first");
+        ui.click_header(2);
+        assert_eq!(ui.header(2), "Modified, oldest first");
+    }
+
+    #[gpui_kit::test]
+    fn sorting_keeps_the_cursor_and_the_marks_on_their_items(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, sized_dir("sort-keep"));
+        ui.press("down insert down");
+        assert_eq!(ui.left("pane-position"), "4 / 6");
+        ui.click_header(1);
+        assert_eq!(ui.targets(), ["a.txt"]);
+        assert_eq!(ui.left("pane-position"), "3 / 6");
+        assert_eq!(ui.press("escape").targets(), ["c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_keeps_its_sort_in_other_folders(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "sort-browse");
+        ui.click_header(0).press("home enter backspace");
+        assert_eq!(
+            ui.listed(),
+            ["dir", "e.txt", "d.txt", "c.txt", "b.txt", "a.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_item_another_app_adds_takes_its_place_in_the_sort(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "sort-watch");
+        ui.click_header(0);
+        fs::write(ui.dir.join("f.txt"), "").unwrap();
+        assert!(ui.until(|ui| ui.listed().len() == 7));
+        assert_eq!(
+            ui.listed(),
+            ["dir", "f.txt", "e.txt", "d.txt", "c.txt", "b.txt", "a.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_sorts_by_each_column_and_reverses(cx: &mut TestAppContext) {
+        let dir = sized_dir("sort-palette");
+        let base = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        for (ix, file) in ["c.txt", "a.txt", "e.txt", "b.txt", "d.txt"]
+            .iter()
+            .enumerate()
+        {
+            set_modified(&dir.join(file), base + Duration::from_secs(100 * ix as u64));
+        }
+        let mut ui = Ui::open_in(cx, dir);
+        let run = |ui: &mut Ui, command: &str| {
+            ui.press("secondary-shift-p")
+                .type_text(command)
+                .press("enter");
+            ui.listed()
+        };
+        assert_eq!(
+            run(&mut ui, "sort by modified"),
+            ["dir", "d.txt", "b.txt", "e.txt", "a.txt", "c.txt"]
+        );
+        assert_eq!(
+            run(&mut ui, "reverse sort"),
+            ["dir", "c.txt", "a.txt", "e.txt", "b.txt", "d.txt"]
+        );
+        assert_eq!(
+            run(&mut ui, "sort by size"),
+            ["dir", "b.txt", "c.txt", "a.txt", "d.txt", "e.txt"]
+        );
+        assert_eq!(
+            run(&mut ui, "sort by name"),
+            ["dir", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sorting_a_folder_that_could_not_be_listed_keeps_saying_why(cx: &mut TestAppContext) {
+        let missing =
+            std::env::temp_dir().join(format!("spud-pane-{}-sort-missing", std::process::id()));
+        let why = fs::read_dir(&missing).unwrap_err().to_string();
+        let mut ui = Ui::open_in(cx, missing);
+        assert_eq!(ui.left("pane-error"), why, "shows why to begin with");
+        ui.click_header(1);
+        assert_eq!(ui.left("pane-error"), why);
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_other_panes_header_moves_the_focus_there(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "sort-focus");
+        let pane = ui.other_pane.entity_id();
+        let header = ui
+            .bounds_in(pane, ("sort-by", 1usize))
+            .expect("header shown");
+        ui.click_at(header.center());
+        ui.press("secondary-shift-n")
+            .type_text("made")
+            .press("enter");
+        assert!(ui.other.join("made").is_dir());
     }
 }

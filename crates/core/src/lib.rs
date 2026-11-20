@@ -6,10 +6,12 @@ pub mod goto;
 mod marks;
 pub mod ops;
 pub mod recycle;
+pub mod sort;
 pub mod transfer;
 pub mod undo;
 
 pub use marks::Marks;
+pub use sort::{Sort, SortBy};
 
 use std::{
     io,
@@ -31,11 +33,11 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
 }
 
-/// Lists `dir` with folders first, then by case-insensitive name.
+/// Lists `dir` in the order `sort`, folders first.
 ///
 /// Entries the OS fails to return are skipped; an entry whose metadata can't
 /// be read is listed as a file of size 0.
-pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
+pub fn list_dir(dir: &Path, sort: Sort) -> io::Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = std::fs::read_dir(dir)?
         .filter_map(Result::ok)
         .map(|e| {
@@ -51,7 +53,7 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
             }
         })
         .collect();
-    entries.sort_by(|a, b| (!a.is_dir, &a.lower).cmp(&(!b.is_dir, &b.lower)));
+    sort.apply(&mut entries);
     Ok(entries)
 }
 
@@ -149,7 +151,7 @@ mod tests {
         fs::write(dir.join("A.txt"), "").unwrap();
         fs::create_dir(dir.join("zeta")).unwrap();
 
-        let entries = list_dir(&dir).unwrap();
+        let entries = list_dir(&dir, Sort::default()).unwrap();
 
         assert_eq!(names(&entries), ["zeta", "A.txt", "b.txt"]);
         assert!(entries[0].is_dir);
@@ -158,8 +160,28 @@ mod tests {
     }
 
     #[test]
+    fn lists_in_the_order_asked_for() {
+        let dir = scratch_dir("sort-by");
+        // Largest first is the reverse of name order, and unlikely to be the order the OS lists.
+        for (size, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            fs::write(dir.join(name), "x".repeat(size)).unwrap();
+        }
+
+        let entries = list_dir(&dir, Sort::by(SortBy::Size)).unwrap();
+
+        assert_eq!(names(&entries), ["e", "d", "c", "b", "a"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn listing_a_missing_folder_fails() {
-        assert!(list_dir(&std::env::temp_dir().join("spud-core-does-not-exist")).is_err());
+        assert!(
+            list_dir(
+                &std::env::temp_dir().join("spud-core-does-not-exist"),
+                Sort::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -173,7 +195,7 @@ mod tests {
         for name in ["Cargo.toml", "cargo.lock", "src"] {
             fs::write(dir.join(name), "").unwrap();
         }
-        let entries = list_dir(&dir).unwrap();
+        let entries = list_dir(&dir, Sort::default()).unwrap();
 
         assert_eq!(
             find_prefix(&entries, "CARGO.T").map(|i| entries[i].name.as_str()),
@@ -207,7 +229,7 @@ mod tests {
             .unwrap();
         file.set_modified(then).unwrap();
 
-        let entries = list_dir(&dir).unwrap();
+        let entries = list_dir(&dir, Sort::default()).unwrap();
 
         assert_eq!(entries[0].modified, Some(then));
         fs::remove_dir_all(&dir).unwrap();
