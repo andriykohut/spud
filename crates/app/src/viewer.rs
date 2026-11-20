@@ -329,11 +329,18 @@ impl Viewer {
             Shown::Loading => None,
             Shown::Text {
                 lines, cut_short, ..
-            } => Some(if *cut_short {
-                format!("first {lines} lines")
-            } else {
-                format!("{lines} lines")
-            }),
+            } => {
+                let lines = if *lines == 1 {
+                    "1 line".to_string()
+                } else {
+                    format!("{lines} lines")
+                };
+                Some(if *cut_short {
+                    format!("first {lines}")
+                } else {
+                    lines
+                })
+            }
             Shown::Markdown { rendered, .. } => Some(
                 if *rendered {
                     "rendered · Tab source"

@@ -5010,6 +5010,14 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_file_of_one_line_says_so(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "view-one-line");
+        fs::write(ui.dir.join("a.txt"), "hello").unwrap();
+        ui.press("down space");
+        assert_eq!(ui.viewer_title(), "a.txt · 5 B · 1 line");
+    }
+
+    #[gpui_kit::test]
     fn space_shows_a_text_file_and_escape_goes_back_to_it(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "view-text");
         fs::write(ui.dir.join("a.txt"), "hello\nworld").unwrap();
