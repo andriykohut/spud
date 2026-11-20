@@ -204,14 +204,16 @@ mod tests {
     #[test]
     fn lists_in_the_order_asked_for() {
         let dir = scratch_dir("sort-by");
-        // Largest first is the reverse of name order, and unlikely to be the order the OS lists.
-        for (size, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        // Sizes out of step with the names, which are written in name order, so
+        // largest first is neither name nor creation order, forward or back
+        // (Linux's tmpfs lists the newest first).
+        for (name, size) in [("a", 2), ("b", 4), ("c", 0), ("d", 3), ("e", 1)] {
             fs::write(dir.join(name), "x".repeat(size)).unwrap();
         }
 
         let entries = list_dir(&dir, Sort::by(SortBy::Size), false).unwrap();
 
-        assert_eq!(names(&entries), ["e", "d", "c", "b", "a"]);
+        assert_eq!(names(&entries), ["b", "d", "a", "e", "c"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

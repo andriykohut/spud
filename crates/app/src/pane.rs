@@ -2993,11 +2993,31 @@ mod tests {
             self
         }
 
+        /// Gives the panes' watches time to start, so a change made next
+        /// reaches them as a change, not as part of their first listing.
+        fn watching(&mut self) -> &mut Self {
+            for _ in 0..25 {
+                self.cx.executor().advance_clock(BATCH);
+                self.cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self
+        }
+
         /// Lets the panes hear of changes made to their folders from outside
         /// spud, until `done` holds or 5 s pass; whether it came to hold.
-        fn until(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> bool {
+        fn until(&mut self, done: impl FnMut(&mut Self) -> bool) -> bool {
+            self.until_within(Duration::from_secs(5), done)
+        }
+
+        /// [`Ui::until`], giving up after `limit`.
+        fn until_within(
+            &mut self,
+            limit: Duration,
+            mut done: impl FnMut(&mut Self) -> bool,
+        ) -> bool {
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(5) {
+            while start.elapsed() < limit {
                 self.cx.executor().advance_clock(BATCH);
                 self.cx.run_until_parked();
                 if done(self) {
@@ -4453,8 +4473,26 @@ mod tests {
     #[gpui_kit::test]
     fn a_file_another_app_adds_shows_up(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "watch-add");
+        ui.watching();
         fs::write(ui.dir.join("f.txt"), "").unwrap();
         assert!(ui.until(|ui| ui.left("pane-summary").starts_with("7 items")));
+    }
+
+    #[gpui_kit::test]
+    fn a_file_another_app_adds_shows_up_within_two_seconds(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "watch-soon");
+        ui.watching();
+        fs::write(ui.dir.join("f.txt"), "").unwrap();
+        let soon = Duration::from_secs(2);
+        assert!(ui.until_within(soon, |ui| ui.left("pane-summary").starts_with("7 items")));
+    }
+
+    #[gpui_kit::test]
+    fn a_file_another_app_writes_to_shows_its_new_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "watch-grow");
+        ui.watching();
+        fs::write(ui.dir.join("a.txt"), "12345").unwrap();
+        assert!(ui.until(|ui| ui.left(("size", 1usize)) == "5"));
     }
 
     #[gpui_kit::test]
@@ -4464,6 +4502,7 @@ mod tests {
         let mut ui = Ui::open(cx, "watch-remove");
         ui.press("down insert");
         assert_eq!(ui.left("pane-position"), "3 / 6");
+        ui.watching();
         fs::remove_dir_all(ui.dir.join("dir")).unwrap();
         assert!(ui.until(|ui| ui.left("pane-position") == "2 / 5"));
         assert_eq!(ui.targets(), ["a.txt"]);
@@ -4473,7 +4512,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_change_keeps_the_name_being_typed(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "watch-find");
-        ui.press("c");
+        ui.watching().press("c");
         fs::write(ui.dir.join("f.txt"), "").unwrap();
         assert!(ui.until(|ui| ui.left("pane-summary").starts_with("7 items")));
         assert_eq!(ui.left("pane-find"), "find: c");
@@ -4482,8 +4521,11 @@ mod tests {
     #[gpui_kit::test]
     fn a_removed_folder_sends_the_pane_up_to_its_parent(cx: &mut TestAppContext) {
         let root = sample_dir("watch-gone");
+        // Empty, so nothing inside it goes first and gives the change away.
+        fs::remove_file(root.join("dir").join("inner.txt")).unwrap();
         let mut ui = Ui::open_in(cx, root.join("dir"));
-        fs::remove_dir_all(root.join("dir")).unwrap();
+        ui.watching();
+        fs::remove_dir(root.join("dir")).unwrap();
         assert!(ui.until(|ui| ui.left("pane-path") == root.display().to_string()));
         assert_eq!(ui.note(), "dir was removed");
         drop(ui);
@@ -4494,11 +4536,35 @@ mod tests {
     fn a_folder_moved_away_sends_the_pane_up_to_its_parent(cx: &mut TestAppContext) {
         let root = sample_dir("watch-moved");
         let mut ui = Ui::open_in(cx, root.join("dir"));
+        ui.watching();
         fs::rename(root.join("dir"), root.join("moved")).unwrap();
         assert!(ui.until(|ui| ui.left("pane-path") == root.display().to_string()));
         assert_eq!(ui.note(), "dir was removed");
         drop(ui);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_the_other_pane_is_inside_can_be_renamed(cx: &mut TestAppContext) {
+        let root = sample_dir("inside-renamed");
+        fs::create_dir(root.join("dir").join("sub")).unwrap();
+        let mut ui = Ui::open_pair(cx, root.clone(), root.join("dir").join("sub"));
+        ui.watching()
+            .press("f2")
+            .type_text("renamed")
+            .press("enter");
+        assert!(ui.exists("renamed"));
+        assert!(!ui.exists("dir"));
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_the_other_pane_is_inside_can_be_deleted(cx: &mut TestAppContext) {
+        let root = sample_dir("inside-binned");
+        fs::create_dir(root.join("dir").join("sub")).unwrap();
+        let mut ui = Ui::open_pair(cx, root.clone(), root.join("dir").join("sub"));
+        let _bin = BinCleanup(root);
+        ui.watching().press("delete");
+        assert_eq!(ui.binned(), ["dir"]);
     }
 
     #[gpui_kit::test]
@@ -5546,7 +5612,7 @@ mod tests {
     #[gpui_kit::test]
     fn an_item_another_app_adds_takes_its_place_in_the_sort(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "sort-watch");
-        ui.click_header(0);
+        ui.click_header(0).watching();
         fs::write(ui.dir.join("f.txt"), "").unwrap();
         assert!(ui.until(|ui| ui.listed().len() == 7));
         assert_eq!(
@@ -5884,6 +5950,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_hidden_file_another_app_adds_stays_hidden(cx: &mut TestAppContext) {
         let mut ui = Ui::open_in(cx, with_hidden("hidden-added"));
+        ui.watching();
         fs::write(ui.dir.join(".new"), "").unwrap();
         fs::write(ui.dir.join("new.txt"), "").unwrap();
         assert!(ui.until(|ui| ui.listed().contains(&"new.txt".to_owned())));
