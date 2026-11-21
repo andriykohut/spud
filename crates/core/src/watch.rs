@@ -6,8 +6,9 @@
 //! So the handle carries a read-handle oplock, Windows' way for a holder to
 //! hear that another program needs the folder. Renaming, moving or deleting
 //! the folder or any folder above it breaks the oplock and waits for the
-//! handle to close; [`Watcher`] closes it at once, reports a change, and opens
-//! the folder again once the other program is done.
+//! handle to close; [`Watcher`] closes it at once, reports a change, opens
+//! the folder again once the other program is done, and reports a change
+//! again for anything changed while it wasn't watching.
 
 use std::{
     io,
@@ -56,7 +57,9 @@ pub struct Watcher {
 impl Watcher {
     /// Starts watching `dir`, calling `changed` from another thread whenever
     /// an item in it may have been added, removed, renamed or changed, or the
-    /// folder or one above it is being renamed, moved or deleted.
+    /// folder or one above it is being renamed, moved or deleted. Each change
+    /// is usually told twice: at once, and again when the watch, which lets go
+    /// of the folder for a moment after each change, is back on it.
     ///
     /// Fails when the folder can't be opened, or when its drive can't tell
     /// spud that another program needs the folder, as network shares can't:
@@ -91,8 +94,12 @@ fn run(dir: &Path, stop: &Event, started: mpsc::SyncSender<io::Result<()>>, chan
     loop {
         match Watch::new(dir) {
             Ok(watch) => {
-                if let Some(started) = started.take() {
-                    started.send(Ok(())).ok();
+                match started.take() {
+                    Some(started) => {
+                        started.send(Ok(())).ok();
+                    }
+                    // Whatever changed while the folder was let go sent no notice.
+                    None => changed(),
                 }
                 if !watch.wait(stop) {
                     return;
@@ -357,6 +364,20 @@ mod tests {
         assert!(heard.recv_timeout(Duration::from_secs(2)).is_ok());
         std::thread::sleep(LET_GO * 4);
         fs::rename(root.join("a"), root.join("a2")).unwrap();
+        assert!(heard.recv_timeout(Duration::from_secs(2)).is_ok());
+        drop(watcher);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_change_made_while_the_folder_is_let_go_is_reported() {
+        let root = nested("gap");
+        let b = root.join("a").join("b");
+        let (watcher, heard) = watch(&b).unwrap();
+        fs::write(b.join("one.txt"), "").unwrap();
+        assert!(heard.recv_timeout(Duration::from_secs(2)).is_ok());
+        // The watch let go of the folder before telling of the first change.
+        fs::write(b.join("two.txt"), "").unwrap();
         assert!(heard.recv_timeout(Duration::from_secs(2)).is_ok());
         drop(watcher);
         fs::remove_dir_all(root).unwrap();
