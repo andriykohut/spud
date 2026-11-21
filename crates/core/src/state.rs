@@ -241,7 +241,7 @@ pub fn start(
         };
         if !tabs {
             pane.tabs = vec![new];
-        } else if let Some(on_it) = pane.tabs.iter().position(|t| &t.dir == dir) {
+        } else if let Some(on_it) = pane.tabs.iter().position(|t| same_folder(&t.dir, dir)) {
             pane.shown = on_it;
         } else {
             pane.tabs.push(new);
@@ -254,6 +254,22 @@ pub fn start(
         focused: state.focused,
         window: state.window,
     }
+}
+
+/// Whether `a` and `b` name the same folder: on Windows, whatever the case of
+/// their letters.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    if !cfg!(windows) {
+        return a == b;
+    }
+    // shortcut: a Windows folder marked case-sensitive (as WSL can) that holds two names
+    // differing only in case counts them as one; read the folder's flag if that matters.
+    let folded = |path: &Path| {
+        path.components()
+            .map(|part| part.as_os_str().to_string_lossy().to_uppercase())
+            .collect::<Vec<_>>()
+    };
+    folded(a) == folded(b)
 }
 
 /// `dir`, or its nearest parent that exists, or the home folder, or `cwd`.
@@ -591,6 +607,27 @@ mod tests {
 
         let start = start(
             std::slice::from_ref(&b),
+            Some(remembered),
+            Sort::default(),
+            &dir,
+            true,
+        );
+
+        assert_eq!(dirs(&start.panes[0]), [a, b]);
+        assert_eq!(start.panes[0].shown, 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_given_in_other_letter_case_shows_the_tab_already_on_it() {
+        let dir = scratch("given-case");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let remembered = remembered_tabs(&[&a, &b], 0);
+        let shouted = PathBuf::from(b.to_string_lossy().to_uppercase());
+
+        let start = start(
+            std::slice::from_ref(&shouted),
             Some(remembered),
             Sort::default(),
             &dir,

@@ -893,9 +893,10 @@ pub struct Pane {
     /// once either has two tabs, so their lists line up.
     tab_row: bool,
     tab_scroll: ScrollHandle,
-    /// The shown tab, the tab count, the pane's width and the text size the
-    /// row last brought the shown tab into view for.
-    tab_fit: (usize, usize, Pixels, Pixels),
+    /// The shown tab, the tab count, the pane's width, the text size and the
+    /// width of all the tabs that the row last brought the shown tab into
+    /// view for.
+    tab_fit: (usize, usize, Pixels, Pixels, Pixels),
     table: Entity<TableState<Files>>,
     /// Why the folder couldn't be listed.
     error: Option<SharedString>,
@@ -2838,7 +2839,7 @@ impl Pane {
     /// row are cut down to a shared width, but not below their first few
     /// letters; past that the row scrolls, with a mark at each end that has
     /// more beyond it. The shown tab is brought into view whenever it, the
-    /// tabs, the width or the text size change.
+    /// tabs, their names, the width or the text size change.
     fn tab_row(
         &mut self,
         active: bool,
@@ -2884,7 +2885,13 @@ impl Pane {
             })
             .collect();
         let content = starts[starts.len() - 1] + widths[widths.len() - 1] + close;
-        let fit = (self.shown, self.tabs.len(), width, window.rem_size());
+        let fit = (
+            self.shown,
+            self.tabs.len(),
+            width,
+            window.rem_size(),
+            content,
+        );
         if self.tab_fit != fit {
             self.tab_fit = fit;
             let (start, end) = (
@@ -7424,6 +7431,26 @@ mod tests {
         assert!(inside(&mut ui, 0));
         assert!(ui.left_bounds("tabs-more-right").is_some());
         assert!(ui.left_bounds("tabs-more-left").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_shown_tab_stays_in_view_when_its_name_grows(cx: &mut TestAppContext) {
+        let mut ui = open_long_tabs(cx, "tabs-grow", 12);
+        let last = ui.dir.join("11-a-folder-name-forty-letters-long-xxxxx");
+        fs::create_dir(last.join("x")).unwrap();
+        ui.resize(450.);
+        ui.press("secondary-9");
+        // Into a folder with a short name and back out to the long one; a frame is drawn
+        // between, as the row would be on screen.
+        ui.press("home enter");
+        ui.left_bounds("tabs");
+        ui.press("backspace");
+        let row = ui.left_bounds("tabs").unwrap();
+        let tab = ui.left_bounds(("tab", 11usize)).unwrap();
+        assert!(
+            tab.left() >= row.left() && tab.right() <= row.right(),
+            "the shown tab at {tab:?} is out of {row:?}"
+        );
     }
 
     #[gpui_kit::test]
