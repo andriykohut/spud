@@ -61,7 +61,7 @@ fn main() {
             })
             .detach();
             let start = settings::start(&args, &cwd, state_file.as_deref(), cx);
-            let placed = start.window.as_ref().and_then(|place| placed(place, cx));
+            let placed = start.window.as_ref().map(|place| placed(place, cx));
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("spud.fm".into()),
@@ -95,33 +95,124 @@ fn main() {
         });
 }
 
-/// Where the window goes back to from `place`: its bounds, and the screen
-/// it was on. `None` when that screen is gone or the bounds are off every
-/// connected screen, so the window opens at its default place instead.
-fn placed(place: &Place, cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
+/// Where the window goes back to from `place`: its bounds, maximized or not
+/// as it was, and the screen it was on. When that screen is gone, as when X11
+/// and Wayland name screens differently, or the bounds are off every
+/// connected screen, the window keeps only its size, shrunk to fit the main
+/// screen if need be, and is centred there.
+fn placed(place: &Place, cx: &App) -> (WindowBounds, Option<DisplayId>) {
     let bounds = Bounds {
         origin: point(px(place.x), px(place.y)),
         size: size(px(place.width), px(place.height)),
     };
     let displays = cx.displays();
-    let display = match &place.display {
-        Some(uuid) => Some(
-            displays
-                .iter()
-                .find(|d| d.uuid().is_ok_and(|u| u.to_string() == *uuid))?,
-        ),
-        None => None,
-    };
+    let display = place.display.as_ref().and_then(|uuid| {
+        displays
+            .iter()
+            .find(|d| d.uuid().is_ok_and(|u| u.to_string() == *uuid))
+    });
     let fits = match display {
         Some(display) => display.bounds().intersects(&bounds),
-        None => displays.iter().any(|d| d.bounds().intersects(&bounds)),
+        None => place.display.is_none() && displays.iter().any(|d| d.bounds().intersects(&bounds)),
     };
-    fits.then(|| {
-        let bounds = if place.maximized {
-            WindowBounds::Maximized(bounds)
-        } else {
-            WindowBounds::Windowed(bounds)
-        };
+    let (bounds, display) = if fits {
         (bounds, display.map(|d| d.id()))
-    })
+    } else {
+        (Bounds::centered(None, bounds.size, cx), None)
+    };
+    let bounds = if place.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    };
+    (bounds, display)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui_kit::*` brings GPUI's `test` macro into scope; the expansion of
+    // `#[gpui_kit::test]` needs the built-in `#[test]` instead.
+    use ::core::prelude::v1::test;
+
+    /// A window at `x`, `y` sized `width` x `height`, on the screen `display`.
+    fn place(x: f32, y: f32, width: f32, height: f32, display: Option<String>) -> Place {
+        Place {
+            x,
+            y,
+            width,
+            height,
+            maximized: false,
+            display,
+        }
+    }
+
+    /// `x`, `y`, width and height of `bounds`.
+    fn corners(bounds: Bounds<Pixels>) -> [f32; 4] {
+        [
+            bounds.origin.x,
+            bounds.origin.y,
+            bounds.size.width,
+            bounds.size.height,
+        ]
+        .map(f32::from)
+    }
+
+    /// The test platform's one screen, 1920 x 1080, by its id.
+    fn screen(cx: &App) -> String {
+        cx.primary_display().unwrap().uuid().unwrap().to_string()
+    }
+
+    #[gpui_kit::test]
+    fn a_window_goes_back_where_it_was_on_its_screen(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let (bounds, display) = placed(&place(100., 50., 800., 600., Some(screen(cx))), cx);
+            assert_eq!(corners(bounds.get_bounds()), [100., 50., 800., 600.]);
+            assert!(display.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_window_whose_screen_is_gone_keeps_its_size_centred(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            // Where the main screen would show it, as X11 and Wayland screens overlap.
+            let gone = Some("8d8e1b44-0000-0000-0000-000000000000".to_owned());
+            let (bounds, display) = placed(&place(100., 50., 1600., 900., gone), cx);
+            assert!(matches!(bounds, WindowBounds::Windowed(_)));
+            assert_eq!(corners(bounds.get_bounds()), [160., 90., 1600., 900.]);
+            assert_eq!(display, None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_window_off_every_screen_keeps_its_size_centred(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let (bounds, _) = placed(&place(5000., 100., 800., 600., None), cx);
+            assert_eq!(corners(bounds.get_bounds()), [560., 240., 800., 600.]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_maximized_window_whose_screen_is_gone_opens_maximized(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let gone = Some("8d8e1b44-0000-0000-0000-000000000000".to_owned());
+            let maximized = Place {
+                maximized: true,
+                ..place(2400., 100., 1600., 900., gone)
+            };
+            assert!(matches!(
+                placed(&maximized, cx).0,
+                WindowBounds::Maximized(_)
+            ));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_window_bigger_than_the_main_screen_shrinks_to_fit(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let gone = Some("8d8e1b44-0000-0000-0000-000000000000".to_owned());
+            let (bounds, _) = placed(&place(0., 0., 2560., 1440., gone), cx);
+            assert_eq!(corners(bounds.get_bounds()), [0., 0., 1920., 1080.]);
+        });
+    }
 }
