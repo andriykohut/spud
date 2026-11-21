@@ -7,12 +7,12 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::mpsc,
     time::Duration,
 };
 
 use futures::StreamExt as _;
 use gpui_kit::*;
-use notify::{RecursiveMode, Watcher as _};
 use spud_core::{
     Sort,
     settings::{
@@ -38,7 +38,8 @@ pub struct Store {
     pub broken: Option<String>,
     /// Lines of the file that didn't apply, and why.
     pub problems: Vec<String>,
-    _watcher: Option<notify::RecommendedWatcher>,
+    /// Keeps the threads watching the settings folders running.
+    _watches: Vec<mpsc::Sender<PathBuf>>,
     _reload: Task<()>,
 }
 
@@ -46,28 +47,34 @@ impl Global for Store {}
 
 impl Store {
     /// Reads the settings file in `dir` into the app's global store and
-    /// keeps reading it whenever anything in `dir` changes. Creates `dir` if
-    /// it's missing, so a file made there later is noticed; when `dir` is
-    /// `None` or can't be made or watched, the settings stay as read.
+    /// keeps reading it whenever anything in `dir`, or in the folder a linked
+    /// settings file is in, changes; they're watched as a pane's folder is.
+    /// Creates `dir` if it's missing, so a file made there later is noticed;
+    /// when `dir` is `None` or can't be made, the settings stay as read.
     pub fn init(dir: Option<PathBuf>, cx: &mut App) {
         let file = dir.as_ref().map(|d| d.join(FILE));
         let (changed, mut changes) = futures::channel::mpsc::unbounded();
-        let watcher = dir.as_ref().and_then(|dir| {
-            fs::create_dir_all(dir).ok()?;
-            let mut watcher = notify::recommended_watcher(move |_| {
-                changed.unbounded_send(()).ok();
-            })
-            .ok()?;
-            watcher.watch(dir, RecursiveMode::NonRecursive).ok()?;
+        let mut folders = Vec::new();
+        if let Some(dir) = dir.as_ref().filter(|dir| fs::create_dir_all(dir).is_ok()) {
+            folders.push(dir.clone());
             // A settings file linked from a dotfiles folder changes over there.
-            let target = dir.join(FILE).canonicalize().ok();
-            if let Some(linked) = target.as_ref().and_then(|t| t.parent())
-                && linked != dir.canonicalize().ok()?.as_path()
+            let linked = dir.join(FILE).canonicalize().ok();
+            if let Some(linked) = linked.as_ref().and_then(|t| t.parent())
+                && dir.canonicalize().is_ok_and(|dir| linked != dir)
             {
-                watcher.watch(linked, RecursiveMode::NonRecursive).ok();
+                folders.push(linked.to_path_buf());
             }
-            Some(watcher)
-        });
+        }
+        let watches = folders
+            .into_iter()
+            .map(|folder| {
+                let (watching, dirs) = mpsc::channel();
+                watching.send(folder).ok();
+                let changed = changed.clone();
+                std::thread::spawn(move || crate::watch::watch(dirs, changed));
+                watching
+            })
+            .collect();
         let reload = cx.spawn(async move |cx| {
             while changes.next().await.is_some() {
                 cx.background_executor().timer(SETTLE).await;
@@ -80,7 +87,7 @@ impl Store {
             file,
             broken: None,
             problems: Vec::new(),
-            _watcher: watcher,
+            _watches: watches,
             _reload: reload,
         };
         store.read();
@@ -194,4 +201,38 @@ pub fn start(args: &[PathBuf], cwd: &Path, state_file: Option<&Path>, cx: &App) 
         .unwrap_or_default()
         .with_folders_first(settings.switch(&FOLDERS_ON_TOP));
     state::start(args, remembered, default_sort, cwd)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    // `gpui_kit::*` brings GPUI's `test` macro into scope; the expansion of
+    // `#[gpui_kit::test]` needs the built-in `#[test]` instead.
+    use ::core::prelude::v1::test;
+
+    #[gpui_kit::test]
+    fn the_folders_above_the_settings_folder_can_be_renamed(cx: &mut TestAppContext) {
+        // The watch threads wake the store from outside the test's scheduler.
+        cx.executor().allow_parking();
+        let root = std::env::temp_dir().join(format!("spud-settings-{}-above", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("a").join("spud");
+        cx.update(|cx| Store::init(Some(dir.clone()), cx));
+        // A hand edit that applies shows the folder is being watched.
+        fs::write(dir.join(FILE), "[files]\nfolders_on_top = false\n").unwrap();
+        let start = Instant::now();
+        while cx.read(|cx| Store::get(cx).switch(&FOLDERS_ON_TOP)) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the edit never applied"
+            );
+            cx.executor().advance_clock(SETTLE);
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::rename(root.join("a"), root.join("b")).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 }

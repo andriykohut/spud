@@ -1,5 +1,6 @@
-//! Noticing when anyone changes the folder a pane shows, so the pane can list
-//! it again. The OS's change notices do it where they work: `notify` on macOS
+//! Noticing when anyone changes a folder: the one a pane shows, so the pane
+//! can list it again, or the settings folder, so the settings file can be read
+//! again. The OS's change notices do it where they work: `notify` on macOS
 //! and Linux, and on Windows spud's own [`spud_core::watch::Watcher`], which
 //! lets go of the folder whenever another program needs it or a folder above
 //! it. A folder on a network mount, whose OS often hears nothing of changes
