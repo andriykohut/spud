@@ -364,7 +364,21 @@ impl TableDelegate for Files {
                 (_, false, false) => rgb(ink::FILE_INACTIVE).into(),
             }
         };
-        // A name too long for its column ends in "…", keeping a folder's slash after it.
+        // A name too long for its column ends in "…", a folder's in "…/". The
+        // slash is part of the text: drawn after it, it would sit past the room
+        // a cut name leaves unused.
+        let slash = e.is_dir.then(|| {
+            let faint = HighlightStyle {
+                color: Some(rgb(ink::FAINT).into()),
+                ..Default::default()
+            };
+            (e.name.len()..e.name.len() + 1, faint)
+        });
+        let text = if e.is_dir {
+            format!("{}/", e.name)
+        } else {
+            e.name.clone()
+        };
         let name = h_flex()
             .w_full()
             .min_w_0()
@@ -375,12 +389,12 @@ impl TableDelegate for Files {
                     .test_support()
                     .min_w_0()
                     .truncate()
-                    .child(SharedString::from(e.name.clone())),
+                    .when(e.is_dir, |name| {
+                        name.text_overflow(TextOverflow::Truncate("…/".into()))
+                    })
+                    .child(StyledText::new(text).with_highlights(slash)),
             )
-            .when(e.is_dir, |name| {
-                name.font_weight(FontWeight::MEDIUM)
-                    .child(div().flex_none().text_color(rgb(ink::FAINT)).child("/"))
-            });
+            .when(e.is_dir, |name| name.font_weight(FontWeight::MEDIUM));
         // A hidden item's name draws quiet and a cut row dimmed; the labels say why.
         let name = if e.hidden {
             div()
