@@ -13,6 +13,7 @@ macro_rules! secondary {
 mod clipboard;
 mod jobs;
 mod keys;
+mod layout;
 mod palette;
 mod pane;
 mod settings;

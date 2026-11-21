@@ -28,6 +28,7 @@ use spud_core::{
     undo::{self, Done},
 };
 
+use crate::layout::{content_width, text_width};
 use crate::pane::{Pane, folder_name};
 use crate::theme as ink;
 use crate::{settings_screen, workspace};
@@ -179,7 +180,9 @@ pub struct Jobs {
     hints_at: Option<FocusHandle>,
 }
 
-/// The commands the footer hints at, each with the word it shows.
+/// The commands the footer hints at, each with the word it shows. A footer
+/// without room for them all gives up the first ones first: the last two
+/// lead to every key and command.
 const HINTS: [(&str, &dyn Action); 5] = [
     ("preview", &workspace::QuickView),
     ("copy", &workspace::CopyTo),
@@ -1221,21 +1224,42 @@ impl Render for Jobs {
                 .test_support()
                 .into_any_element(),
         };
-        let hints = HINTS
+        let hints: Vec<_> = HINTS
             .iter()
             .enumerate()
             .filter_map(|(ix, &(word, action))| {
                 let (key, cap) = self.key_cap(action, window, cx)?;
-                Some(
-                    h_flex()
-                        .id(("hint", ix))
-                        .aria_label(format!("{word} {key}"))
-                        .gap(ink::scaled(5.))
-                        .child(cap)
-                        .child(word)
-                        .test_support(),
-                )
-            });
+                Some((ix, word, key, cap))
+            })
+            .collect();
+        // Each hint is its key cap, a gap and its word, after the footer's gap.
+        let scaled = |pixels: f32| ink::scaled_px(pixels, window);
+        let font = Font {
+            family: theme.mono_font_family.clone(),
+            ..window.text_style().font()
+        };
+        let width = |text: &str| text_width(window, text, font.clone(), theme.mono_font_size);
+        let widths: Vec<Pixels> = hints
+            .iter()
+            .map(|(_, word, key, _)| {
+                width(key) + scaled(5. * 2.) + scaled(5.) + width(word) + window.rem_size() * 0.75
+            })
+            .collect();
+        let room = content_width(window) - scaled(20. * 2.);
+        let mut first = 0;
+        while first < widths.len() && widths[first..].iter().fold(px(0.), |all, &w| all + w) > room
+        {
+            first += 1;
+        }
+        let hints = hints.into_iter().skip(first).map(|(ix, word, key, cap)| {
+            h_flex()
+                .id(("hint", ix))
+                .aria_label(format!("{word} {key}"))
+                .gap(ink::scaled(5.))
+                .child(cap)
+                .child(word)
+                .test_support()
+        });
         let footer = h_flex()
             .id("jobs-footer")
             .test_support()

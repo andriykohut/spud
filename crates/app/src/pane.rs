@@ -32,6 +32,7 @@ use spud_core::{
     undo::Done,
 };
 
+use crate::layout::{content_width, text_width};
 use crate::theme as ink;
 use crate::{
     jobs::{Jobs, Last},
@@ -363,13 +364,22 @@ impl TableDelegate for Files {
                 (_, false, false) => rgb(ink::FILE_INACTIVE).into(),
             }
         };
+        // A name too long for its column ends in "…", keeping a folder's slash after it.
         let name = h_flex()
-            .whitespace_nowrap()
+            .w_full()
+            .min_w_0()
             .text_color(color)
-            .child(SharedString::from(e.name.clone()))
+            .child(
+                div()
+                    .id(("name", row_ix))
+                    .test_support()
+                    .min_w_0()
+                    .truncate()
+                    .child(SharedString::from(e.name.clone())),
+            )
             .when(e.is_dir, |name| {
                 name.font_weight(FontWeight::MEDIUM)
-                    .child(div().text_color(rgb(ink::FAINT)).child("/"))
+                    .child(div().flex_none().text_color(rgb(ink::FAINT)).child("/"))
             });
         // A hidden item's name draws quiet and a cut row dimmed; the labels say why.
         let name = if e.hidden {
@@ -626,25 +636,6 @@ fn drop_catcher(pane: WeakEntity<Pane>) -> impl IntoElement {
     .size_full()
 }
 
-/// An element over all of `pane` that tells it how wide it's laid out, so
-/// its columns and path bar fit the room it has: a frame the window draws
-/// itself, as on Wayland, takes some of the window's width.
-fn width_watcher(pane: WeakEntity<Pane>) -> impl IntoElement {
-    canvas(
-        move |bounds, _, cx| {
-            let _ = pane.update(cx, |pane, cx| {
-                if pane.width != Some(bounds.size.width) {
-                    pane.width = Some(bounds.size.width);
-                    cx.notify();
-                }
-            });
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .size_full()
-}
-
 /// What row `row` does as files dragged over the pane, as a drag of `T`,
 /// move: tells the pane they're on it while the pointer is.
 fn claim_drop<T: 'static>(
@@ -837,8 +828,6 @@ pub struct Pane {
     watching: mpsc::Sender<PathBuf>,
     /// The folder changed while it was being listed, so it's listed again once that's done.
     stale: bool,
-    /// How wide the pane was last laid out; `None` before its first layout.
-    width: Option<Pixels>,
     _load: Task<()>,
     _refresh: Task<()>,
     _changes: Task<()>,
@@ -940,7 +929,6 @@ impl Pane {
             jobs,
             watching,
             stale: false,
-            width: None,
             _load: Task::ready(()),
             _refresh: Task::ready(()),
             _changes: changes,
@@ -2087,10 +2075,8 @@ impl Render for Pane {
         });
         let scaled = |pixels: f32| ink::scaled_px(pixels, window);
         let scale = window.rem_size() / px(ink::BASE);
-        // Until its first layout, half the window less the margin and the gap the workspace leaves.
-        let width = self
-            .width
-            .unwrap_or(window.viewport_size().width / 2. - scaled(6.) - px(1.));
+        // Half the window's content, less the margin and the gap the workspace leaves.
+        let width = content_width(window) / 2. - scaled(6.) - px(1.);
         let (size_width, modified_width) = column_widths(window, cx);
         let name_min = scaled(NAME_MIN);
         let taken = [px(0.), size_width, size_width + modified_width];
@@ -2398,6 +2384,7 @@ impl Render for Pane {
                         .px(ink::scaled(14.))
                         .gap_3()
                         .overflow_hidden()
+                        // What doesn't fit ends in "…"; the position on the right stays whole.
                         .font_family(mono)
                         .text_size(theme.mono_font_size)
                         .text_color(rgb(ink::QUIET))
@@ -2406,7 +2393,8 @@ impl Render for Pane {
                             Some(hint) => status.child(
                                 div()
                                     .id("pane-drop")
-                                    .flex_none()
+                                    .min_w_0()
+                                    .truncate()
                                     .aria_label(hint.clone())
                                     .text_color(theme.foreground)
                                     .child(hint.clone())
@@ -2414,15 +2402,16 @@ impl Render for Pane {
                             ),
                             None => status
                                 .children(
-                                    self.busy
-                                        .as_ref()
-                                        .map(|busy| div().flex_none().child(busy.to_string())),
+                                    self.busy.as_ref().map(|busy| {
+                                        div().min_w_0().truncate().child(busy.to_string())
+                                    }),
                                 )
                                 .children(self.finding().then(|| {
                                     let find = format!("find: {}", self.find);
                                     div()
                                         .id("pane-find")
-                                        .flex_none()
+                                        .min_w_0()
+                                        .truncate()
                                         .aria_label(find.clone())
                                         .child(find)
                                         .test_support()
@@ -2430,7 +2419,8 @@ impl Render for Pane {
                                 .children(self.note.clone().map(|note| {
                                     div()
                                         .id("pane-note")
-                                        .flex_none()
+                                        .min_w_0()
+                                        .truncate()
                                         .aria_label(note.clone())
                                         .text_color(theme.foreground)
                                         .child(note)
@@ -2439,7 +2429,8 @@ impl Render for Pane {
                                 .child(
                                     div()
                                         .id("pane-summary")
-                                        .flex_none()
+                                        .min_w_0()
+                                        .truncate()
                                         .aria_label(summary.clone())
                                         .when(marked, |summary| summary.text_color(theme.yellow))
                                         .child(summary)
@@ -2460,7 +2451,6 @@ impl Render for Pane {
             })
             .children(self.suggestion_list(cx))
             .child(drop_catcher(cx.weak_entity()))
-            .child(width_watcher(cx.weak_entity()))
             .children(drop_to.filter(|to| to.row.is_none()).map(|_| {
                 div()
                     .id("drop-outline")
@@ -2530,22 +2520,6 @@ impl Pane {
                 }),
         )
     }
-}
-
-/// How wide `text` is drawn in `font` at `size`.
-fn text_width(window: &Window, text: &str, font: Font, size: Pixels) -> Pixels {
-    let run = TextRun {
-        len: text.len(),
-        font,
-        color: Hsla::default(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_line(SharedString::from(text.to_string()), size, &[run], None)
-        .width()
 }
 
 /// The widths of the Size and Modified columns, paddings included: room for
@@ -3215,6 +3189,28 @@ mod tests {
                         .collect()
                 })
                 .unwrap()
+        }
+
+        /// Where the element with `id` is drawn, in whichever view drew it first.
+        fn bounds_of(&mut self, id: impl Into<ElementId>) -> Option<Bounds<Pixels>> {
+            let id = id.into();
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .elements()
+                        .iter()
+                        .find(|e| e.path().last() == Some(&id))
+                        .map(|e| e.bounds())
+                })
+                .unwrap()
+        }
+
+        /// Which of the footer's hints are shown, by their place in its list.
+        fn hints(&mut self) -> Vec<usize> {
+            (0..5)
+                .filter(|&n| self.bounds_of(("hint", n)).is_some())
+                .collect()
         }
 
         /// Which of the left pane's columns are shown: 0 Name, 1 Size, 2 Modified.
@@ -7581,5 +7577,70 @@ mod tests {
         ui.resize(300.).press("secondary-r");
         assert_eq!(ui.columns(), [0]);
         assert_eq!(ui.listed(), by_size);
+    }
+
+    #[gpui_kit::test]
+    fn the_footer_gives_up_hints_from_the_first_keeping_keys_and_commands_last(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "footer-narrow");
+        let mut shown = Vec::new();
+        for width in (60..=1000).rev().step_by(20) {
+            shown.push(ui.resize(width as f32).hints());
+        }
+        assert_eq!(shown.first().unwrap(), &[0, 1, 2, 3, 4]);
+        assert!(shown.last().unwrap().is_empty());
+        for (wider, narrower) in shown.iter().zip(&shown[1..]) {
+            assert!(
+                narrower.len() <= wider.len() && wider.ends_with(narrower),
+                "{wider:?} -> {narrower:?}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn no_hint_runs_past_the_window_at_any_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "footer-sizes");
+        ui.press("secondary-- secondary-- secondary--");
+        for size in 10..=20 {
+            for width in [1000., 800., 600., 450., 300.] {
+                let shown = ui.resize(width).hints();
+                assert!(shown.iter().copied().eq(5 - shown.len()..5), "{shown:?}");
+                for hint in shown {
+                    let right = ui.bounds_of(("hint", hint)).unwrap().right();
+                    assert!(
+                        right <= px(width),
+                        "text size {size}, window {width}: hint {hint} ends at {right:?}"
+                    );
+                }
+            }
+            ui.press("secondary-=");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn no_name_or_position_runs_past_the_pane_at_any_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "names-sizes");
+        let long = "a-long-file-name-that-no-narrow-pane-has-room-for-at-all.txt";
+        fs::write(ui.dir.join(long), "x").unwrap();
+        ui.press("secondary-r secondary-- secondary-- secondary--");
+        let row = ui.listed().iter().position(|name| name == long).unwrap();
+        for size in 10..=20 {
+            for width in [1000., 600., 450., 350.] {
+                ui.resize(width);
+                let edge = px(width / 2.);
+                let name = ui.left_bounds(("name", row)).unwrap().right();
+                let position = ui.left_bounds("pane-position").unwrap().right();
+                assert!(
+                    name <= edge,
+                    "text size {size}, window {width}: the name ends at {name:?}"
+                );
+                assert!(
+                    position <= edge,
+                    "text size {size}, window {width}: the position ends at {position:?}"
+                );
+            }
+            ui.press("secondary-=");
+        }
     }
 }
