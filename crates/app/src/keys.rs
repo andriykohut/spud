@@ -53,6 +53,20 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("settings", &settings_screen::OpenSettings),
     ("show_keys", &settings_screen::ShowKeys),
     ("open_the_settings_file", &settings_screen::OpenSettingsFile),
+    ("new_tab", &pane::NewTab),
+    ("open_in_a_new_tab", &pane::OpenInNewTab),
+    ("close_tab", &pane::CloseTab),
+    ("next_tab", &pane::NextTab),
+    ("previous_tab", &pane::PreviousTab),
+    ("go_to_tab_1", &pane::GoToTab1),
+    ("go_to_tab_2", &pane::GoToTab2),
+    ("go_to_tab_3", &pane::GoToTab3),
+    ("go_to_tab_4", &pane::GoToTab4),
+    ("go_to_tab_5", &pane::GoToTab5),
+    ("go_to_tab_6", &pane::GoToTab6),
+    ("go_to_tab_7", &pane::GoToTab7),
+    ("go_to_tab_8", &pane::GoToTab8),
+    ("go_to_the_last_tab", &pane::GoToLastTab),
     ("command_palette", &workspace::OpenPalette),
     ("pause_or_resume_the_job", &jobs::PauseJob),
     ("cancel_or_dismiss_the_job", &jobs::CancelJob),
@@ -76,11 +90,27 @@ pub struct Listed {
     pub place: &'static str,
 }
 
+/// The keys that go to a tab by its number, which the Keys page lists but
+/// the palette leaves out to stay short.
+const TAB_JUMPS: &[(&str, &dyn Action)] = &[
+    ("Go to tab 1", &pane::GoToTab1),
+    ("Go to tab 2", &pane::GoToTab2),
+    ("Go to tab 3", &pane::GoToTab3),
+    ("Go to tab 4", &pane::GoToTab4),
+    ("Go to tab 5", &pane::GoToTab5),
+    ("Go to tab 6", &pane::GoToTab6),
+    ("Go to tab 7", &pane::GoToTab7),
+    ("Go to tab 8", &pane::GoToTab8),
+    ("Go to the last tab", &pane::GoToLastTab),
+];
+
 /// Every command, as the Keys page lists them: the palette's file list
-/// commands, then the jobs drawer's.
+/// commands with the tab commands, then the jobs drawer's.
 pub fn listed() -> Vec<Listed> {
     let mut listed: Vec<Listed> = palette::LIST
         .iter()
+        .chain(palette::TABS)
+        .chain(TAB_JUMPS)
         .map(|&(label, action)| Listed {
             label,
             action,
@@ -626,7 +656,11 @@ mod tests {
 
     #[test]
     fn every_palette_command_can_be_given_keys() {
-        for (label, action) in palette::LIST.iter().chain(palette::JOBS) {
+        for (label, action) in palette::LIST
+            .iter()
+            .chain(palette::TABS)
+            .chain(palette::JOBS)
+        {
             assert!(
                 COMMANDS.iter().any(|(_, a)| a.partial_eq(*action)),
                 "{label} has no name in the settings file"
@@ -653,6 +687,20 @@ mod tests {
             assert_eq!(pressed(&typed("f6", false, ""), cx).as_deref(), Some("f6"));
             assert_eq!(pressed(&Keystroke::parse("shift").unwrap(), cx), None);
         });
+    }
+
+    #[test]
+    fn the_keys_page_lists_every_tab_command() {
+        let labels: Vec<&str> = listed().iter().map(|l| l.label).collect();
+        for label in [
+            "New tab",
+            "Close tab",
+            "Go to tab 1",
+            "Go to tab 8",
+            "Go to the last tab",
+        ] {
+            assert!(labels.contains(&label), "{label}");
+        }
     }
 
     #[test]

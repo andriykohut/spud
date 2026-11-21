@@ -16,7 +16,8 @@ use gpui_kit::*;
 use spud_core::{
     Sort,
     settings::{
-        self as core, DEFAULT_SORT, FOLDERS_ON_TOP, KEYS, Problem, REOPEN, Setting, Settings, Value,
+        self as core, DEFAULT_SORT, FOLDERS_ON_TOP, KEYS, Problem, REOPEN, Setting, Settings, TABS,
+        Value,
     },
     state::{self, Start, State},
 };
@@ -200,7 +201,7 @@ pub fn start(args: &[PathBuf], cwd: &Path, state_file: Option<&Path>, cx: &App) 
     let default_sort = Sort::from_name(settings.choice(&DEFAULT_SORT))
         .unwrap_or_default()
         .with_folders_first(settings.switch(&FOLDERS_ON_TOP));
-    state::start(args, remembered, default_sort, cwd)
+    state::start(args, remembered, default_sort, cwd, settings.switch(&TABS))
 }
 
 #[cfg(test)]

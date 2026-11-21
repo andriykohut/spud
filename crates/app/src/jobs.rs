@@ -29,7 +29,7 @@ use spud_core::{
 };
 
 use crate::layout::{content_width, text_width};
-use crate::pane::{Pane, folder_name};
+use crate::pane::{Origin, folder_name};
 use crate::theme as ink;
 use crate::{settings_screen, workspace};
 
@@ -100,7 +100,7 @@ pub fn bind_keys(cx: &mut App) {
 /// it; `changed` are the folders that gained or lost items; `message` is
 /// what an undo job has to say to `origin`.
 pub struct JobDone {
-    pub origin: WeakEntity<Pane>,
+    pub origin: Origin,
     pub finished: Vec<PathBuf>,
     pub changed: Vec<PathBuf>,
     pub message: Option<String>,
@@ -137,7 +137,7 @@ struct Job {
     /// removed up to here.
     within: PathBuf,
     disks: Vec<String>,
-    origin: WeakEntity<Pane>,
+    origin: Origin,
     progress: Arc<Progress>,
     state: State,
     /// Recent readings of the time and the bytes done, for the speed.
@@ -256,7 +256,7 @@ impl Jobs {
         sources: Vec<PathBuf>,
         dests: Vec<PathBuf>,
         on_clash: Clash,
-        origin: WeakEntity<Pane>,
+        origin: Origin,
         cx: &mut Context<Self>,
     ) {
         let within = picked_in(&sources);
@@ -270,7 +270,7 @@ impl Jobs {
         &mut self,
         sources: Vec<PathBuf>,
         dests: Vec<PathBuf>,
-        origin: WeakEntity<Pane>,
+        origin: Origin,
         cx: &mut Context<Self>,
     ) {
         let within = picked_in(&sources);
@@ -293,7 +293,7 @@ impl Jobs {
 
     /// Starts undoing the last file operation as a job whose outcome goes to
     /// `origin`, or says why there's nothing to start.
-    pub fn undo(&mut self, origin: WeakEntity<Pane>, cx: &mut Context<Self>) -> Option<String> {
+    pub fn undo(&mut self, origin: Origin, cx: &mut Context<Self>) -> Option<String> {
         match std::mem::replace(&mut self.last, Last::Nothing) {
             Last::Did(done, what) => {
                 // Where items move back from and to, so the job waits for jobs on the same disks.
@@ -1041,7 +1041,7 @@ impl Job {
         sources: Vec<PathBuf>,
         dests: Vec<PathBuf>,
         on_clash: Clash,
-        origin: WeakEntity<Pane>,
+        origin: Origin,
         within: PathBuf,
     ) -> Self {
         let folders = [sources.first(), dests.first()];

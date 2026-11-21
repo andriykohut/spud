@@ -71,6 +71,15 @@ pub const LIST: &[Entry] = &[
     ("Open the settings file", &settings_screen::OpenSettingsFile),
 ];
 
+/// What the palette also offers from a file list while tabs are on.
+pub const TABS: &[Entry] = &[
+    ("New tab", &pane::NewTab),
+    ("Open in a new tab", &pane::OpenInNewTab),
+    ("Close tab", &pane::CloseTab),
+    ("Next tab", &pane::NextTab),
+    ("Previous tab", &pane::PreviousTab),
+];
+
 /// What the palette offers from the jobs drawer.
 pub const JOBS: &[Entry] = &[
     ("Pause or resume the job", &jobs::PauseJob),
@@ -92,7 +101,7 @@ pub struct Palette {
     state: Entity<CommandState>,
     /// Where focus was when it opened; the picked command runs there.
     pub origin: FocusHandle,
-    entries: &'static [Entry],
+    entries: Vec<Entry>,
     query: String,
     /// The commands as last listed, so a picked row maps back to its command.
     shown: Vec<Entry>,
@@ -103,7 +112,7 @@ impl Palette {
     /// Opens a palette over `entries`, focused, that runs commands at
     /// `origin`; it closes itself when focus moves elsewhere, such as on a click.
     pub fn open(
-        entries: &'static [Entry],
+        entries: Vec<Entry>,
         origin: FocusHandle,
         window: &mut Window,
         cx: &mut Context<workspace::Workspace>,
@@ -135,7 +144,7 @@ impl Palette {
         window: &Window,
         cx: &mut Context<workspace::Workspace>,
     ) -> impl IntoElement + use<> {
-        self.shown = ranked(self.entries, &self.query, recent);
+        self.shown = ranked(&self.entries, &self.query, recent);
         let items = self.shown.iter().enumerate().map(|(i, &(name, action))| {
             let stroke = window
                 .highest_precedence_binding_for_action_in(action, &self.origin)

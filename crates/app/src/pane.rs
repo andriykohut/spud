@@ -1,5 +1,8 @@
 //! One file pane: a table over a directory listing with keyboard navigation,
-//! type-to-find, and dragging files out to other apps.
+//! type-to-find, and dragging files out to other apps. A pane holds one or
+//! more tabs, each a folder with its own order, cursor and marks; it shows
+//! one at a time and keeps the others as they were left, unlisted and
+//! unwatched, until shown again.
 
 use std::{
     collections::HashSet,
@@ -26,8 +29,8 @@ use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
     Entry, Marks, Sort, SortBy, find_prefix, format_modified, format_size, goto, list_dir, ops,
     recycle::BIN,
-    settings::{FOLDERS_ON_TOP, SHOW_HIDDEN, Value},
-    state::{Cursor, PaneState},
+    settings::{FOLDERS_ON_TOP, SHOW_HIDDEN, TABS, Value},
+    state::{Cursor, PaneState, PaneTabs},
     transfer::{self, Clash, Transfer},
     undo::Done,
 };
@@ -71,7 +74,21 @@ actions!(
         SortBySize,
         SortByModified,
         ReverseSort,
-        ToggleHidden
+        ToggleHidden,
+        NewTab,
+        OpenInNewTab,
+        CloseTab,
+        NextTab,
+        PreviousTab,
+        GoToTab1,
+        GoToTab2,
+        GoToTab3,
+        GoToTab4,
+        GoToTab5,
+        GoToTab6,
+        GoToTab7,
+        GoToTab8,
+        GoToLastTab
     ]
 );
 
@@ -154,6 +171,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", PreviousClash, Some("TransferBar > NameField")),
         KeyBinding::new("tab", FillIn, Some("PathBar > NameField")),
     ]);
+    // Tab keys act on the file list only; in a name field they stop there.
+    bind_tab_key(secondary!("t"), NewTab, cx);
+    bind_tab_key(secondary!("enter"), OpenInNewTab, cx);
+    bind_tab_key(secondary!("w"), CloseTab, cx);
+    bind_tab_key("ctrl-tab", NextTab, cx);
+    bind_tab_key("ctrl-shift-tab", PreviousTab, cx);
+    bind_tab_key(secondary!("1"), GoToTab1, cx);
+    bind_tab_key(secondary!("2"), GoToTab2, cx);
+    bind_tab_key(secondary!("3"), GoToTab3, cx);
+    bind_tab_key(secondary!("4"), GoToTab4, cx);
+    bind_tab_key(secondary!("5"), GoToTab5, cx);
+    bind_tab_key(secondary!("6"), GoToTab6, cx);
+    bind_tab_key(secondary!("7"), GoToTab7, cx);
+    bind_tab_key(secondary!("8"), GoToTab8, cx);
+    bind_tab_key(secondary!("9"), GoToLastTab, cx);
     // Mac keyboards have no Insert, and Finder's keys for these; bound after the ones above so
     // that the palette shows them.
     if cfg!(target_os = "macos") {
@@ -172,7 +204,19 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("cmd-shift-g", NoAction, Some(FIELD)),
             KeyBinding::new("cmd->", NoAction, Some(FIELD)),
         ]);
+        // Finder's Cmd+Shift+] and Cmd+Shift+[, which macOS reports as Cmd+} and Cmd+{.
+        bind_tab_key("cmd-}", NextTab, cx);
+        bind_tab_key("cmd-{", PreviousTab, cx);
     }
+}
+
+/// Binds `key` to `action` in the file list, and to nothing in a name field
+/// within it.
+fn bind_tab_key(key: &'static str, action: impl Action, cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(key, action, Some(LIST)),
+        KeyBinding::new(key, NoAction, Some(FIELD)),
+    ]);
 }
 
 struct Files {
@@ -432,8 +476,13 @@ impl TableDelegate for Files {
         let marked = theme.yellow;
         let accent = theme.blue;
         let renaming = self.rename.as_ref().is_some_and(|(row, _)| *row == row_ix);
+        let pane = self.pane.clone();
         let row = div()
             .id(("row", row_ix))
+            .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                pane.update(cx, |pane, cx| pane.open_in_new_tab_at(row_ix, cx))
+                    .ok();
+            })
             .relative()
             .when(
                 self.entries
@@ -813,8 +862,40 @@ impl Outcome {
     }
 }
 
+/// One of a pane's folders. The shown tab's folder, order, cursor and marks
+/// live in the pane itself while it's shown; the others wait here.
+struct Tab {
+    /// Tells tabs apart for the session, since two tabs can show one folder.
+    id: u64,
+    dir: PathBuf,
+    sort: Sort,
+    /// The cursor's item, and its row for when that item is gone.
+    select: Option<PathBuf>,
+    row: Option<usize>,
+    mark: HashSet<PathBuf>,
+}
+
+/// Where a job was started: the pane and its tab shown then.
+#[derive(Clone)]
+pub struct Origin {
+    pub pane: WeakEntity<Pane>,
+    pub tab: u64,
+}
+
 pub struct Pane {
     dir: PathBuf,
+    tabs: Vec<Tab>,
+    /// Which of `tabs` is shown.
+    shown: usize,
+    /// The id the next new tab gets.
+    next_tab: u64,
+    /// Whether the tab row is drawn: the workspace draws it in both panes
+    /// once either has two tabs, so their lists line up.
+    tab_row: bool,
+    tab_scroll: ScrollHandle,
+    /// The shown tab, the tab count, the pane's width and the text size the
+    /// row last brought the shown tab into view for.
+    tab_fit: (usize, usize, Pixels, Pixels),
     table: Entity<TableState<Files>>,
     /// Why the folder couldn't be listed.
     error: Option<SharedString>,
@@ -849,15 +930,32 @@ pub struct Pane {
 }
 
 impl Pane {
-    /// A pane showing `start`'s folder in its order, with the cursor on its
-    /// cursor item.
+    /// A pane with `start`'s tabs, showing its shown tab's folder in its
+    /// order with the cursor on its cursor item.
     pub fn new(
-        start: PaneState,
+        start: PaneTabs,
         jobs: Entity<Jobs>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let PaneState { dir, sort, cursor } = start;
+        let tabs: Vec<Tab> = start
+            .tabs
+            .into_iter()
+            .zip(0..)
+            .map(|(PaneState { dir, sort, cursor }, id)| Tab {
+                id,
+                select: cursor.as_ref().map(|c| dir.join(&c.name)),
+                row: cursor.map(|c| c.row),
+                dir,
+                sort,
+                mark: HashSet::new(),
+            })
+            .collect();
+        let shown = start.shown;
+        let (dir, sort, select, row) = {
+            let tab = &tabs[shown];
+            (tab.dir.clone(), tab.sort, tab.select.clone(), tab.row)
+        };
         let files = Files {
             entries: Vec::new(),
             marks: Marks::default(),
@@ -903,6 +1001,13 @@ impl Pane {
                 this.show_hidden = show_hidden;
                 this.reload(cx);
             }
+            // Tabs switched off: the pane keeps the folder it shows.
+            if !Store::get(cx).switch(&TABS) && this.tabs.len() > 1 {
+                this.save_shown(cx);
+                this.tabs = vec![this.tabs.swap_remove(this.shown)];
+                this.shown = 0;
+                cx.notify();
+            }
         })
         .detach();
         let prompt_focus = cx.focus_handle();
@@ -925,8 +1030,15 @@ impl Pane {
             }
         });
 
+        let next_tab = tabs.len() as u64;
         let mut this = Self {
             dir: dir.clone(),
+            tabs,
+            shown,
+            next_tab,
+            tab_row: false,
+            tab_scroll: ScrollHandle::new(),
+            tab_fit: Default::default(),
             table,
             error: None,
             op_error: None,
@@ -948,31 +1060,188 @@ impl Pane {
             _changes: changes,
             _prompt_blur: prompt_blur,
         };
-        let select = cursor.as_ref().map(|c| dir.join(&c.name));
-        let row = cursor.map(|c| c.row);
-        this.list(dir, select, row, HashSet::new(), cx);
+        this.list(dir, select, row, HashSet::new(), false, cx);
         this
     }
 
-    /// The pane as spud remembers it between launches.
-    pub fn remembered(&self, cx: &App) -> PaneState {
-        let table = self.table.read(cx);
-        let cursor = table.selected_row().and_then(|row| {
-            let entry = table.delegate().entries.get(row)?;
-            Some(Cursor {
-                name: entry.name.clone(),
-                row,
-            })
+    /// The pane's tabs as spud remembers them between launches.
+    pub fn remembered(&self, cx: &App) -> PaneTabs {
+        let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
+            if ix != self.shown {
+                let cursor = tab
+                    .select
+                    .as_deref()
+                    .zip(tab.row)
+                    .map(|(path, row)| Cursor {
+                        name: file_name(path),
+                        row,
+                    });
+                return PaneState {
+                    dir: tab.dir.clone(),
+                    sort: tab.sort,
+                    cursor,
+                };
+            }
+            let table = self.table.read(cx);
+            let cursor = table.selected_row().and_then(|row| {
+                let entry = table.delegate().entries.get(row)?;
+                Some(Cursor {
+                    name: entry.name.clone(),
+                    row,
+                })
+            });
+            PaneState {
+                dir: self.dir.clone(),
+                sort: self.sort(cx),
+                cursor,
+            }
         });
-        PaneState {
-            dir: self.dir.clone(),
-            sort: self.sort(cx),
-            cursor,
+        PaneTabs {
+            tabs: tabs.collect(),
+            shown: self.shown,
         }
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Where a job started from this pane now would come from: the pane and
+    /// its shown tab.
+    pub fn origin(&self, cx: &Context<Self>) -> Origin {
+        Origin {
+            pane: cx.weak_entity(),
+            tab: self.shown_tab(),
+        }
+    }
+
+    /// The shown tab, by the id that tells it apart for the session.
+    pub fn shown_tab(&self) -> u64 {
+        self.tabs[self.shown].id
+    }
+
+    /// How many tabs the pane has.
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// Draws the tab row or not, as `on` says.
+    pub fn set_tab_row(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.tab_row != on {
+            self.tab_row = on;
+            cx.notify();
+        }
+    }
+
+    /// Copies the shown folder's order, cursor and marks into its tab. While
+    /// a listing is on its way the rows on screen aren't the ones coming, so
+    /// the tab keeps the cursor and marks that listing was started with.
+    fn save_shown(&mut self, cx: &App) {
+        let sort = self.sort(cx);
+        let loading = self.table.read(cx).delegate().loading;
+        let held = (!loading).then(|| self.held(cx));
+        let tab = &mut self.tabs[self.shown];
+        tab.sort = sort;
+        if let Some((select, row, mark)) = held {
+            (tab.select, tab.row, tab.mark) = (select, row, mark);
+        }
+    }
+
+    /// Shows tab `ix` as it was left.
+    fn show_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        // A click on a row drawn before a tab closed can name a tab that's gone.
+        if ix == self.shown || ix >= self.tabs.len() {
+            return;
+        }
+        self.save_shown(cx);
+        self.shown = ix;
+        self.load_shown(cx);
+    }
+
+    /// Lists the shown tab's folder in its order, with its cursor and marks.
+    fn load_shown(&mut self, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.shown];
+        let on_top = Store::get(cx).switch(&FOLDERS_ON_TOP);
+        let (dir, sort, select, row, mark) = (
+            tab.dir.clone(),
+            tab.sort.with_folders_first(on_top),
+            tab.select.clone(),
+            tab.row,
+            tab.mark.clone(),
+        );
+        self.table.update(cx, |t, _| t.delegate_mut().sort = sort);
+        self.list(dir, select, row, mark, true, cx);
+        cx.notify();
+    }
+
+    /// Opens a tab on `dir` after the shown one, in the shown tab's order,
+    /// with the cursor on `select`, and shows it; does nothing while tabs are
+    /// off in the settings.
+    fn open_tab(&mut self, dir: PathBuf, select: Option<PathBuf>, cx: &mut Context<Self>) {
+        if !Store::get(cx).switch(&TABS) {
+            return;
+        }
+        let tab = Tab {
+            id: self.next_tab,
+            dir,
+            sort: self.sort(cx),
+            select,
+            row: None,
+            mark: HashSet::new(),
+        };
+        self.next_tab += 1;
+        self.tabs.insert(self.shown + 1, tab);
+        self.show_tab(self.shown + 1, cx);
+    }
+
+    /// Closes tab `ix`, unless it's the only one; closing the shown tab
+    /// shows the one after it, or the one before when it was the last.
+    fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.tabs.len() < 2 || ix >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(ix);
+        if ix == self.shown {
+            self.shown = ix.min(self.tabs.len() - 1);
+            self.load_shown(cx);
+        } else {
+            if ix < self.shown {
+                self.shown -= 1;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Opens the folder in row `row`, if it is one, in a new tab.
+    fn open_in_new_tab_at(&mut self, row: usize, cx: &mut Context<Self>) {
+        let entry = self.table.read(cx).delegate().entries.get(row);
+        if let Some(path) = entry.filter(|e| e.is_dir).map(|e| e.path.clone()) {
+            self.open_tab(path, None, cx);
+        }
+    }
+
+    /// Runs `step` with the pane's tabs, if tabs are on in the settings.
+    fn with_tabs(
+        &mut self,
+        cx: &mut Context<Self>,
+        step: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        if Store::get(cx).switch(&TABS) {
+            step(self, cx);
+        }
+    }
+
+    /// Shows tab `ix`, counted from 0, if there is one.
+    fn go_to_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.show_tab(ix, cx);
+        }
+    }
+
+    /// Shows the tab `step` tabs on from the shown one, wrapping around.
+    fn step_tab(&mut self, step: usize, cx: &mut Context<Self>) {
+        let count = self.tabs.len();
+        self.show_tab((self.shown + step) % count, cx);
     }
 
     /// The order the pane lists its folder in.
@@ -1021,12 +1290,7 @@ impl Pane {
             async move {
                 let result = list_dir(&dir, sort, show_hidden);
                 let up = match &result {
-                    Err(e) if gone(e) => dir
-                        .ancestors()
-                        .skip(1)
-                        .find(|a| a.is_dir())
-                        .map(Path::to_path_buf)
-                        .or_else(std::env::home_dir),
+                    Err(e) if gone(e) => nearest_existing_parent(&dir),
                     _ => None,
                 };
                 (result, up)
@@ -1124,7 +1388,7 @@ impl Pane {
                 self.set_note(problem, cx);
                 continue;
             }
-            let origin = cx.weak_entity();
+            let origin = self.origin(cx);
             self.jobs.update(cx, |jobs, cx| {
                 jobs.add(how, sources, dests, Clash::Ask, origin, cx);
             });
@@ -1189,15 +1453,22 @@ impl Pane {
                 self.set_note(problem, cx);
                 continue;
             }
-            let origin = cx.weak_entity();
+            let origin = self.origin(cx);
             self.jobs.update(cx, |jobs, cx| {
                 jobs.add_dropped(sources, dests, origin, cx);
             });
         }
     }
 
-    /// Unmarks the entries at `paths`.
-    pub fn unmark(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    /// Unmarks the entries at `paths` in the tab with id `tab`, whether it's
+    /// shown or not; nothing when that tab has closed.
+    pub fn unmark(&mut self, paths: &[PathBuf], tab: u64, cx: &mut Context<Self>) {
+        if tab != self.shown_tab() {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                tab.mark.retain(|marked| !paths.contains(marked));
+            }
+            return;
+        }
         let paths: HashSet<&PathBuf> = paths.iter().collect();
         self.table.update(cx, |t, cx| {
             let files = t.delegate_mut();
@@ -1227,21 +1498,26 @@ impl Pane {
         let same_row = (dir == self.dir)
             .then(|| self.table.read(cx).selected_row())
             .flatten();
-        self.list(dir, select, same_row, mark, cx);
+        self.list(dir, select, same_row, mark, false, cx);
     }
 
     /// Lists `dir` on a background thread, then selects the entry at
     /// `select`, or else row `row`, and marks the entries at `mark` once the
-    /// listing arrives.
+    /// listing arrives. With `up_if_gone`, a `dir` that's gone sends the pane
+    /// to its nearest existing parent, or the home folder, saying so.
     fn list(
         &mut self,
         dir: PathBuf,
         select: Option<PathBuf>,
         row: Option<usize>,
         mark: HashSet<PathBuf>,
+        up_if_gone: bool,
         cx: &mut Context<Self>,
     ) {
         self.dir = dir.clone();
+        // Until the listing arrives, the tab is what it will show.
+        let tab = &mut self.tabs[self.shown];
+        (tab.dir, tab.select, tab.row, tab.mark) = (dir.clone(), select.clone(), row, mark.clone());
         self.find.clear();
         self.watching.send(dir.clone()).ok();
         self.table.update(cx, |t, cx| {
@@ -1249,13 +1525,24 @@ impl Pane {
             cx.notify();
         });
         let (sort, show_hidden) = (self.sort(cx), self.show_hidden);
-        let listing = cx
-            .background_executor()
-            .spawn(async move { list_dir(&dir, sort, show_hidden) });
+        let name = folder_name(&dir);
+        let listing = cx.background_executor().spawn(async move {
+            let result = list_dir(&dir, sort, show_hidden);
+            let up = match &result {
+                Err(e) if up_if_gone && gone(e) => nearest_existing_parent(&dir),
+                _ => None,
+            };
+            (result, up)
+        });
         // Replacing the task drops (cancels) any listing still in flight.
         self._load = cx.spawn(async move |this, cx| {
-            let result = listing.await;
+            let (result, up) = listing.await;
             this.update(cx, |this, cx| {
+                if let Some(up) = up {
+                    this.navigate(up, None, HashSet::new(), cx);
+                    this.set_note(format!("{name} was removed"), cx);
+                    return;
+                }
                 this.show(result, select, row, mark, cx);
                 if mem::take(&mut this.stale) {
                     this.refresh(cx);
@@ -1513,8 +1800,11 @@ impl Pane {
     }
 
     /// Runs `op` off the UI thread with `busy` in the status bar, then reloads
-    /// the folder as its [`Outcome`] says and announces that the folder and
-    /// `elsewhere` changed.
+    /// the folder as its [`Outcome`] says and announces that the folder it
+    /// ran in and `elsewhere` changed. The operation belongs to the tab shown
+    /// when it started: if another tab is shown when it ends, that tab only
+    /// relists when it shows the same folder, keeping its own cursor, and the
+    /// operation's tab finds the cursor on its result when shown again.
     fn run_op(
         &mut self,
         busy: String,
@@ -1527,6 +1817,7 @@ impl Pane {
         self.op_error = None;
         self.note = None;
         cx.notify();
+        let (tab, dir) = (self.shown_tab(), self.dir.clone());
         let running = cx.background_executor().spawn(async move {
             let outcome = op();
             let hidden = outcome.select.as_deref().is_some_and(spud_core::is_hidden);
@@ -1536,17 +1827,27 @@ impl Pane {
             let (outcome, hidden) = running.await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = None;
-                let dir = this.dir.clone();
                 let mut changed = elsewhere;
                 changed.push(dir.clone());
-                // The item the cursor was meant to land on, such as a folder just made, isn't
-                // listed; the note says where it went.
-                let unlisted = (hidden && !this.show_hidden)
-                    .then(|| outcome.select.as_deref().map(file_name))
-                    .flatten();
-                this.navigate(dir, outcome.select, outcome.mark, cx);
-                if let Some(name) = unlisted {
-                    this.set_note(format!("{name} is hidden"), cx);
+                if tab == this.shown_tab() {
+                    // The item the cursor was meant to land on, such as a folder just made,
+                    // isn't listed; the note says where it went.
+                    let unlisted = (hidden && !this.show_hidden)
+                        .then(|| outcome.select.as_deref().map(file_name))
+                        .flatten();
+                    this.navigate(this.dir.clone(), outcome.select, outcome.mark, cx);
+                    if let Some(name) = unlisted {
+                        this.set_note(format!("{name} is hidden"), cx);
+                    }
+                } else {
+                    // The tab it ran in finds the cursor on its result when shown again; a
+                    // tab shown meanwhile on the same folder keeps its own cursor.
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab) {
+                        (tab.select, tab.mark) = (outcome.select, outcome.mark);
+                    }
+                    if this.dir == dir {
+                        this.refresh(cx);
+                    }
                 }
                 this.op_error = outcome.error.map(Into::into);
                 if let Some(last) = outcome.last {
@@ -1862,7 +2163,7 @@ impl Pane {
                 }
                 let (how, sources, on_clash) = (*how, sources.clone(), *on_clash);
                 self.cancel_field(&CancelField, window, cx);
-                let origin = cx.weak_entity();
+                let origin = self.origin(cx);
                 self.jobs.update(cx, |jobs, cx| {
                     jobs.add(how, sources, dests, on_clash, origin, cx);
                 });
@@ -2124,6 +2425,9 @@ impl Render for Pane {
                 table.refresh(cx);
             }
         });
+        let tab_row = self
+            .tab_row
+            .then(|| self.tab_row(active, width, window, cx));
         let theme = cx.theme();
         let accent = theme.blue;
         let mut parts = path_parts(&self.dir);
@@ -2206,6 +2510,55 @@ impl Render for Pane {
                 let shown = Store::get(cx).switch(&SHOW_HIDDEN);
                 Store::set(&SHOW_HIDDEN, Value::Switch(!shown), cx);
             }))
+            .on_action(cx.listener(|this, _: &NewTab, _, cx| {
+                this.with_tabs(cx, |this, cx| {
+                    let (select, _, _) = this.held(cx);
+                    this.open_tab(this.dir.clone(), select, cx);
+                })
+            }))
+            .on_action(cx.listener(|this, _: &OpenInNewTab, _, cx| {
+                this.with_tabs(cx, |this, cx| {
+                    if let Some(row) = this.table.read(cx).selected_row() {
+                        this.open_in_new_tab_at(row, cx);
+                    }
+                })
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
+                this.with_tabs(cx, |this, cx| this.close_tab(this.shown, cx))
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                this.with_tabs(cx, |this, cx| this.step_tab(1, cx))
+            }))
+            .on_action(cx.listener(|this, _: &PreviousTab, _, cx| {
+                this.with_tabs(cx, |this, cx| this.step_tab(this.tabs.len() - 1, cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoToTab1, _, cx| {
+                this.with_tabs(cx, |this, cx| this.go_to_tab(0, cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoToTab2, _, cx| {
+                this.with_tabs(cx, |this, cx| this.go_to_tab(1, cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoToTab3, _, cx| {
+                this.with_tabs(cx, |this, cx| this.go_to_tab(2, cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoToTab4, _, cx| {
+                this.with_tabs(cx, |this, cx| this.go_to_tab(3, cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoToTab5, _, cx| {
+                this.with_tabs(cx, |this, cx| this.go_to_tab(4, cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoToTab6, _, cx| {
+                this.with_tabs(cx, |this, cx| this.go_to_tab(5, cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoToTab7, _, cx| {
+                this.with_tabs(cx, |this, cx| this.go_to_tab(6, cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoToTab8, _, cx| {
+                this.with_tabs(cx, |this, cx| this.go_to_tab(7, cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoToLastTab, _, cx| {
+                this.with_tabs(cx, |this, cx| this.go_to_tab(this.tabs.len() - 1, cx))
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_drag_move(
                 cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
@@ -2234,6 +2587,7 @@ impl Render for Pane {
             } else {
                 ink::PANE_INACTIVE
             }))
+            .children(tab_row)
             .child(
                 h_flex()
                     .id("pane-path")
@@ -2479,6 +2833,192 @@ impl Render for Pane {
 }
 
 impl Pane {
+    /// The row of the pane's tabs in a pane `width` wide, each named after its
+    /// folder, the shown one lit with a line under it. Names too long for the
+    /// row are cut down to a shared width, but not below their first few
+    /// letters; past that the row scrolls, with a mark at each end that has
+    /// more beyond it. The shown tab is brought into view whenever it, the
+    /// tabs, the width or the text size change.
+    fn tab_row(
+        &mut self,
+        active: bool,
+        width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        // Whole pixels throughout: the layout rounds to them, and fractions would add up past
+        // the row's end.
+        let scaled = |pixels: f32| ink::scaled_px(pixels, window).round();
+        let (pad, gap, mark_gap) = (scaled(14.), scaled(16.), scaled(6.));
+        let font = window.text_style().font();
+        let size = ink::scaled_px(PATH_TEXT, window);
+        let measure = |text: &str| text_width(window, text, font.clone(), size).ceil();
+        let shortest = measure("nnnn\u{2026}");
+        let mark = measure("\u{d7}");
+        let close = if self.tabs.len() > 1 {
+            mark + mark_gap
+        } else {
+            px(0.)
+        };
+        let names: Vec<String> = (0..self.tabs.len())
+            .map(|ix| {
+                tab_name(if ix == self.shown {
+                    &self.dir
+                } else {
+                    &self.tabs[ix].dir
+                })
+            })
+            .collect();
+        let natural: Vec<Pixels> = names.iter().map(|name| measure(name)).collect();
+        let least: Vec<Pixels> = natural.iter().map(|&w| w.min(shortest)).collect();
+        let count = names.len() as f32;
+        let viewport = (width - pad * 2.).floor();
+        let room = viewport - gap * (count - 1.) - close * count;
+        let widths = fit_names(&natural, &least, room);
+        let starts: Vec<Pixels> = widths
+            .iter()
+            .scan(px(0.), |x, &w| {
+                let start = *x;
+                *x += w + close + gap;
+                Some(start)
+            })
+            .collect();
+        let content = starts[starts.len() - 1] + widths[widths.len() - 1] + close;
+        let fit = (self.shown, self.tabs.len(), width, window.rem_size());
+        if self.tab_fit != fit {
+            self.tab_fit = fit;
+            let (start, end) = (
+                starts[self.shown],
+                starts[self.shown] + widths[self.shown] + close,
+            );
+            let mut offset = self.tab_scroll.offset().x;
+            if start + offset < px(0.) {
+                offset = -start;
+            } else if end + offset > viewport {
+                offset = viewport - end;
+            }
+            let offset = offset.max(viewport - content).min(px(0.));
+            self.tab_scroll.set_offset(point(offset, px(0.)));
+        }
+        // The end marks follow the row as laid out, which may be a pixel or two off the width
+        // reckoned here.
+        let offset = self.tab_scroll.offset().x;
+        let more_left = offset < px(-0.5);
+        let more_right = -offset < self.tab_scroll.max_offset().x - px(0.5);
+        let (here, line, surface) = if active {
+            (cx.theme().foreground, cx.theme().blue, ink::PANE)
+        } else {
+            (
+                rgb(ink::FOLDER_INACTIVE).into(),
+                rgb(ink::TICK_INACTIVE).into(),
+                ink::PANE_INACTIVE,
+            )
+        };
+        let faint = rgb(ink::FAINT);
+        let closable = self.tabs.len() > 1;
+        let more = |id: &'static str, mark: &'static str| {
+            div()
+                .id(id)
+                .test_support()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .px(ink::scaled(4.))
+                .bg(rgb(surface))
+                .text_color(faint)
+                .child(mark)
+        };
+        let tabs = names
+            .into_iter()
+            .zip(widths)
+            .enumerate()
+            .map(|(ix, (name, width))| {
+                let shown = ix == self.shown;
+                let label = if shown {
+                    format!("{name} (shown)")
+                } else {
+                    name.clone()
+                };
+                let group = SharedString::from(format!("tab-{ix}"));
+                div()
+                    .id(("tab", ix))
+                    .aria_label(label)
+                    .test_support()
+                    .group(group.clone())
+                    .relative()
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(mark_gap)
+                    .cursor_pointer()
+                    .when(shown, |tab| {
+                        tab.text_color(here).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .w(width)
+                                .bottom_0()
+                                .h(ink::scaled(2.))
+                                .bg(line),
+                        )
+                    })
+                    .when(!shown, |tab| tab.hover(|tab| tab.text_color(here)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_tab(ix, cx);
+                        this.focus_handle(cx).focus(window, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| this.close_tab(ix, cx)),
+                    )
+                    .child(div().w(width).truncate().child(name))
+                    // The close mark keeps its room while hidden, so names don't move under the pointer.
+                    .when(closable, |tab| {
+                        tab.child(
+                            div()
+                                .id(("tab-close", ix))
+                                .test_support()
+                                .flex_none()
+                                .w(mark)
+                                .text_color(transparent_black())
+                                .group_hover(group, |mark| mark.text_color(faint))
+                                .hover(|mark| mark.text_color(here))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_tab(ix, cx);
+                                }))
+                                .child("\u{d7}"),
+                        )
+                    })
+            });
+        div()
+            .relative()
+            .flex_none()
+            .h(ink::scaled(24.))
+            .px(pad)
+            .child(
+                h_flex()
+                    .id("tabs")
+                    .test_support()
+                    .size_full()
+                    .gap(gap)
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tab_scroll)
+                    .text_size(ink::scaled(PATH_TEXT))
+                    .text_color(rgb(ink::QUIET))
+                    .children(tabs),
+            )
+            .when(more_left, |row| {
+                row.child(more("tabs-more-left", "\u{2039}").left_0())
+            })
+            .when(more_right, |row| {
+                row.child(more("tabs-more-right", "\u{203a}").right_0())
+            })
+    }
+
     /// The folders the typed path could be heading for, listed under the path
     /// bar; `None` while there are none.
     fn suggestion_list(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -2557,6 +3097,51 @@ fn column_widths(window: &Window, cx: &App) -> (Pixels, Pixels) {
     let size = widest("8888.8M").max(header("SIZE"));
     let modified = widest("88-88 88:88").max(header("MODIFIED"));
     (size + scaled(8.), modified + scaled(6. + 14.))
+}
+
+/// The widths tab names with `natural` widths get in `room`: their own when
+/// they all fit; otherwise the longest are cut down to one shared width, but
+/// none below its `least`, so the row may still need more than `room`.
+fn fit_names(natural: &[Pixels], least: &[Pixels], room: Pixels) -> Vec<Pixels> {
+    let total = |cap: Pixels| {
+        natural
+            .iter()
+            .zip(least)
+            .fold(px(0.), |sum, (&w, &l)| sum + w.min(cap).max(l))
+    };
+    let longest = natural.iter().copied().fold(px(0.), Pixels::max);
+    // The shared width is found by halving: the widest that still fits.
+    let (mut fits, mut too_wide) = (px(0.), longest + px(1.));
+    for _ in 0..24 {
+        let cap = (fits + too_wide) / 2.;
+        if total(cap) <= room {
+            fits = cap;
+        } else {
+            too_wide = cap;
+        }
+    }
+    natural
+        .iter()
+        .zip(least)
+        .map(|(&w, &l)| w.min(fits.floor()).max(l))
+        .collect()
+}
+
+/// The name a tab on `dir` goes by: the path bar's last part.
+fn tab_name(dir: &Path) -> String {
+    path_parts(dir)
+        .pop()
+        .map(|(name, _)| name)
+        .unwrap_or_default()
+}
+
+/// The nearest folder above `dir` that's still there, or the home folder.
+fn nearest_existing_parent(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .skip(1)
+        .find(|a| a.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(std::env::home_dir)
 }
 
 /// The parts of `dir` as the path bar shows them, outermost first, each with
@@ -2792,6 +3377,47 @@ mod tests {
         root
     }
 
+    /// A tab on `dir` in the default order, with no cursor item.
+    fn tab_state(dir: &Path) -> PaneState {
+        PaneState {
+            dir: dir.to_path_buf(),
+            sort: Sort::default(),
+            cursor: None,
+        }
+    }
+
+    /// A pane's only tab, `tab`.
+    fn one(tab: PaneState) -> PaneTabs {
+        PaneTabs {
+            tabs: vec![tab],
+            shown: 0,
+        }
+    }
+
+    /// A workspace whose left pane has a tab on each of `count` folders with
+    /// 40-letter names, made in a fresh sample folder, showing the first.
+    fn open_long_tabs<'a>(cx: &'a mut TestAppContext, name: &str, count: usize) -> Ui<'a> {
+        let dir = sample_dir(name);
+        let tabs: Vec<PaneState> = (0..count)
+            .map(|ix| {
+                let folder = dir.join(format!("{ix:02}-a-folder-name-forty-letters-long-xxxxx"));
+                fs::create_dir(&folder).unwrap();
+                tab_state(&folder)
+            })
+            .collect();
+        let mut other = dir.clone().into_os_string();
+        other.push("-to");
+        let other = PathBuf::from(other);
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(&other).unwrap();
+        let start = Start {
+            panes: [PaneTabs { tabs, shown: 0 }, one(tab_state(&other))],
+            focused: 0,
+            window: None,
+        };
+        Ui::open_started(cx, dir, other, start, false, "")
+    }
+
     /// A workspace window whose left pane, focused, is the one under test.
     /// Both panes' folders are removed when it's dropped.
     struct Ui<'a> {
@@ -2963,11 +3589,7 @@ mod tests {
             settings: &str,
         ) -> Self {
             let start = Start {
-                panes: [dir.clone(), other.clone()].map(|dir| PaneState {
-                    dir,
-                    sort: Sort::default(),
-                    cursor: None,
-                }),
+                panes: [dir.clone(), other.clone()].map(|dir| one(tab_state(&dir))),
                 focused: 0,
                 window: None,
             };
@@ -3419,12 +4041,22 @@ mod tests {
 
         /// Clicks the left mouse button at `at`.
         fn click_at(&mut self, at: Point<Pixels>) -> &mut Self {
+            self.click_button_at(at, MouseButton::Left)
+        }
+
+        /// Clicks the middle mouse button at `at`.
+        fn middle_click_at(&mut self, at: Point<Pixels>) -> &mut Self {
+            self.click_button_at(at, MouseButton::Middle)
+        }
+
+        /// Clicks `button` at `at`.
+        fn click_button_at(&mut self, at: Point<Pixels>, button: MouseButton) -> &mut Self {
             self.cx
                 .update_window(self.window, |_, window, cx| {
                     let none = Modifiers::default();
                     window.dispatch_event(
                         PlatformInput::MouseDown(MouseDownEvent {
-                            button: MouseButton::Left,
+                            button,
                             position: at,
                             modifiers: none,
                             click_count: 1,
@@ -3434,7 +4066,7 @@ mod tests {
                     );
                     window.dispatch_event(
                         PlatformInput::MouseUp(MouseUpEvent {
-                            button: MouseButton::Left,
+                            button,
                             position: at,
                             modifiers: none,
                             click_count: 1,
@@ -3445,6 +4077,50 @@ mod tests {
                 .unwrap();
             self.cx.run_until_parked();
             self
+        }
+
+        /// The labels of the tabs the pane `pane` draws, in order; empty
+        /// when it draws no tab row.
+        fn tabs_in(&mut self, pane: EntityId) -> Vec<String> {
+            let view = ElementId::View(pane);
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let elements = window.elements();
+                    (0usize..)
+                        .map_while(|ix| {
+                            let id = ElementId::from(("tab", ix));
+                            let tab = elements.iter().find(|e| {
+                                e.path().last() == Some(&id) && e.path().contains(&view)
+                            })?;
+                            Some(tab.label().unwrap_or_default().to_string())
+                        })
+                        .collect()
+                })
+                .unwrap()
+        }
+
+        /// The left pane's tabs, as [`Ui::tabs_in`] gives them.
+        fn tabs(&mut self) -> Vec<String> {
+            let pane = self.pane.entity_id();
+            self.tabs_in(pane)
+        }
+
+        /// The right pane's tabs, as [`Ui::tabs_in`] gives them.
+        fn other_tabs(&mut self) -> Vec<String> {
+            let pane = self.other_pane.entity_id();
+            self.tabs_in(pane)
+        }
+
+        /// Clicks tab `ix` of the pane `pane`.
+        fn click_tab(&mut self, pane: EntityId, ix: usize) -> &mut Self {
+            let tab = self.bounds_in(pane, ("tab", ix)).expect("tab shown");
+            self.click_at(tab.center())
+        }
+
+        /// The name of the left pane's folder.
+        fn name(&self) -> String {
+            file_name(&self.dir)
         }
 
         /// Files `names` made in the right pane's folder, for a test to drag
@@ -6214,11 +6890,7 @@ mod tests {
         let other = PathBuf::from(other);
         fs::create_dir_all(&other).unwrap();
         let start = Start {
-            panes: [dir.clone(), other.clone()].map(|dir| PaneState {
-                dir,
-                sort: Sort::default(),
-                cursor: None,
-            }),
+            panes: [dir.clone(), other.clone()].map(|dir| one(tab_state(&dir))),
             focused: 0,
             window: None,
         };
@@ -6227,14 +6899,14 @@ mod tests {
         assert!(ui.close_window());
         let state =
             State::read(&fs::read_to_string(ui.config.join("state.toml")).unwrap()).unwrap();
-        let left = state.panes[0].clone().unwrap();
+        let left = state.panes[0].clone().unwrap().tabs.remove(0);
         assert_eq!(left.dir, dir);
         assert_eq!(left.sort.name(), "size");
         assert_eq!(
             left.cursor.map(|c| (c.name, c.row)),
             Some(("c.txt".into(), 2))
         );
-        assert_eq!(state.panes[1].clone().unwrap().dir, other);
+        assert_eq!(state.panes[1].clone().unwrap().tabs[0].dir, other);
         assert_eq!(state.focused, 1);
         assert!(state.window.is_some());
     }
@@ -6248,19 +6920,15 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         let start = Start {
             panes: [
-                PaneState {
+                one(PaneState {
                     dir: dir.clone(),
                     sort: Sort::by(SortBy::Size),
                     cursor: Some(Cursor {
                         name: "a.txt".into(),
                         row: 0,
                     }),
-                },
-                PaneState {
-                    dir: other.clone(),
-                    sort: Sort::default(),
-                    cursor: None,
-                },
+                }),
+                one(tab_state(&other)),
             ],
             focused: 1,
             window: None,
@@ -6289,25 +6957,602 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         let start = Start {
             panes: [
-                PaneState {
+                one(PaneState {
                     dir: dir.clone(),
                     sort: Sort::default(),
                     cursor: Some(Cursor {
                         name: "gone.txt".into(),
                         row: 3,
                     }),
-                },
-                PaneState {
-                    dir: other.clone(),
-                    sort: Sort::default(),
-                    cursor: None,
-                },
+                }),
+                one(tab_state(&other)),
             ],
             focused: 0,
             window: None,
         };
         let mut ui = Ui::open_started(cx, dir, other, start, false, "");
         assert_eq!(ui.targets(), ["c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn every_tab_is_remembered_between_launches(cx: &mut TestAppContext) {
+        let dir = sample_dir("tabs-remember");
+        let mut other = dir.clone().into_os_string();
+        other.push("-to");
+        let other = PathBuf::from(other);
+        fs::create_dir_all(&other).unwrap();
+        let start = Start {
+            panes: [
+                PaneTabs {
+                    tabs: vec![tab_state(&dir), tab_state(&dir.join("dir"))],
+                    shown: 1,
+                },
+                one(tab_state(&other)),
+            ],
+            focused: 0,
+            window: None,
+        };
+        let mut ui = Ui::open_started(cx, dir.clone(), other, start, true, "");
+        assert_eq!(ui.left("pane-path"), dir.join("dir").display().to_string());
+        assert!(ui.close_window());
+        let state =
+            State::read(&fs::read_to_string(ui.config.join("state.toml")).unwrap()).unwrap();
+        let left = state.panes[0].clone().unwrap();
+        let dirs: Vec<PathBuf> = left.tabs.iter().map(|t| t.dir.clone()).collect();
+        assert_eq!(dirs, [dir.clone(), dir.join("dir")]);
+        assert_eq!(left.shown, 1);
+    }
+
+    #[gpui_kit::test]
+    fn one_tab_in_each_pane_shows_no_tab_row(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-none");
+        assert!(ui.tabs().is_empty());
+        assert!(ui.other_tabs().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_t_opens_a_tab_on_the_same_folder_after_the_shown_one(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-new");
+        let name = ui.name();
+        ui.press("down down secondary-t");
+        assert_eq!(ui.tabs(), [name.clone(), format!("{name} (shown)")]);
+        assert_eq!(ui.left("pane-path"), ui.dir.display().to_string());
+        assert_eq!(ui.targets(), ["b.txt"], "the cursor stays on its item");
+        ui.press("home enter secondary-1 secondary-t");
+        assert_eq!(
+            ui.tabs(),
+            [name.clone(), format!("{name} (shown)"), "dir".into()]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn both_panes_draw_their_tab_row_once_either_has_tabs(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-both-rows");
+        ui.press("secondary-t");
+        let other = file_name(&ui.other);
+        assert_eq!(ui.other_tabs(), [format!("{other} (shown)")]);
+        let left = ui.pane.entity_id();
+        let right = ui.other_pane.entity_id();
+        let left_header = ui.bounds_in(left, ("sort-by", 0usize)).unwrap();
+        let right_header = ui.bounds_in(right, ("sort-by", 0usize)).unwrap();
+        assert_eq!(left_header.origin.y, right_header.origin.y);
+        ui.press("secondary-w");
+        assert!(ui.other_tabs().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn each_tab_comes_back_as_it_was_left(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, sized_dir("tabs-back"));
+        let by_size = ["dir", "b.txt", "c.txt", "a.txt", "d.txt", "e.txt"];
+        ui.click_header(1);
+        assert_eq!(ui.listed(), by_size);
+        // Marks a.txt, leaves the cursor on c.txt.
+        ui.press("down down down insert up up");
+        ui.press("secondary-t home enter").press("insert");
+        assert_eq!(ui.targets(), ["inner.txt"]);
+        ui.press("ctrl-shift-tab");
+        assert_eq!(ui.left("pane-path"), ui.dir.display().to_string());
+        assert_eq!(ui.listed(), by_size);
+        assert_eq!(ui.targets(), ["a.txt"]);
+        assert_eq!(ui.press("escape").targets(), ["c.txt"]);
+        ui.press("ctrl-tab");
+        assert_eq!(
+            ui.left("pane-path"),
+            ui.dir.join("dir").display().to_string()
+        );
+        assert_eq!(ui.targets(), ["inner.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn next_and_previous_tab_wrap_around(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-wrap");
+        let name = ui.name();
+        ui.press("secondary-t home enter secondary-t");
+        assert_eq!(ui.tabs(), [name.as_str(), "dir", "dir (shown)"]);
+        ui.press("ctrl-tab");
+        assert_eq!(
+            ui.tabs(),
+            [format!("{name} (shown)").as_str(), "dir", "dir"]
+        );
+        ui.press("ctrl-shift-tab");
+        assert_eq!(ui.tabs(), [name.as_str(), "dir", "dir (shown)"]);
+    }
+
+    #[gpui_kit::test]
+    fn numbered_keys_go_to_that_tab_and_9_to_the_last(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-numbers");
+        let name = ui.name();
+        ui.press("secondary-t home enter secondary-t");
+        ui.press("secondary-1");
+        assert_eq!(
+            ui.tabs(),
+            [format!("{name} (shown)").as_str(), "dir", "dir"]
+        );
+        ui.press("secondary-2");
+        assert_eq!(ui.tabs(), [name.as_str(), "dir (shown)", "dir"]);
+        ui.press("secondary-9");
+        assert_eq!(ui.tabs(), [name.as_str(), "dir", "dir (shown)"]);
+        ui.press("secondary-1 secondary-5");
+        assert_eq!(
+            ui.tabs(),
+            [format!("{name} (shown)").as_str(), "dir", "dir"],
+            "there's no tab 5"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_opens_the_folder_under_the_cursor_in_a_new_tab(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-ctrl-enter");
+        let name = ui.name();
+        ui.press("down secondary-enter");
+        assert!(ui.tabs().is_empty(), "a file opens no tab");
+        ui.press("home secondary-enter");
+        assert_eq!(ui.tabs(), [name, "dir (shown)".into()]);
+        assert_eq!(
+            ui.left("pane-path"),
+            ui.dir.join("dir").display().to_string()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn middle_click_on_a_folder_opens_it_in_a_new_tab(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-middle-row");
+        let name = ui.name();
+        let file = ui.left_bounds(("row", 1usize)).unwrap();
+        ui.middle_click_at(file.center());
+        assert!(ui.tabs().is_empty(), "a file opens no tab");
+        let folder = ui.left_bounds(("row", 0usize)).unwrap();
+        ui.middle_click_at(folder.center());
+        assert_eq!(ui.tabs(), [name, "dir (shown)".into()]);
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_w_closes_the_tab_and_shows_its_right_neighbour(cx: &mut TestAppContext) {
+        let root = sample_dir("tabs-close");
+        fs::create_dir(root.join("dir").join("deep")).unwrap();
+        let mut ui = Ui::open_in(cx, root);
+        let name = ui.name();
+        // Each folder is listed before the keys that pick a row in it.
+        ui.press("secondary-t home enter")
+            .press("secondary-t home enter")
+            .press("secondary-2");
+        assert_eq!(ui.tabs(), [name.as_str(), "dir (shown)", "deep"]);
+        ui.press("secondary-w");
+        assert_eq!(ui.tabs(), [name.as_str(), "deep (shown)"]);
+        ui.press("secondary-w");
+        assert!(ui.tabs().is_empty(), "one tab left draws no row");
+        assert_eq!(ui.left("pane-path"), ui.dir.display().to_string());
+        ui.press("secondary-w");
+        assert_eq!(
+            ui.left("pane-path"),
+            ui.dir.display().to_string(),
+            "the only tab stays"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_tab_shows_it_and_focuses_its_pane(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-click");
+        let other = file_name(&ui.other);
+        ui.press("tab secondary-t tab");
+        assert_eq!(ui.other_tabs(), [other.clone(), format!("{other} (shown)")]);
+        let right = ui.other_pane.entity_id();
+        ui.click_tab(right, 0);
+        assert_eq!(ui.other_tabs(), [format!("{other} (shown)"), other.clone()]);
+        ui.press("secondary-shift-n")
+            .type_text("made")
+            .press("enter");
+        assert!(
+            ui.other.join("made").is_dir(),
+            "the right pane has the focus"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn tab_keys_do_nothing_in_a_field_or_prompt(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-fields");
+        for opens in ["f2", "secondary-l", "alt-c", "shift-delete"] {
+            ui.press(opens)
+                .press("secondary-t secondary-enter ctrl-tab secondary-1 secondary-w");
+            assert!(ui.tabs().is_empty(), "{opens}");
+            ui.press("escape");
+        }
+        assert!(ui.exists("dir"));
+    }
+
+    #[gpui_kit::test]
+    fn copy_to_the_other_pane_goes_to_its_shown_tab(cx: &mut TestAppContext) {
+        let root = sample_dir("tabs-copy");
+        let mut other = root.clone().into_os_string();
+        other.push("-to");
+        let other = PathBuf::from(other);
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(other.join("sub")).unwrap();
+        let mut ui = Ui::open_pair(cx, root, other);
+        ui.press("tab secondary-t home enter tab");
+        assert_eq!(ui.other_tabs().len(), 2);
+        ui.press("down alt-c enter");
+        assert!(ui.other.join("sub").join("a.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_whose_folder_went_while_hidden_goes_to_its_parent_when_shown(cx: &mut TestAppContext) {
+        let root = sample_dir("tabs-gone");
+        fs::create_dir(root.join("dir").join("deep")).unwrap();
+        let mut ui = Ui::open_in(cx, root);
+        ui.press("secondary-t home enter")
+            .press("home enter")
+            .press("ctrl-shift-tab");
+        fs::remove_dir_all(ui.dir.join("dir")).unwrap();
+        ui.press("ctrl-tab");
+        assert_eq!(ui.left("pane-path"), ui.dir.display().to_string());
+        assert_eq!(ui.note(), "deep was removed");
+    }
+
+    #[gpui_kit::test]
+    fn switching_tabs_quickly_keeps_each_tabs_cursor_and_marks(cx: &mut TestAppContext) {
+        let root = sample_dir("tabs-quick");
+        fs::write(root.join("dir").join("zz.txt"), "").unwrap();
+        let mut ui = Ui::open_in(cx, root);
+        // Tab 1 marks a.txt with the cursor on c.txt; tab 2 marks inner.txt
+        // with the cursor on zz.txt.
+        ui.press("down insert down secondary-t home enter")
+            .press("insert ctrl-shift-tab");
+        // No listing finishes between these.
+        ui.press_now("ctrl-tab ctrl-tab ctrl-tab").wait();
+        assert_eq!(
+            ui.left("pane-path"),
+            ui.dir.join("dir").display().to_string()
+        );
+        assert_eq!(ui.targets(), ["inner.txt"]);
+        assert_eq!(ui.press("escape").targets(), ["zz.txt"]);
+        ui.press("ctrl-tab");
+        assert_eq!(ui.targets(), ["a.txt"]);
+        assert_eq!(ui.press("escape").targets(), ["c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn cut_items_show_dimmed_in_every_tab(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-cut");
+        ui.press("down secondary-x secondary-t");
+        assert_eq!(ui.tabs().len(), 2);
+        assert_eq!(ui.cut_rows(), ["a.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn an_operation_finished_after_switching_tabs_leaves_the_new_tabs_cursor_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "tabs-op-switch");
+        // A second tab on the same folder, with the cursor on c.txt.
+        ui.press("secondary-t")
+            .press("down down down")
+            .press("ctrl-shift-tab");
+        ui.press("secondary-shift-n").type_text("made");
+        ui.press_now("enter ctrl-tab").wait();
+        assert!(ui.listed().contains(&"made".to_string()));
+        assert_eq!(ui.targets(), ["c.txt"]);
+        ui.press("ctrl-shift-tab");
+        assert_eq!(ui.targets(), ["made"], "its own tab lands on what it made");
+    }
+
+    #[gpui_kit::test]
+    fn an_operation_whose_tab_was_closed_changes_nothing_shown(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-op-close");
+        ui.press("secondary-t")
+            .press("down down down")
+            .press("ctrl-shift-tab");
+        ui.press("secondary-shift-n").type_text("made");
+        ui.press_now("enter secondary-w").wait();
+        assert!(ui.tabs().is_empty());
+        assert!(ui.listed().contains(&"made".to_string()));
+        assert_eq!(ui.targets(), ["c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn copied_items_are_unmarked_in_the_tab_they_came_from(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-copy-marks");
+        // Tab 2 marks a.txt; tab 1 marks a.txt and b.txt and copies them.
+        ui.press("secondary-t")
+            .press("down insert")
+            .press("ctrl-shift-tab");
+        ui.press("down insert insert");
+        ui.press_now("alt-c enter ctrl-tab").wait();
+        assert!(ui.other.join("b.txt").is_file());
+        assert_eq!(ui.targets(), ["a.txt"], "the other tab's own mark stays");
+        ui.press("ctrl-shift-tab");
+        assert_eq!(ui.targets(), ["c.txt"], "nothing is marked");
+    }
+
+    #[gpui_kit::test]
+    fn switching_tabs_off_keeps_the_shown_tab_only(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-off");
+        ui.press("secondary-t")
+            .press("home enter")
+            .press("secondary-t secondary-2");
+        assert_eq!(ui.tabs().len(), 3);
+        ui.cx
+            .update(|cx| Store::set(&TABS, Value::Switch(false), cx));
+        ui.cx.run_until_parked();
+        assert!(ui.tabs().is_empty());
+        assert_eq!(
+            ui.left("pane-path"),
+            ui.dir.join("dir").display().to_string()
+        );
+        ui.press("secondary-t");
+        assert!(
+            ui.tabs().is_empty(),
+            "tab keys do nothing while tabs are off"
+        );
+        ui.press("backspace");
+        let folder = ui.left_bounds(("row", 0usize)).unwrap();
+        ui.middle_click_at(folder.center());
+        assert!(
+            ui.tabs().is_empty(),
+            "a middle-click on a folder opens no tab while tabs are off"
+        );
+        ui.press("home enter");
+        ui.cx
+            .update(|cx| Store::set(&TABS, Value::Switch(true), cx));
+        ui.press("secondary-t");
+        assert_eq!(ui.tabs(), ["dir", "dir (shown)"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_lists_tab_commands_only_while_tabs_are_on(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-palette");
+        ui.press("secondary-shift-p").type_text("new tab");
+        assert!(ui.command(0).unwrap().starts_with("New tab"));
+        // The first Esc clears what was typed, the second closes the palette.
+        ui.press("escape escape");
+        ui.cx
+            .update(|cx| Store::set(&TABS, Value::Switch(false), cx));
+        ui.press("secondary-shift-p").type_text("new tab");
+        let rows: Vec<String> = (0..20).filter_map(|ix| ui.command(ix)).collect();
+        assert!(
+            rows.iter().all(|row| !row.starts_with("New tab")),
+            "{rows:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_command_takes_the_key_the_settings_file_gives_it(cx: &mut TestAppContext) {
+        let dir = sample_dir("tabs-own-key");
+        let mut ui = Ui::open_in_set(cx, dir, "[keys]\nnew_tab = \"F7\"\n");
+        ui.press("secondary-t");
+        assert!(ui.tabs().is_empty(), "the file's key replaces the default");
+        ui.press("f7");
+        assert_eq!(ui.tabs().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn the_close_mark_closes_its_tab(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-close-mark");
+        let name = ui.name();
+        ui.press("secondary-t")
+            .press("home enter")
+            .press("secondary-t secondary-1");
+        let close = ui.left_bounds(("tab-close", 2usize)).expect("a close mark");
+        ui.click_at(close.center());
+        assert_eq!(ui.tabs(), [format!("{name} (shown)").as_str(), "dir"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_panes_only_tab_has_no_close_mark(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-only-mark");
+        ui.press("secondary-t");
+        let right = ui.other_pane.entity_id();
+        assert!(ui.left_bounds(("tab-close", 0usize)).is_some());
+        assert_eq!(ui.other_tabs().len(), 1);
+        assert!(ui.bounds_in(right, ("tab-close", 0usize)).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn middle_click_on_a_tab_closes_it(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-middle-tab");
+        ui.press("secondary-t");
+        let first = ui.left_bounds(("tab", 0usize)).unwrap();
+        ui.middle_click_at(first.center());
+        assert!(ui.tabs().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn tab_names_shrink_before_the_row_scrolls(cx: &mut TestAppContext) {
+        let mut ui = open_long_tabs(cx, "tabs-shrink", 3);
+        let row = ui.left_bounds("tabs").unwrap();
+        for ix in 0..3usize {
+            let tab = ui.left_bounds(("tab", ix)).unwrap();
+            assert!(
+                tab.left() >= row.left() && tab.right() <= row.right(),
+                "tab {ix} at {tab:?} runs past the row at {row:?}"
+            );
+        }
+        assert!(ui.left_bounds("tabs-more-left").is_none());
+        assert!(ui.left_bounds("tabs-more-right").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_shown_tab_stays_in_view_when_the_row_scrolls(cx: &mut TestAppContext) {
+        let mut ui = open_long_tabs(cx, "tabs-scroll", 12);
+        ui.resize(450.);
+        let inside = |ui: &mut Ui<'_>, ix: usize| {
+            let row = ui.left_bounds("tabs").unwrap();
+            let tab = ui.left_bounds(("tab", ix)).unwrap();
+            tab.left() >= row.left() && tab.right() <= row.right()
+        };
+        ui.press("secondary-9");
+        assert!(inside(&mut ui, 11));
+        // A cut name keeps its first few letters.
+        let least = ui
+            .cx
+            .update_window(ui.window, |_, window, _| {
+                let font = window.text_style().font();
+                text_width(window, "nnnn\u{2026}", font, px(PATH_TEXT))
+            })
+            .unwrap();
+        for ix in 0..12usize {
+            let tab = ui.left_bounds(("tab", ix)).unwrap();
+            assert!(
+                tab.size.width >= least,
+                "tab {ix} is {:?} wide",
+                tab.size.width
+            );
+        }
+        assert!(ui.left_bounds("tabs-more-left").is_some());
+        assert!(ui.left_bounds("tabs-more-right").is_none());
+        ui.press("secondary-1");
+        assert!(inside(&mut ui, 0));
+        assert!(ui.left_bounds("tabs-more-right").is_some());
+        assert!(ui.left_bounds("tabs-more-left").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn no_tab_runs_past_the_pane_at_any_text_size(cx: &mut TestAppContext) {
+        let mut ui = open_long_tabs(cx, "tabs-sizes", 8);
+        ui.press("secondary-9 secondary-- secondary-- secondary--");
+        for size in 10..=20 {
+            for width in [1000., 700., 450.] {
+                ui.resize(width);
+                let edge = px(width / 2.);
+                let row = ui.left_bounds("tabs").unwrap();
+                let shown = ui.left_bounds(("tab", 7usize)).unwrap();
+                assert!(
+                    row.right() <= edge,
+                    "text size {size}, window {width}: the row ends at {:?}",
+                    row.right()
+                );
+                assert!(
+                    shown.left() >= row.left() && shown.right() <= row.right(),
+                    "text size {size}, window {width}: the shown tab at {shown:?} is out of {row:?}"
+                );
+                assert!(
+                    ui.left_bounds("tabs-more-right").is_none(),
+                    "text size {size}, window {width}: a mark after the last tab"
+                );
+            }
+            ui.press("secondary-=");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn cmd_shift_brackets_switch_tabs_on_a_mac(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-mac-brackets");
+        let name = ui.name();
+        ui.press("cmd-t").press("home enter");
+        ui.press("cmd-{");
+        assert_eq!(ui.tabs(), [format!("{name} (shown)"), "dir".into()]);
+        ui.press("cmd-}");
+        assert_eq!(ui.tabs(), [name, "dir (shown)".into()]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn cmd_keys_open_and_close_tabs_on_a_mac(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-mac-keys");
+        let name = ui.name();
+        ui.press("cmd-enter");
+        assert_eq!(ui.tabs(), [name, "dir (shown)".into()]);
+        ui.press("cmd-w");
+        assert!(ui.tabs().is_empty());
+        ui.press("cmd-t");
+        assert_eq!(ui.tabs().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn an_operation_finished_after_moving_on_in_its_tab_leaves_the_pane_where_it_went(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "tabs-op-moved");
+        ui.press("secondary-shift-n").type_text("made");
+        ui.press_now("enter home enter").wait();
+        assert_eq!(
+            ui.left("pane-path"),
+            ui.dir.join("dir").display().to_string()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_left_while_its_folder_relists_keeps_its_marks(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-reload-marks");
+        ui.press("secondary-t").press("ctrl-shift-tab");
+        ui.press("down insert");
+        // Showing hidden files relists the folder; the tab is left before that's done. Each
+        // press_now ends its update, so the settings change reaches the pane before Ctrl+Tab.
+        ui.press_now("ctrl-h").press_now("ctrl-tab").wait();
+        ui.press("ctrl-shift-tab");
+        assert_eq!(ui.targets(), ["a.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn hidden_tabs_follow_the_folders_on_top_setting(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-on-top");
+        ui.press("secondary-t");
+        ui.cx
+            .update(|cx| Store::set(&FOLDERS_ON_TOP, Value::Switch(false), cx));
+        ui.press("ctrl-tab");
+        assert_eq!(
+            ui.listed(),
+            ["a.txt", "b.txt", "c.txt", "d.txt", "dir", "e.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_closed_twice_before_the_row_is_drawn_again_closes_once(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tabs-double-close");
+        let name = ui.name();
+        ui.press("secondary-t secondary-t");
+        assert_eq!(ui.tabs().len(), 3);
+        let last = ui.left_bounds(("tab", 2usize)).unwrap().center();
+        // Both clicks reach the row as it was drawn with three tabs.
+        ui.cx
+            .update_window(ui.window, |_, window, cx| {
+                for _ in 0..2 {
+                    let none = Modifiers::default();
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Middle,
+                            position: last,
+                            modifiers: none,
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Middle,
+                            position: last,
+                            modifiers: none,
+                            click_count: 1,
+                        }),
+                        cx,
+                    );
+                }
+            })
+            .unwrap();
+        ui.cx.run_until_parked();
+        assert_eq!(ui.tabs(), [name.clone(), format!("{name} (shown)")]);
     }
 
     #[gpui_kit::test]
@@ -6330,7 +7575,7 @@ mod tests {
             .read(|cx| crate::settings::start(&[], &dir, Some(&state), cx));
         assert_eq!(start.focused, 0, "nothing remembered");
         assert_eq!(
-            start.panes[0].sort,
+            start.panes[0].tabs[0].sort,
             Sort::by(SortBy::Size).with_folders_first(false)
         );
     }

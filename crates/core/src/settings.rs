@@ -115,6 +115,15 @@ pub const DEFAULT_SORT: Setting = Setting {
     words: "order column",
 };
 
+/// Whether each pane can hold several folders as tabs.
+pub const TABS: Setting = Setting {
+    key: "tabs",
+    page: Page::Files,
+    label: "Tabs",
+    kind: Kind::Switch { default: true },
+    words: "tab tabs strip several folders",
+};
+
 /// The size of spud's text in pixels; everything spud draws scales with it.
 pub const TEXT_SIZE: Setting = Setting {
     key: "text_size",
@@ -129,11 +138,12 @@ pub const TEXT_SIZE: Setting = Setting {
 };
 
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 5] = [
+pub const ALL: [&Setting; 6] = [
     &REOPEN,
     &SHOW_HIDDEN,
     &FOLDERS_ON_TOP,
     &DEFAULT_SORT,
+    &TABS,
     &TEXT_SIZE,
 ];
 

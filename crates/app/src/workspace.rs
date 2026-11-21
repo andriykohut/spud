@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 
 use spud_core::{
+    settings::TABS,
     state::{Place, Start, State},
     transfer::Transfer,
 };
@@ -137,10 +138,12 @@ impl Workspace {
         for pane in &panes {
             cx.subscribe(pane, Self::on_changed).detach();
             cx.observe_in(pane, window, |this, _, window, cx| {
-                this.save_soon(window, cx)
+                this.save_soon(window, cx);
+                Self::line_up_tab_rows(&this.panes, cx);
             })
             .detach();
         }
+        Self::line_up_tab_rows(&panes, cx);
         cx.observe_window_bounds(window, |this, window, cx| this.save_soon(window, cx))
             .detach();
         cx.observe_global_in::<Store>(window, Self::tell_settings_problem)
@@ -208,6 +211,15 @@ impl Workspace {
         }
     }
 
+    /// Has both panes draw their tab row while either has more than one tab,
+    /// so the two lists start at the same height.
+    fn line_up_tab_rows(panes: &[Entity<Pane>; 2], cx: &mut App) {
+        let on = panes.iter().any(|p| p.read(cx).tab_count() > 1);
+        for pane in panes {
+            pane.update(cx, |pane, cx| pane.set_tab_row(on, cx));
+        }
+    }
+
     /// Writes what spud remembers in a moment, folding in whatever else
     /// changes meanwhile.
     fn save_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -223,7 +235,7 @@ impl Workspace {
     }
 
     /// Writes what spud remembers: the window's place, the focused pane,
-    /// and each pane's folder, order and cursor item.
+    /// and each pane's tabs, each with its folder, order and cursor item.
     fn save(&mut self, window: &Window, cx: &App) {
         self.saving = false;
         let [left, right] = &self.panes;
@@ -449,9 +461,11 @@ impl Workspace {
             return;
         };
         let entries = if self.jobs.focus_handle(cx).is_focused(window) {
-            palette::JOBS
+            palette::JOBS.to_vec()
+        } else if Store::get(cx).switch(&TABS) {
+            palette::LIST.iter().chain(palette::TABS).copied().collect()
         } else {
-            palette::LIST
+            palette::LIST.to_vec()
         };
         self.palette = Some(Palette::open(entries, origin, window, cx));
         cx.notify();
@@ -492,9 +506,9 @@ impl Workspace {
     /// Unmarks what a job finished in the pane it came from, then reloads
     /// the panes that show folders it changed.
     fn on_job_done(&mut self, _: Entity<Jobs>, done: &JobDone, cx: &mut Context<Self>) {
-        if let Some(origin) = done.origin.upgrade() {
+        if let Some(origin) = done.origin.pane.upgrade() {
             origin.update(cx, |pane, cx| {
-                pane.unmark(&done.finished, cx);
+                pane.unmark(&done.finished, done.origin.tab, cx);
                 if let Some(message) = &done.message {
                     pane.set_note(message.clone(), cx);
                 }
@@ -549,7 +563,10 @@ impl Workspace {
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
         let (active, _) = self.active_and_other(window, cx);
         let active = active.clone();
-        let origin = active.downgrade();
+        let origin = pane::Origin {
+            pane: active.downgrade(),
+            tab: active.read(cx).shown_tab(),
+        };
         if let Some(message) = self.jobs.update(cx, |jobs, cx| jobs.undo(origin, cx)) {
             active.update(cx, |pane, cx| pane.set_note(message, cx));
         }
