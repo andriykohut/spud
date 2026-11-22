@@ -11,6 +11,7 @@ macro_rules! secondary {
 }
 
 mod clipboard;
+mod icon;
 mod jobs;
 mod keys;
 mod layout;
@@ -45,6 +46,8 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::init(cx);
+            #[cfg(target_os = "macos")]
+            icon::show_in_dock();
             Store::init(spud_core::settings::dir(), cx);
             theme::follow_text_size(cx);
             pane::bind_keys(cx);
@@ -84,6 +87,7 @@ fn main() {
                     |(bounds, _)| *bounds,
                 )),
                 display_id: placed.as_ref().and_then(|(_, display)| *display),
+                icon: Some(icon::window_icon()),
                 ..TitleBar::window_options()
             };
             let state_file = state_file.clone();

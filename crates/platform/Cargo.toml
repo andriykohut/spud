@@ -12,6 +12,11 @@ clipboard-win.workspace = true
 [target.'cfg(not(windows))'.dependencies]
 arboard.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["std", "NSData"] }
+objc2-app-kit = { workspace = true, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+
 # GPUI drags files out on macOS and Wayland; on X11 spud speaks XDND itself.
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb.workspace = true

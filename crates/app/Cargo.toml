@@ -8,6 +8,7 @@ spud-core.workspace = true
 spud-platform.workspace = true
 gpui-kit.workspace = true
 futures.workspace = true
+image.workspace = true
 
 # Watching folders on macOS and Linux; Windows has spud's own watcher.
 [target.'cfg(not(windows))'.dependencies]
@@ -16,6 +17,9 @@ notify.workspace = true
 # Dragging files out: spud's own code on Windows and X11; GPUI's on macOS and Wayland.
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 raw-window-handle.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

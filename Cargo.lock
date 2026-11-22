@@ -7177,8 +7177,10 @@ dependencies = [
 name = "spud-fm"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "futures",
  "gpui-kit",
+ "image",
  "notify",
  "raw-window-handle",
  "spud-core",
@@ -7194,6 +7196,9 @@ dependencies = [
  "arboard",
  "clipboard-win",
  "drag",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "raw-window-handle",
  "x11rb 0.14.0",
 ]

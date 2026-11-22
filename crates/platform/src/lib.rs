@@ -29,10 +29,23 @@ pub fn drag_files_out(
     windows_drag::drag_files_out(window, paths)
 }
 
+/// Shows `png` as the app's Dock icon while it runs, in place of the generic
+/// one a binary outside an app bundle gets.
+///
+/// Errors, leaving the icon as it was, when macOS can't read `png` as a
+/// picture, or when called off the main thread.
+#[cfg(target_os = "macos")]
+pub fn set_dock_icon(png: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    dock::set_dock_icon(png)
+}
+
 pub mod clipboard;
 
 #[cfg(target_os = "linux")]
 pub mod xdnd;
+
+#[cfg(target_os = "macos")]
+mod dock;
 
 #[cfg(windows)]
 mod windows_drag {
