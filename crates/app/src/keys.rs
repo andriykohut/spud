@@ -17,6 +17,8 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("open", &pane::Open),
     ("quick_preview", &workspace::QuickView),
     ("go_to_the_parent_folder", &pane::Parent),
+    ("go_back", &pane::GoBack),
+    ("go_forward", &pane::GoForward),
     ("refresh", &pane::Refresh),
     ("sort_by_name", &pane::SortByName),
     ("sort_by_size", &pane::SortBySize),

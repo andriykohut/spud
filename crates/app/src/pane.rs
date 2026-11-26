@@ -1,6 +1,7 @@
 //! One file pane: a table over a directory listing with keyboard navigation,
 //! type-to-find, and dragging files out to other apps. A pane holds one or
-//! more tabs, each a folder with its own order, cursor and marks; it shows
+//! more tabs, each a folder with its own order, cursor, marks and history of
+//! the folders it showed before, to go back and forward through; it shows
 //! one at a time and keeps the others as they were left, unlisted and
 //! unwatched, until shown again.
 
@@ -27,7 +28,9 @@ use gpui_kit::{
 #[cfg(any(windows, target_os = "linux"))]
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
-    Entry, Marks, Sort, SortBy, find_prefix, format_modified, format_size, goto, list_dir, ops,
+    Entry, Marks, Sort, SortBy, find_prefix, format_modified, format_size, goto,
+    history::{History, Step, Way},
+    list_dir, ops,
     recycle::BIN,
     settings::{FOLDERS_ON_TOP, SHOW_HIDDEN, TABS, Value},
     state::{Cursor, PaneState, PaneTabs},
@@ -88,7 +91,9 @@ actions!(
         GoToTab6,
         GoToTab7,
         GoToTab8,
-        GoToLastTab
+        GoToLastTab,
+        GoBack,
+        GoForward
     ]
 );
 
@@ -186,6 +191,14 @@ pub fn bind_keys(cx: &mut App) {
     bind_tab_key(secondary!("7"), GoToTab7, cx);
     bind_tab_key(secondary!("8"), GoToTab8, cx);
     bind_tab_key(secondary!("9"), GoToLastTab, cx);
+    // A browser's keys on Windows and Linux, Finder's on the Mac.
+    if cfg!(target_os = "macos") {
+        bind_tab_key("cmd-[", GoBack, cx);
+        bind_tab_key("cmd-]", GoForward, cx);
+    } else {
+        bind_tab_key("alt-left", GoBack, cx);
+        bind_tab_key("alt-right", GoForward, cx);
+    }
     // Mac keyboards have no Insert, and Finder's keys for these; bound after the ones above so
     // that the palette shows them.
     if cfg!(target_os = "macos") {
@@ -873,6 +886,7 @@ struct Tab {
     select: Option<PathBuf>,
     row: Option<usize>,
     mark: HashSet<PathBuf>,
+    history: History,
 }
 
 /// Where a job was started: the pane and its tab shown then.
@@ -926,6 +940,8 @@ pub struct Pane {
     stale: bool,
     _load: Task<()>,
     _refresh: Task<()>,
+    /// Looks for the nearest folder still there on the way back or forward.
+    _travel: Task<()>,
     _changes: Task<()>,
     _prompt_blur: Subscription,
 }
@@ -950,6 +966,7 @@ impl Pane {
                 dir,
                 sort,
                 mark: HashSet::new(),
+                history: History::default(),
             })
             .collect();
         let shown = start.shown;
@@ -1058,6 +1075,7 @@ impl Pane {
             stale: false,
             _load: Task::ready(()),
             _refresh: Task::ready(()),
+            _travel: Task::ready(()),
             _changes: changes,
             _prompt_blur: prompt_blur,
         };
@@ -1189,6 +1207,7 @@ impl Pane {
             select,
             row: None,
             mark: HashSet::new(),
+            history: History::default(),
         };
         self.next_tab += 1;
         self.tabs.insert(self.shown + 1, tab);
@@ -1488,7 +1507,8 @@ impl Pane {
     /// Lists `dir` on a background thread, then selects the entry at `select`
     /// and marks the entries at `mark` once the listing arrives. Without
     /// `select`, or when it's gone, the cursor keeps its row when `dir` is
-    /// the folder already shown, and goes to the first row otherwise.
+    /// the folder already shown, and goes to the first row otherwise. Going
+    /// to another folder is a step in the shown tab's history.
     fn navigate(
         &mut self,
         dir: PathBuf,
@@ -1499,7 +1519,70 @@ impl Pane {
         let same_row = (dir == self.dir)
             .then(|| self.table.read(cx).selected_row())
             .flatten();
+        if dir != self.dir {
+            let from = self.spot(cx);
+            self.tabs[self.shown].history.left(from);
+        }
         self.list(dir, select, same_row, mark, false, cx);
+    }
+
+    /// Where the shown tab is: its folder, and the cursor's item and row
+    /// there, or the ones a listing on its way was started with.
+    fn spot(&self, cx: &App) -> Step {
+        let tab = &self.tabs[self.shown];
+        let (select, row) = if self.table.read(cx).delegate().loading {
+            (tab.select.clone(), tab.row)
+        } else {
+            let (select, row, _) = self.held(cx);
+            (select, row)
+        };
+        Step {
+            dir: self.dir.clone(),
+            select,
+            row,
+        }
+    }
+
+    /// Goes `way` through the shown tab's history to the nearest folder
+    /// that's still there; the ones on the way that are gone are dropped
+    /// and named in the status bar. Whether a folder is there is looked up
+    /// off the UI thread, since a drive that's gone can take a while to say
+    /// so; nothing happens if the tab or its history changed meanwhile.
+    fn travel(&mut self, way: Way, cx: &mut Context<Self>) {
+        let dirs = self.steps(way);
+        if dirs.is_empty() {
+            return;
+        }
+        let tab = self.shown_tab();
+        let found = cx.background_executor().spawn({
+            let dirs = dirs.clone();
+            async move { dirs.iter().position(|dir| dir.is_dir()) }
+        });
+        self._travel = cx.spawn(async move |this, cx| {
+            let found = found.await;
+            this.update(cx, |this, cx| {
+                if this.shown_tab() != tab || this.steps(way) != dirs {
+                    return;
+                }
+                let skip = found.unwrap_or(dirs.len());
+                let from = this.spot(cx);
+                if let Some(step) = this.tabs[this.shown].history.go(way, skip, from) {
+                    this.list(step.dir, step.select, step.row, HashSet::new(), false, cx);
+                }
+                match skip {
+                    0 => {}
+                    1 => this.set_note(format!("Skipped {}: it's gone", folder_name(&dirs[0])), cx),
+                    _ => this.set_note(format!("Skipped {skip} folders that are gone"), cx),
+                }
+            })
+            .ok();
+        });
+    }
+
+    /// The folders of the shown tab's steps `way`, nearest first.
+    fn steps(&self, way: Way) -> Vec<PathBuf> {
+        let history = &self.tabs[self.shown].history;
+        history.steps(way).map(|step| step.dir.clone()).collect()
     }
 
     /// Lists `dir` on a background thread, then selects the entry at
@@ -2473,6 +2556,22 @@ impl Render for Pane {
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::parent))
+            .on_action(cx.listener(|this, _: &GoBack, _, cx| this.travel(Way::Back, cx)))
+            .on_action(cx.listener(|this, _: &GoForward, _, cx| this.travel(Way::Forward, cx)))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle(cx).focus(window, cx);
+                    this.travel(Way::Back, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle(cx).focus(window, cx);
+                    this.travel(Way::Forward, cx);
+                }),
+            )
             .on_action(cx.listener(Self::toggle_mark))
             .on_action(cx.listener(Self::mark_up))
             .on_action(cx.listener(Self::mark_down))
@@ -8927,6 +9026,196 @@ mod tests {
                 );
             }
             ui.press("secondary-=");
+        }
+    }
+
+    /// The keys that go back and forward through a tab's history here.
+    const BACK: &str = if cfg!(target_os = "macos") {
+        "cmd-["
+    } else {
+        "alt-left"
+    };
+    const FORWARD: &str = if cfg!(target_os = "macos") {
+        "cmd-]"
+    } else {
+        "alt-right"
+    };
+
+    #[gpui_kit::test]
+    fn back_returns_to_the_folder_left_with_the_cursor_on_its_item_and_forward_comes_again(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "history-back");
+        let (dir, other) = (ui.dir.display().to_string(), ui.other.display().to_string());
+        ui.press("down down down");
+        assert_eq!(ui.targets(), ["c.txt"]);
+        ui.press("secondary-l").type_text(&other).press("enter");
+        assert_eq!(ui.left("pane-path"), other);
+        ui.press(BACK);
+        assert_eq!(ui.left("pane-path"), dir);
+        assert_eq!(ui.targets(), ["c.txt"]);
+        ui.press(FORWARD);
+        assert_eq!(ui.left("pane-path"), other);
+    }
+
+    #[gpui_kit::test]
+    fn going_somewhere_new_after_going_back_leaves_nothing_ahead(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "history-fork");
+        let (dir, other) = (ui.dir.display().to_string(), ui.other.display().to_string());
+        ui.press("enter").press(BACK);
+        assert_eq!(ui.left("pane-path"), dir);
+        ui.press("secondary-l").type_text(&other).press("enter");
+        ui.press(FORWARD);
+        assert_eq!(ui.left("pane-path"), other);
+        ui.press(BACK);
+        assert_eq!(ui.left("pane-path"), dir);
+    }
+
+    #[gpui_kit::test]
+    fn going_up_is_a_step_back_goes_down_again(cx: &mut TestAppContext) {
+        let root = sample_dir("history-up");
+        let mut ui = Ui::open_in(cx, root.join("dir"));
+        ui.press("backspace");
+        assert_eq!(ui.left("pane-path"), root.display().to_string());
+        ui.press(BACK);
+        assert_eq!(ui.left("pane-path"), root.join("dir").display().to_string());
+        drop(ui);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn listing_the_folder_shown_again_is_not_a_step(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "history-same");
+        let dir = ui.dir.display().to_string();
+        let inner = ui.dir.join("dir").display().to_string();
+        ui.press("enter");
+        // A refresh, an operation's listing, and going to the folder shown.
+        ui.press("secondary-r");
+        ui.press("secondary-shift-n")
+            .type_text("new")
+            .press("enter");
+        ui.press("secondary-l").type_text(&inner).press("enter");
+        assert_eq!(ui.left("pane-path"), inner);
+        ui.press(BACK);
+        assert_eq!(ui.left("pane-path"), dir);
+    }
+
+    #[gpui_kit::test]
+    fn each_tab_goes_back_through_its_own_folders_and_a_new_tab_has_none(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "history-tabs");
+        let dir = ui.dir.display().to_string();
+        let inner = ui.dir.join("dir").display().to_string();
+        ui.press("enter").press("secondary-t");
+        ui.press(BACK);
+        assert_eq!(ui.left("pane-path"), inner);
+        ui.press("ctrl-tab").press(BACK);
+        assert_eq!(ui.left("pane-path"), dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_gone_since_is_skipped_and_named(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "history-gone");
+        let (dir, other) = (ui.dir.display().to_string(), ui.other.display().to_string());
+        ui.press("enter")
+            .press("secondary-l")
+            .type_text(&other)
+            .press("enter");
+        fs::remove_dir_all(ui.dir.join("dir")).unwrap();
+        ui.press(BACK);
+        assert_eq!(ui.left("pane-path"), dir);
+        assert_eq!(ui.note(), "Skipped dir: it's gone");
+    }
+
+    #[gpui_kit::test]
+    fn with_every_folder_behind_gone_the_pane_stays_and_says_so(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "history-all-gone");
+        let other = ui.other.display().to_string();
+        ui.press("enter")
+            .press("secondary-l")
+            .type_text(&other)
+            .press("enter");
+        fs::remove_dir_all(&ui.dir).unwrap();
+        ui.press(BACK);
+        assert_eq!(ui.left("pane-path"), other);
+        assert_eq!(ui.note(), "Skipped 2 folders that are gone");
+        ui.press(BACK);
+        assert_eq!(ui.left("pane-path"), other);
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_folder_still_being_listed_remembers_where_its_cursor_was_going(
+        cx: &mut TestAppContext,
+    ) {
+        let root = sample_dir("history-loading");
+        for n in 1..=3 {
+            fs::create_dir(root.join(format!("dir-{n}"))).unwrap();
+        }
+        let deep = root.join("dir-3");
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            fs::write(deep.join(name), "").unwrap();
+        }
+        let mut ui = Ui::open_in(cx, root);
+        // Into dir-3 on row 3, and out again before its rows arrive: the rows
+        // on screen are still the ones of the folder above.
+        ui.press("down down down").press_now("enter");
+        ui.press("backspace").press(BACK);
+        assert_eq!(ui.left("pane-path"), deep.display().to_string());
+        assert_eq!(ui.targets(), ["a.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn going_elsewhere_while_back_looks_for_its_folder_wins(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "history-race");
+        let dir = ui.dir.display().to_string();
+        ui.press("enter").press_now(BACK).press("backspace");
+        assert_eq!(ui.left("pane-path"), dir);
+    }
+
+    #[gpui_kit::test]
+    fn going_back_and_forward_can_be_given_keys_and_run_from_the_palette(cx: &mut TestAppContext) {
+        let dir = sample_dir("history-commands");
+        let mut ui = Ui::open_in_set(cx, dir.clone(), "[keys]\ngo_back = \"F9\"\n");
+        let inner = dir.join("dir").display().to_string();
+        ui.press("enter").press("f9");
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+        ui.press("secondary-shift-p")
+            .type_text("go forward")
+            .press("enter");
+        assert_eq!(ui.left("pane-path"), inner);
+    }
+
+    #[gpui_kit::test]
+    fn the_mouse_side_buttons_go_back_and_forward_in_the_pane_under_the_pointer(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "history-mouse");
+        let dir = ui.dir.display().to_string();
+        let inner = ui.dir.join("dir").display().to_string();
+        let back = MouseButton::Navigate(NavigationDirection::Back);
+        let forward = MouseButton::Navigate(NavigationDirection::Forward);
+        ui.press("enter").press("tab");
+        // Over the status line, where no file list takes the focus by itself.
+        let at = ui.left_bounds("pane-status").unwrap().center();
+        ui.click_button_at(at, back);
+        assert_eq!(ui.left("pane-path"), dir);
+        // The pane under the pointer has the focus now, so a key acts on it.
+        ui.press(FORWARD);
+        assert_eq!(ui.left("pane-path"), inner);
+        ui.press("tab").click_button_at(at, back).press("tab");
+        ui.click_button_at(at, forward);
+        assert_eq!(ui.left("pane-path"), inner);
+        ui.press(BACK);
+        assert_eq!(ui.left("pane-path"), dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_history_keys_do_nothing_from_a_name_field(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "history-field");
+        let inner = ui.dir.join("dir").display().to_string();
+        ui.press("enter");
+        for opens in ["f2", "secondary-l", "secondary-shift-n"] {
+            ui.press(opens).press(BACK).press(FORWARD).press("escape");
+            assert_eq!(ui.left("pane-path"), inner, "{opens}");
         }
     }
 }

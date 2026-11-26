@@ -3,6 +3,7 @@
 //! it directly testable and lets it survive a toolkit change.
 
 pub mod goto;
+pub mod history;
 pub mod keys;
 mod marks;
 pub mod ops;
