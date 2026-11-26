@@ -6,9 +6,15 @@
 //!
 //! The file is TOML, one table per page (`[files]`), and holds only the
 //! settings that differ from their defaults. Writes edit it in place, so the
-//! user's comments and layout survive.
+//! user's comments and layout survive. Two tables hold no settings: `[keys]`
+//! gives commands their own keys, and `[bookmarks]` lists the folders kept
+//! to go to, one `name = "path"` line each, in the order they're listed.
 
-use std::{collections::HashMap, fmt, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fmt,
+    path::{MAIN_SEPARATOR, Path, PathBuf},
+};
 
 use toml_edit::{DocumentMut, Item};
 
@@ -262,6 +268,16 @@ pub struct CommandKeys {
     pub line: usize,
 }
 
+/// The table of the settings file that lists bookmarks.
+pub const BOOKMARKS: &str = "bookmarks";
+
+/// A folder kept to go to, by the name it's listed under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bookmark {
+    pub name: String,
+    pub path: PathBuf,
+}
+
 /// The value of every setting.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
@@ -269,12 +285,49 @@ pub struct Settings {
     values: HashMap<String, Value>,
     /// The commands given their own keys, in the file's order.
     keys: Vec<CommandKeys>,
+    /// In the file's order.
+    bookmarks: Vec<Bookmark>,
 }
 
 impl Settings {
     /// The commands the file gives their own keys, in the file's order.
     pub fn keys(&self) -> &[CommandKeys] {
         &self.keys
+    }
+
+    /// The bookmarks, in the file's order.
+    pub fn bookmarks(&self) -> &[Bookmark] {
+        &self.bookmarks
+    }
+
+    /// The bookmark on `dir`, under whatever name, comparing names as the OS
+    /// does: whatever the case of their letters on Windows and macOS.
+    pub fn bookmarked(&self, dir: &Path) -> Option<&Bookmark> {
+        self.bookmarks.iter().find(|b| same_folder(&b.path, dir))
+    }
+
+    /// `name`, or the first of "`name` 2", "`name` 3", ... that no bookmark has.
+    pub fn free_bookmark_name(&self, name: &str) -> String {
+        let taken = |name: &str| self.bookmarks.iter().any(|b| b.name == name);
+        (1..)
+            .map(|n| match n {
+                1 => name.to_owned(),
+                n => format!("{name} {n}"),
+            })
+            .find(|name| !taken(name))
+            .unwrap_or_default()
+    }
+
+    /// Lists `dir` as bookmark `name` after the others, or with `None`
+    /// takes bookmark `name` out, as a `[bookmarks]` line would.
+    pub fn set_bookmark(&mut self, name: &str, dir: Option<&Path>) {
+        self.bookmarks.retain(|b| b.name != name);
+        if let Some(dir) = dir {
+            self.bookmarks.push(Bookmark {
+                name: name.into(),
+                path: dir.into(),
+            });
+        }
     }
 
     pub fn get(&self, setting: &Setting) -> Value {
@@ -350,7 +403,8 @@ impl Settings {
     /// Reads the settings file's `text`. Settings it doesn't mention take
     /// their defaults. A value that isn't one the setting takes, or a key
     /// that isn't a setting, is a problem: that setting keeps its value in
-    /// `previous` and the rest still apply.
+    /// `previous` and the rest still apply. A bookmark that isn't a full
+    /// folder path is a problem too, and isn't listed.
     ///
     /// # Errors
     ///
@@ -390,6 +444,24 @@ impl Settings {
                             let kept = previous.keys.iter().find(|k| k.command == command);
                             settings.keys.extend(kept.cloned());
                         }
+                    }
+                }
+                continue;
+            }
+            if table_name == BOOKMARKS {
+                for (name, item) in table.iter() {
+                    let line = line(
+                        table
+                            .key(name)
+                            .and_then(|k| k.span())
+                            .or_else(|| item.span()),
+                    );
+                    match read_bookmark(name, item) {
+                        Ok(path) => settings.bookmarks.push(Bookmark {
+                            name: name.into(),
+                            path,
+                        }),
+                        Err(message) => problems.push(Problem { line, message }),
                     }
                 }
                 continue;
@@ -447,6 +519,59 @@ fn read_keys(command: &str, item: &Item) -> Result<(Vec<String>, Vec<String>), S
     Ok((keys, written.into_iter().map(Into::into).collect()))
 }
 
+/// The folder a bookmark's line in the settings file names: its text, in
+/// which a leading `~` stands for the home folder.
+fn read_bookmark(name: &str, item: &Item) -> Result<PathBuf, String> {
+    let written = item
+        .as_str()
+        .ok_or_else(|| format!("`{BOOKMARKS}.{name}` is a folder, such as \"~/Downloads\""))?;
+    let under_home = written
+        .strip_prefix('~')
+        .filter(|rest| rest.is_empty() || rest.starts_with(['/', MAIN_SEPARATOR]));
+    let path = match under_home {
+        Some(rest) => std::env::home_dir()
+            .map(
+                |home| match rest.trim_start_matches(['/', MAIN_SEPARATOR]) {
+                    "" => home,
+                    rest => home.join(rest),
+                },
+            )
+            .unwrap_or_default(),
+        None => PathBuf::from(written),
+    };
+    if !path.is_absolute() {
+        return Err(format!("`{BOOKMARKS}.{name}` isn't a full path"));
+    }
+    Ok(path)
+}
+
+/// `dir` as bookmarks show and write it: under the home folder, starting with `~`.
+pub fn short_path(dir: &Path) -> String {
+    let under_home =
+        std::env::home_dir().and_then(|home| Some(dir.strip_prefix(home).ok()?.to_owned()));
+    match under_home {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~{MAIN_SEPARATOR}{}", rest.display()),
+        None => dir.display().to_string(),
+    }
+}
+
+/// Whether `a` and `b` name one folder as the OS compares names: whatever
+/// the case of their letters on Windows and macOS.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return a == b;
+    }
+    // shortcut: a folder that tells names apart by case (a case-sensitive APFS volume, or a
+    // Windows folder marked so) counts two such names as one; ask the volume if that matters.
+    let folded = |path: &Path| {
+        path.components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    folded(a) == folded(b)
+}
+
 /// The first line of a settings file spud creates.
 pub const HEADER: &str = if cfg!(target_os = "macos") {
     "# spud.fm settings: only what differs from the defaults. Cmd+, shows them all.\n"
@@ -492,6 +617,43 @@ pub fn write_keys(
         ),
     });
     write_item(text, KEYS, command, item)
+}
+
+/// The settings file's `text` with bookmark `name` listed on `dir` after
+/// the others, written as [`short_path`] shows it, or with `None` its line
+/// taken out. The comments above a line taken out stay where they were, and
+/// so does the `[bookmarks]` header of a table left empty, which may head
+/// comments of the user's own. Empty `text` (no file yet) starts with
+/// [`HEADER`].
+///
+/// # Errors
+///
+/// When `text` isn't TOML, with where.
+pub fn write_bookmark(text: &str, name: &str, dir: Option<&Path>) -> Result<String, Problem> {
+    if let Some(dir) = dir {
+        return write_item(
+            text,
+            BOOKMARKS,
+            name,
+            Some(toml_edit::value(short_path(dir))),
+        );
+    }
+    let doc = toml_edit::Document::parse(text).map_err(|e| problem(text, e))?;
+    let Some(table) = doc.get(BOOKMARKS) else {
+        return Ok(text.into());
+    };
+    let spans = table
+        .as_table_like()
+        .and_then(|table| Some((table.key(name)?.span()?, table.get(name)?.span()?)));
+    let (Some((key, value)), false) = (spans, table.is_inline_table()) else {
+        // An inline table holds its bookmarks on one line, so only that entry goes.
+        return write_item(text, BOOKMARKS, name, None);
+    };
+    let start = text[..key.start].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[value.end..]
+        .find('\n')
+        .map_or(text.len(), |at| value.end + at + 1);
+    Ok(format!("{}{}", &text[..start], &text[end..]))
 }
 
 /// The settings file's `text` with `key` in table `table_name` set to
@@ -965,6 +1127,185 @@ mod tests {
         for setting in ALL {
             assert!(Page::ALL.contains(&setting.page));
         }
+    }
+
+    fn home() -> PathBuf {
+        std::env::home_dir().unwrap()
+    }
+
+    /// `path` as a TOML string holds it on this OS.
+    fn quoted(path: &str) -> String {
+        if cfg!(windows) {
+            format!("'{path}'")
+        } else {
+            format!("\"{path}\"")
+        }
+    }
+
+    /// The root of absolute paths on this OS.
+    const ROOT: &str = if cfg!(windows) { r"C:\" } else { "/" };
+
+    #[test]
+    fn a_file_lists_bookmarks_in_its_order_with_home_as_a_tilde() {
+        let text = format!(
+            "[bookmarks]\nspud = {}\n\"spud specs\" = {}\nhome = \"~\"\n",
+            quoted(&format!("~{}code", std::path::MAIN_SEPARATOR)),
+            quoted(&format!("{ROOT}srv")),
+        );
+        let (settings, problems) = load(&text);
+
+        assert_eq!(problems, []);
+        let listed: Vec<(&str, &Path)> = settings
+            .bookmarks()
+            .iter()
+            .map(|b| (b.name.as_str(), b.path.as_path()))
+            .collect();
+        let (code, srv) = (home().join("code"), PathBuf::from(ROOT).join("srv"));
+        assert_eq!(
+            listed,
+            [
+                ("spud", code.as_path()),
+                ("spud specs", srv.as_path()),
+                ("home", home().as_path())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bookmark_that_isnt_a_full_folder_path_is_skipped_with_its_line() {
+        let text = format!(
+            "[bookmarks]\nmedia = 5\nnotes = \"notes\"\nsrv = {}\n",
+            quoted(&format!("{ROOT}srv"))
+        );
+        let (settings, problems) = load(&text);
+
+        let names: Vec<&str> = settings
+            .bookmarks()
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect();
+        assert_eq!(names, ["srv"]);
+        assert_eq!(
+            problems,
+            [
+                Problem {
+                    line: 2,
+                    message: "`bookmarks.media` is a folder, such as \"~/Downloads\"".into()
+                },
+                Problem {
+                    line: 3,
+                    message: "`bookmarks.notes` isn't a full path".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bookmark_under_home_is_written_with_a_tilde_after_the_others() {
+        let text = "[bookmarks]\n# mine\nsrv = \"/srv\"   # keep\n\n[keys]\nrename = \"F3\"\n";
+
+        let written = write_bookmark(text, "spud specs", Some(&home().join("code"))).unwrap();
+
+        let tilde = quoted(&format!("~{}code", std::path::MAIN_SEPARATOR));
+        assert_eq!(
+            written,
+            format!(
+                "[bookmarks]\n# mine\nsrv = \"/srv\"   # keep\n\"spud specs\" = {tilde}\n\n[keys]\nrename = \"F3\"\n"
+            )
+        );
+    }
+
+    #[test]
+    fn the_first_bookmark_starts_its_table_at_the_end() {
+        let written = write_bookmark("", "home", Some(&home())).unwrap();
+
+        assert_eq!(written, format!("{HEADER}\n[bookmarks]\nhome = \"~\"\n"));
+        assert_eq!(load(&written).0.bookmarks()[0].path, home());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_is_written_as_a_literal_string() {
+        let written = write_bookmark("", "media", Some(Path::new(r"Y:\media"))).unwrap();
+
+        assert!(
+            written.ends_with("[bookmarks]\nmedia = 'Y:\\media'\n"),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn removing_a_bookmark_keeps_the_comments_above_it_and_the_table() {
+        let text = "[bookmarks]\n# Work\nspud = \"/a\"   # mine\n# Media\nmedia = \"/b\"\n\n[keys]\nrename = \"F3\"\n";
+
+        let written = write_bookmark(text, "spud", None).unwrap();
+        assert_eq!(
+            written,
+            "[bookmarks]\n# Work\n# Media\nmedia = \"/b\"\n\n[keys]\nrename = \"F3\"\n"
+        );
+        let written = write_bookmark(&written, "media", None).unwrap();
+        assert_eq!(
+            written,
+            "[bookmarks]\n# Work\n# Media\n\n[keys]\nrename = \"F3\"\n"
+        );
+    }
+
+    #[test]
+    fn removing_a_bookmark_from_an_inline_table_keeps_the_others() {
+        let written =
+            write_bookmark("bookmarks = { a = \"/a\", b = \"/b\" }\n", "a", None).unwrap();
+
+        let names: Vec<String> = load(&written)
+            .0
+            .bookmarks()
+            .iter()
+            .map(|b| b.name.clone())
+            .collect();
+        assert_eq!(names, ["b"]);
+    }
+
+    #[test]
+    fn a_folder_is_bookmarked_under_any_name_as_the_os_compares_names() {
+        let (settings, _) = load("[bookmarks]\nspud = \"~/Code\"\n");
+
+        let found = |dir: PathBuf| settings.bookmarked(&dir).map(|b| b.name.as_str());
+        assert_eq!(found(home().join("Code")), Some("spud"));
+        assert_eq!(found(home().join("Code").join("x")), None);
+        let any_case = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(found(home().join("code")).is_some(), any_case);
+    }
+
+    #[test]
+    fn a_name_taken_by_another_folder_gets_the_next_free_number() {
+        let (settings, _) = load("[bookmarks]\ncrates = \"/a\"\n\"crates 2\" = \"/b\"\n");
+
+        assert_eq!(settings.free_bookmark_name("crates"), "crates 3");
+        assert_eq!(settings.free_bookmark_name("docs"), "docs");
+    }
+
+    #[test]
+    fn bookmarks_set_in_spud_apply_as_the_file_would_give_them() {
+        let (mut settings, _) = load("[bookmarks]\na = \"/a\"\n");
+
+        settings.set_bookmark("b", Some(Path::new("/b")));
+        settings.set_bookmark("a", None);
+
+        let names: Vec<&str> = settings
+            .bookmarks()
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect();
+        assert_eq!(names, ["b"]);
+        assert_eq!(settings.bookmarks()[0].path, Path::new("/b"));
+    }
+
+    #[test]
+    fn a_folder_shows_under_home_with_a_tilde() {
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(short_path(&home()), "~");
+        assert_eq!(short_path(&home().join("code")), format!("~{sep}code"));
+        let srv = PathBuf::from(ROOT).join("srv");
+        assert_eq!(short_path(&srv), srv.display().to_string());
     }
 
     #[test]

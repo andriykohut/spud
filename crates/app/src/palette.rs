@@ -28,6 +28,8 @@ pub const LIST: &[Entry] = &[
     ("Go to the parent folder", &pane::Parent),
     ("Go back", &pane::GoBack),
     ("Go forward", &pane::GoForward),
+    ("Bookmark this folder", &pane::BookmarkThisFolder),
+    ("Go to a bookmark", &workspace::GoToABookmark),
     ("Refresh", &pane::Refresh),
     ("Sort by name", &pane::SortByName),
     ("Sort by size", &pane::SortBySize),

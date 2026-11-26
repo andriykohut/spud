@@ -2,8 +2,9 @@
 //! above the jobs strip, or the viewer over the whole window. It owns what
 //! spans both panes: moving focus between them, copying and moving from one
 //! to the other, the clipboard, undoing the last operation, the command
-//! palette, keeping each pane up to date with changes made from elsewhere,
-//! and remembering how the window was left for the next launch.
+//! palette and the bookmark picker, keeping each pane up to date with
+//! changes made from elsewhere, and remembering how the window was left for
+//! the next launch.
 
 use std::{fs, path::PathBuf, time::Duration};
 
@@ -21,6 +22,7 @@ use spud_core::{
 
 use crate::theme as ink;
 use crate::{
+    bookmarks::{self, Picker},
     clipboard,
     jobs::{self, JobDone, Jobs, ToggleJobs},
     palette::{self, Palette},
@@ -43,7 +45,8 @@ actions!(
         PasteFiles,
         MoveHere,
         CopyPaths,
-        QuickView
+        QuickView,
+        GoToABookmark
     ]
 );
 
@@ -72,6 +75,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("v"), PasteFiles, Some(pane::LIST)),
         KeyBinding::new(COPY_PATHS, CopyPaths, Some(pane::LIST)),
         KeyBinding::new("space", QuickView, Some(pane::LIST)),
+        KeyBinding::new(
+            secondary!("enter"),
+            bookmarks::GoInNewTab,
+            Some(bookmarks::CONTEXT),
+        ),
         KeyBinding::new(secondary!(","), OpenSettings, Some(pane::LIST)),
         KeyBinding::new(secondary!(","), OpenSettings, Some(jobs::CONTEXT)),
         KeyBinding::new("f1", ShowKeys, Some(CONTEXT)),
@@ -96,6 +104,7 @@ pub struct Workspace {
     pub panes: [Entity<Pane>; 2],
     jobs: Entity<Jobs>,
     pub palette: Option<Palette>,
+    pub picker: Option<Picker>,
     /// Names of the commands run from the palette, most recent first.
     recent: Vec<&'static str>,
     /// What spud last put on the clipboard, until it's moved or the
@@ -176,6 +185,7 @@ impl Workspace {
             panes,
             jobs,
             palette: None,
+            picker: None,
             recent: Vec::new(),
             put: None,
             viewer: None,
@@ -495,6 +505,55 @@ impl Workspace {
         }
     }
 
+    /// Opens the bookmark picker for the focused pane.
+    fn open_bookmarks(&mut self, _: &GoToABookmark, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_and_other(window, cx).0.clone();
+        let side = if active == self.panes[0] {
+            "left"
+        } else {
+            "right"
+        };
+        self.picker = Some(Picker::open(active, side, window, cx));
+        cx.notify();
+    }
+
+    /// Closes the picker and takes its pane to the bookmark in `row`, or in
+    /// the highlighted row with `None`; with `new_tab`, in a new tab.
+    pub fn go_to_bookmark(
+        &mut self,
+        row: Option<usize>,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bookmark) = self.picker.as_ref().and_then(|p| p.picked(row, cx)) else {
+            return;
+        };
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        picker.pane.focus_handle(cx).focus(window, cx);
+        picker.pane.update(cx, |pane, cx| {
+            pane.go_to_bookmark(bookmark.path, new_tab, cx)
+        });
+        cx.notify();
+    }
+
+    /// Takes the picker's highlighted bookmark off the list.
+    pub fn remove_bookmark(&mut self, cx: &mut Context<Self>) {
+        if let Some(bookmark) = self.picker.as_ref().and_then(|p| p.picked(None, cx)) {
+            Store::set_bookmark(&bookmark.name, None, cx);
+            cx.notify();
+        }
+    }
+
+    /// Closes the bookmark picker, leaving focus where it is.
+    pub fn close_picker(&mut self, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Reloads the pane `from` didn't change if it shows one of the changed
     /// folders or a folder they're in.
     fn on_changed(&mut self, from: Entity<Pane>, Changed(dirs): &Changed, cx: &mut Context<Self>) {
@@ -580,6 +639,7 @@ impl Render for Workspace {
             .palette
             .as_mut()
             .map(|palette| palette.render(recent, window, cx));
+        let picker = self.picker.as_mut().map(|picker| picker.render(cx));
         // Linux keeps the system frame where it couldn't get client decorations
         // (X11 without a compositor, or a compositor that insists on its own).
         let own_bar = !cfg!(target_os = "linux")
@@ -594,6 +654,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_jobs))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::open_palette))
+            .on_action(cx.listener(Self::open_bookmarks))
             .on_action(cx.listener(Self::copy_files))
             .on_action(cx.listener(Self::cut_files))
             .on_action(cx.listener(Self::paste))
@@ -669,5 +730,6 @@ impl Render for Workspace {
                     .child(self.jobs.clone()),
             })
             .children(palette)
+            .children(picker)
     }
 }

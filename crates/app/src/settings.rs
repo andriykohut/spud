@@ -153,6 +153,17 @@ impl Store {
         });
     }
 
+    /// Lists `dir` as bookmark `name` after the others, or with `None` takes
+    /// bookmark `name` out, and writes that to the file, unless the file is
+    /// broken, in which case it applies unsaved. Whether it was written.
+    pub fn set_bookmark(name: &str, dir: Option<&Path>, cx: &mut App) -> bool {
+        cx.update_global::<Store, _>(|store, _| {
+            store.settings.set_bookmark(name, dir);
+            store.save(|text| core::write_bookmark(text, name, dir));
+            store.broken.is_none()
+        })
+    }
+
     /// Writes the file as `edit` changes its text, unless it's broken;
     /// a file that can't be changed or written is broken from then on.
     fn save(&mut self, edit: impl FnOnce(&str) -> Result<String, Problem>) {

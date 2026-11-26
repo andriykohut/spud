@@ -10,6 +10,7 @@ macro_rules! secondary {
     };
 }
 
+mod bookmarks;
 mod clipboard;
 mod icon;
 mod jobs;
