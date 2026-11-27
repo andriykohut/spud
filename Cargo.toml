@@ -38,3 +38,9 @@ clipboard-win = { version = "5.4.3", features = ["std"] }
 # Edits the settings file in place, keeping the user's comments and layout.
 toml_edit = "0.25.19"
 dirs = "7.0.0"
+# The finder: ripgrep's folder walker, which reads .gitignore files.
+ignore = "0.4.35"
+# The finder's matcher, from the Helix editor: fzf's scoring, ranking on its own threads.
+nucleo = "0.5.0"
+# Spells each letter of a name one way, so a letter typed finds it however a name spells it.
+unicode-normalization = "0.1.26"

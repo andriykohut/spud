@@ -2,6 +2,7 @@
 //! listings and the queries panes run on them. Keeping it toolkit-free makes
 //! it directly testable and lets it survive a toolkit change.
 
+pub mod find;
 pub mod goto;
 pub mod history;
 pub mod keys;
@@ -82,7 +83,7 @@ pub fn is_hidden(path: &Path) -> bool {
 /// Whether an item called `name`, with metadata `meta`, is hidden: its name
 /// starts with a dot (on every OS), it has the hidden attribute (Windows) or
 /// Finder's hidden flag (macOS).
-fn hidden_by(name: &str, meta: Option<&std::fs::Metadata>) -> bool {
+pub(crate) fn hidden_by(name: &str, meta: Option<&std::fs::Metadata>) -> bool {
     #[cfg(windows)]
     let flagged = {
         use std::os::windows::fs::MetadataExt as _;

@@ -21,6 +21,7 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("go_forward", &pane::GoForward),
     ("bookmark_this_folder", &pane::BookmarkThisFolder),
     ("go_to_a_bookmark", &workspace::GoToABookmark),
+    ("find_a_file", &workspace::FindAFile),
     ("refresh", &pane::Refresh),
     ("sort_by_name", &pane::SortByName),
     ("sort_by_size", &pane::SortBySize),

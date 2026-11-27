@@ -12,10 +12,12 @@ macro_rules! secondary {
 
 mod bookmarks;
 mod clipboard;
+mod finder;
 mod icon;
 mod jobs;
 mod keys;
 mod layout;
+mod opener;
 mod palette;
 mod pane;
 mod settings;

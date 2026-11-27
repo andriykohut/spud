@@ -30,6 +30,7 @@ pub const LIST: &[Entry] = &[
     ("Go forward", &pane::GoForward),
     ("Bookmark this folder", &pane::BookmarkThisFolder),
     ("Go to a bookmark", &workspace::GoToABookmark),
+    ("Find a file", &workspace::FindAFile),
     ("Refresh", &pane::Refresh),
     ("Sort by name", &pane::SortByName),
     ("Sort by size", &pane::SortBySize),

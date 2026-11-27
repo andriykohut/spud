@@ -724,6 +724,20 @@ impl Render for SettingsScreen {
                     .child("No settings match"),
             );
         }
+        if !searching && Page::ALL[self.page] == Page::Find {
+            // The skip list has no row: the screen doesn't edit lists.
+            let note = "More to skip: skip under [find] in the settings file";
+            rows = rows.child(
+                div()
+                    .id("find-skip-note")
+                    .aria_label(note)
+                    .px(ink::scaled(22.))
+                    .pt(ink::scaled(6.))
+                    .text_color(rgb(ink::FAINT))
+                    .child(note)
+                    .test_support(),
+            );
+        }
         if selected_child != self.scrolled_to {
             if let Some(child) = selected_child {
                 self.scroll.scroll_to_item(child);

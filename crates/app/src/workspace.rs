@@ -2,7 +2,7 @@
 //! above the jobs strip, or the viewer over the whole window. It owns what
 //! spans both panes: moving focus between them, copying and moving from one
 //! to the other, the clipboard, undoing the last operation, the command
-//! palette and the bookmark picker, keeping each pane up to date with
+//! palette, the bookmark picker and the finder, keeping each pane up to date with
 //! changes made from elsewhere, and remembering how the window was left for
 //! the next launch.
 
@@ -24,6 +24,7 @@ use crate::theme as ink;
 use crate::{
     bookmarks::{self, Picker},
     clipboard,
+    finder::{self, Finder},
     jobs::{self, JobDone, Jobs, ToggleJobs},
     palette::{self, Palette},
     pane::{self, Changed, Pane},
@@ -46,7 +47,8 @@ actions!(
         MoveHere,
         CopyPaths,
         QuickView,
-        GoToABookmark
+        GoToABookmark,
+        FindAFile
     ]
 );
 
@@ -80,6 +82,12 @@ pub fn bind_keys(cx: &mut App) {
             bookmarks::GoInNewTab,
             Some(bookmarks::CONTEXT),
         ),
+        KeyBinding::new(
+            secondary!("enter"),
+            finder::ShowInPane,
+            Some(finder::CONTEXT),
+        ),
+        KeyBinding::new(secondary!("i"), finder::AllFiles, Some(finder::CONTEXT)),
         KeyBinding::new(secondary!(","), OpenSettings, Some(pane::LIST)),
         KeyBinding::new(secondary!(","), OpenSettings, Some(jobs::CONTEXT)),
         KeyBinding::new("f1", ShowKeys, Some(CONTEXT)),
@@ -105,6 +113,7 @@ pub struct Workspace {
     jobs: Entity<Jobs>,
     pub palette: Option<Palette>,
     pub picker: Option<Picker>,
+    pub finder: Option<Finder>,
     /// Names of the commands run from the palette, most recent first.
     recent: Vec<&'static str>,
     /// What spud last put on the clipboard, until it's moved or the
@@ -186,6 +195,7 @@ impl Workspace {
             jobs,
             palette: None,
             picker: None,
+            finder: None,
             recent: Vec::new(),
             put: None,
             viewer: None,
@@ -554,6 +564,43 @@ impl Workspace {
         }
     }
 
+    /// Opens the finder over the focused pane's folder.
+    fn open_finder(&mut self, _: &FindAFile, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_and_other(window, cx).0.clone();
+        self.finder = Some(Finder::open(active, window, cx));
+        cx.notify();
+    }
+
+    /// Closes the finder and acts on the match in `row`, or in the
+    /// highlighted row with `None`, in the finder's pane: see
+    /// [`Pane::go_to_found`].
+    pub fn pick_found(
+        &mut self,
+        row: Option<usize>,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(found) = self.finder.as_ref().and_then(|f| f.picked(row, cx)) else {
+            return;
+        };
+        let Some(finder) = self.finder.take() else {
+            return;
+        };
+        finder.pane.focus_handle(cx).focus(window, cx);
+        finder.pane.update(cx, |pane, cx| {
+            pane.go_to_found(found.path, found.shown, show, cx)
+        });
+        cx.notify();
+    }
+
+    /// Closes the finder, leaving focus where it is; its walk stops.
+    pub fn close_finder(&mut self, cx: &mut Context<Self>) {
+        if self.finder.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Reloads the pane `from` didn't change if it shows one of the changed
     /// folders or a folder they're in.
     fn on_changed(&mut self, from: Entity<Pane>, Changed(dirs): &Changed, cx: &mut Context<Self>) {
@@ -640,6 +687,7 @@ impl Render for Workspace {
             .as_mut()
             .map(|palette| palette.render(recent, window, cx));
         let picker = self.picker.as_mut().map(|picker| picker.render(cx));
+        let finder = self.finder.as_mut().map(|finder| finder.render(cx));
         // Linux keeps the system frame where it couldn't get client decorations
         // (X11 without a compositor, or a compositor that insists on its own).
         let own_bar = !cfg!(target_os = "linux")
@@ -655,6 +703,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::open_bookmarks))
+            .on_action(cx.listener(Self::open_finder))
             .on_action(cx.listener(Self::copy_files))
             .on_action(cx.listener(Self::cut_files))
             .on_action(cx.listener(Self::paste))
@@ -731,5 +780,6 @@ impl Render for Workspace {
             })
             .children(palette)
             .children(picker)
+            .children(finder)
     }
 }

@@ -7,6 +7,9 @@ edition.workspace = true
 jiff.workspace = true
 toml_edit.workspace = true
 dirs.workspace = true
+ignore.workspace = true
+nucleo.workspace = true
+unicode-normalization.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 trash.workspace = true

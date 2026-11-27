@@ -9,6 +9,8 @@
 //! user's comments and layout survive. Two tables hold no settings: `[keys]`
 //! gives commands their own keys, and `[bookmarks]` lists the folders kept
 //! to go to, one `name = "path"` line each, in the order they're listed.
+//! `[find]` also holds `skip`, the finder's own lines to leave out, which the
+//! screen doesn't show.
 
 use std::{
     collections::HashMap,
@@ -16,7 +18,10 @@ use std::{
     path::{MAIN_SEPARATOR, Path, PathBuf},
 };
 
+use ignore::gitignore::GitignoreBuilder;
 use toml_edit::{DocumentMut, Item};
+
+use crate::find::Skip;
 
 /// A group of settings, shown as one page of the settings screen and
 /// written as one table of the file.
@@ -25,12 +30,19 @@ pub enum Page {
     General,
     Files,
     Look,
+    Find,
     /// The commands' keys; it holds no settings of its own.
     Keys,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::General, Page::Files, Page::Look, Page::Keys];
+    pub const ALL: [Page; 5] = [
+        Page::General,
+        Page::Files,
+        Page::Look,
+        Page::Find,
+        Page::Keys,
+    ];
 
     /// The page's name on the screen.
     pub fn title(self) -> &'static str {
@@ -38,6 +50,7 @@ impl Page {
             Page::General => "General",
             Page::Files => "Files",
             Page::Look => "Look",
+            Page::Find => "Find",
             Page::Keys => "Keys",
         }
     }
@@ -48,6 +61,7 @@ impl Page {
             Page::General => "general",
             Page::Files => "files",
             Page::Look => "look",
+            Page::Find => "find",
             Page::Keys => KEYS,
         }
     }
@@ -143,14 +157,30 @@ pub const TEXT_SIZE: Setting = Setting {
     words: "font zoom scale bigger smaller larger",
 };
 
+/// Whether the finder leaves out what `.gitignore` files skip.
+pub const USE_GITIGNORE: Setting = Setting {
+    key: "use_gitignore",
+    page: Page::Find,
+    label: "Skip what .gitignore skips",
+    kind: Kind::Switch { default: true },
+    words: "gitignore ignore exclude skip search find fuzzy",
+};
+
+/// The key in `[find]` for the finder's own lines to leave out.
+pub const SKIP: &str = "skip";
+
+/// What the finder leaves out when the file has no `find.skip`.
+pub const DEFAULT_SKIP: [&str; 4] = [".git", ".hg", ".svn", "node_modules"];
+
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 6] = [
+pub const ALL: [&Setting; 7] = [
     &REOPEN,
     &SHOW_HIDDEN,
     &FOLDERS_ON_TOP,
     &DEFAULT_SORT,
     &TABS,
     &TEXT_SIZE,
+    &USE_GITIGNORE,
 ];
 
 /// A setting's value: a switch's state, the index of a choice's option or a number.
@@ -287,6 +317,8 @@ pub struct Settings {
     keys: Vec<CommandKeys>,
     /// In the file's order.
     bookmarks: Vec<Bookmark>,
+    /// The file's `find.skip` lines; `None` without it.
+    skip: Option<Vec<String>>,
 }
 
 impl Settings {
@@ -298,6 +330,20 @@ impl Settings {
     /// The bookmarks, in the file's order.
     pub fn bookmarks(&self) -> &[Bookmark] {
         &self.bookmarks
+    }
+
+    /// What the finder leaves out: what `.gitignore` files skip while
+    /// [`USE_GITIGNORE`] is on, hidden items while [`SHOW_HIDDEN`] is off,
+    /// and the file's `find.skip` lines, or [`DEFAULT_SKIP`] without them.
+    pub fn find_skip(&self) -> Skip {
+        Skip {
+            gitignore: self.switch(&USE_GITIGNORE),
+            hidden: !self.switch(&SHOW_HIDDEN),
+            patterns: self
+                .skip
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SKIP.iter().map(|line| line.to_string()).collect()),
+        }
     }
 
     /// The bookmark on `dir`, under whatever name, comparing names as the OS
@@ -404,7 +450,8 @@ impl Settings {
     /// their defaults. A value that isn't one the setting takes, or a key
     /// that isn't a setting, is a problem: that setting keeps its value in
     /// `previous` and the rest still apply. A bookmark that isn't a full
-    /// folder path is a problem too, and isn't listed.
+    /// folder path is a problem too, and isn't listed; so is a `find.skip`
+    /// line that isn't a pattern, and the other lines still apply.
     ///
     /// # Errors
     ///
@@ -473,6 +520,33 @@ impl Settings {
                         .and_then(|k| k.span())
                         .or_else(|| item.span()),
                 );
+                if table_name == Page::Find.table() && key == SKIP {
+                    let lines = item.as_array().filter(|a| a.iter().all(|v| v.is_str()));
+                    let Some(lines) = lines else {
+                        problems.push(Problem {
+                            line,
+                            message: format!(
+                                "`find.{SKIP}` is a list of patterns, such as [\"node_modules\", \"*.log\"]"
+                            ),
+                        });
+                        settings.skip.clone_from(&previous.skip);
+                        continue;
+                    };
+                    let mut kept = Vec::new();
+                    for value in lines {
+                        let pattern = value.as_str().unwrap_or_default();
+                        if GitignoreBuilder::new("").add_line(None, pattern).is_ok() {
+                            kept.push(pattern.to_string());
+                        } else {
+                            problems.push(Problem {
+                                line: line_at(text, value.span().map_or(0, |s| s.start)),
+                                message: format!("`find.{SKIP}`: \"{pattern}\" isn't a pattern"),
+                            });
+                        }
+                    }
+                    settings.skip = Some(kept);
+                    continue;
+                }
                 let found = ALL
                     .iter()
                     .find(|s| s.page.table() == table_name && s.key == key);
@@ -778,6 +852,85 @@ mod tests {
         assert!(settings.switch(&FOLDERS_ON_TOP));
         assert_eq!(settings.choice(&DEFAULT_SORT), "name");
         assert_eq!(settings.number(&TEXT_SIZE), 13);
+    }
+
+    fn lines(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| line.to_string()).collect()
+    }
+
+    #[test]
+    fn with_no_find_table_the_defaults_skip() {
+        assert_eq!(
+            Settings::default().find_skip(),
+            Skip {
+                gitignore: true,
+                hidden: true,
+                patterns: lines(&[".git", ".hg", ".svn", "node_modules"]),
+            }
+        );
+    }
+
+    #[test]
+    fn find_settings_are_read_from_the_file() {
+        let text =
+            "[find]\nuse_gitignore = false\nskip = [\"dist\"]\n[files]\nshow_hidden = true\n";
+        let (settings, problems) = load(text);
+        assert_eq!(problems, []);
+        assert_eq!(
+            settings.find_skip(),
+            Skip {
+                gitignore: false,
+                hidden: false,
+                patterns: lines(&["dist"]),
+            }
+        );
+    }
+
+    #[test]
+    fn an_empty_skip_list_skips_nothing_more() {
+        let (settings, problems) = load("[find]\nskip = []\n");
+        assert_eq!(problems, []);
+        assert_eq!(settings.find_skip().patterns, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_skip_that_isnt_a_list_keeps_the_previous_one_with_its_line() {
+        let (previous, _) = load("[find]\nskip = [\"dist\"]\n");
+        let (settings, problems) = Settings::load("[find]\nskip = \"dist\"\n", &previous).unwrap();
+        assert_eq!(
+            problems,
+            [Problem {
+                line: 2,
+                message: "`find.skip` is a list of patterns, such as [\"node_modules\", \"*.log\"]"
+                    .into(),
+            }]
+        );
+        assert_eq!(settings.find_skip().patterns, lines(&["dist"]));
+    }
+
+    #[test]
+    fn a_bad_skip_line_is_dropped_with_its_line() {
+        let (settings, problems) = load("[find]\nskip = [\n  \"ok\",\n  \"[z-a]\",\n]\n");
+        assert_eq!(
+            problems,
+            [Problem {
+                line: 4,
+                message: "`find.skip`: \"[z-a]\" isn't a pattern".into(),
+            }]
+        );
+        assert_eq!(settings.find_skip().patterns, lines(&["ok"]));
+    }
+
+    #[test]
+    fn an_unknown_find_key_is_reported() {
+        let (_, problems) = load("[find]\nwhatever = 1\n");
+        assert_eq!(
+            problems,
+            [Problem {
+                line: 2,
+                message: "unknown setting `find.whatever`".into(),
+            }]
+        );
     }
 
     #[test]
