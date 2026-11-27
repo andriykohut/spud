@@ -53,7 +53,7 @@ impl Picker {
         let state = cx.new(|cx| CommandState::new(window, cx));
         let field = state.focus_handle(cx);
         field.focus(window, cx);
-        let focus_out = cx.on_focus_out(&field, window, |this, _, _, cx| this.close_picker(cx));
+        let focus_out = Workspace::close_on_focus_out(&field, Workspace::close_picker, window, cx);
         let dirs: Vec<PathBuf> = Store::get(cx)
             .bookmarks()
             .iter()

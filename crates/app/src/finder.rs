@@ -60,7 +60,7 @@ impl Finder {
         let state = cx.new(|cx| CommandState::new(window, cx));
         let field = state.focus_handle(cx);
         field.focus(window, cx);
-        let focus_out = cx.on_focus_out(&field, window, |this, _, _, cx| this.close_finder(cx));
+        let focus_out = Workspace::close_on_focus_out(&field, Workspace::close_finder, window, cx);
         let root = pane.read(cx).dir().to_path_buf();
         let (search, wake) = start(&root, &Store::get(cx).find_skip(), cx);
         Self {
@@ -139,9 +139,9 @@ impl Finder {
         .line()
         .into();
         let keys = if cfg!(target_os = "macos") {
-            "⏎ open · ⌘⏎ show in pane · ⌘I all files"
+            "⏎ go to · ⌘⏎ show in pane · ⌘I all files"
         } else {
-            "Enter open · Ctrl+Enter show in pane · Ctrl+I all files"
+            "Enter go to · Ctrl+Enter show in pane · Ctrl+I all files"
         };
         let this = cx.entity().downgrade();
         let (on_query, on_confirm, on_cancel, on_show, on_all) =

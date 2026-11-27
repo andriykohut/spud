@@ -601,6 +601,26 @@ impl Workspace {
         }
     }
 
+    /// Calls `close` once focus leaves the overlay whose query field is
+    /// `field` for somewhere outside it, or the window goes to the back.
+    pub fn close_on_focus_out(
+        field: &FocusHandle,
+        close: fn(&mut Self, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let field_ = field.clone();
+        cx.on_focus_out(field, window, move |this, _, window, cx| {
+            // A press on a row focuses the list holding the field; focus goes
+            // back to the field and the overlay stays, so the press lands as a click.
+            if window.is_window_active() && field_.within_focused(window, cx) {
+                field_.focus(window, cx);
+            } else {
+                close(this, cx);
+            }
+        })
+    }
+
     /// Reloads the pane `from` didn't change if it shows one of the changed
     /// folders or a folder they're in.
     fn on_changed(&mut self, from: Entity<Pane>, Changed(dirs): &Changed, cx: &mut Context<Self>) {

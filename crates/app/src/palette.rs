@@ -125,7 +125,12 @@ impl Palette {
         let state = cx.new(|cx| CommandState::new(window, cx));
         let field = state.focus_handle(cx);
         field.focus(window, cx);
-        let focus_out = cx.on_focus_out(&field, window, |this, _, _, cx| this.close_palette(cx));
+        let focus_out = workspace::Workspace::close_on_focus_out(
+            &field,
+            workspace::Workspace::close_palette,
+            window,
+            cx,
+        );
         Self {
             state,
             origin,

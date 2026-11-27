@@ -1615,11 +1615,11 @@ impl Pane {
     }
 
     /// Goes to an item the finder found at `path`, shown there as `shown`:
-    /// a file opens in its default app and a folder is gone into. With
-    /// `show`, the pane goes to the item's folder with the cursor on it, and
-    /// says so when hidden files are off and the item is hidden. Says so when
-    /// the item isn't there anymore. Whether it's there is looked up off the
-    /// UI thread, and nothing happens if another tab is shown meanwhile.
+    /// the pane goes to the item's folder with the cursor on it, and says so
+    /// when hidden files are off and the item is hidden. A folder is gone
+    /// into instead, unless `show`. Says so when the item isn't there
+    /// anymore. Whether it's there is looked up off the UI thread, and
+    /// nothing happens if another tab is shown meanwhile.
     pub fn go_to_found(
         &mut self,
         path: PathBuf,
@@ -1644,7 +1644,9 @@ impl Pane {
                 }
                 if !there {
                     this.set_note(format!("{shown} isn't there anymore"), cx);
-                } else if show {
+                } else if is_dir && !show {
+                    this.navigate(path, None, HashSet::new(), cx);
+                } else {
                     let Some(dir) = path.parent() else {
                         return;
                     };
@@ -1653,10 +1655,6 @@ impl Pane {
                     if hidden && !this.show_hidden {
                         this.set_note(format!("{name} is hidden"), cx);
                     }
-                } else if is_dir {
-                    this.navigate(path, None, HashSet::new(), cx);
-                } else {
-                    crate::opener::open(&path, cx);
                 }
             })
             .ok();
@@ -1810,7 +1808,14 @@ impl Pane {
         if is_dir {
             self.navigate(path, None, HashSet::new(), cx);
         } else {
-            cx.open_with_system(&path);
+            let opened = crate::opener::open(&path, cx);
+            cx.spawn(async move |this, cx| {
+                if !opened.await {
+                    let note = format!("No app opened {}", file_name(&path));
+                    this.update(cx, |this, cx| this.set_note(note, cx)).ok();
+                }
+            })
+            .detach();
         }
     }
 
@@ -4470,6 +4475,38 @@ mod tests {
 
         /// Lets go of the mouse button at `at`.
         #[cfg(not(windows))]
+        /// Brings the window to the front, as it is while in use: only then
+        /// does focus leaving a field close what it belongs to.
+        fn activate(&mut self) -> &mut Self {
+            self.cx
+                .update_window(self.window, |_, window, _| window.activate_window())
+                .unwrap();
+            self.cx.run_until_parked();
+            self
+        }
+
+        /// Presses the left mouse button at `at` and draws a frame, as the
+        /// app does before the button is let go.
+        fn press_mouse(&mut self, at: Point<Pixels>) -> &mut Self {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: at,
+                            modifiers: Modifiers::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    window.render_frame(cx);
+                })
+                .unwrap();
+            self.cx.run_until_parked();
+            self
+        }
+
         fn release_mouse(&mut self, at: Point<Pixels>) -> &mut Self {
             self.cx
                 .update_window(self.window, |_, window, cx| {
@@ -4934,6 +4971,18 @@ mod tests {
     fn entering_a_folder_drops_the_marks(cx: &mut TestAppContext) {
         let targets = Ui::open(cx, "enter").press("insert up enter").targets();
         assert_eq!(targets, ["inner.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_file_no_app_opens_says_so(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "no-app");
+        let (a, b) = (ui.dir.join("a.txt"), ui.dir.join("b.txt"));
+        crate::opener::refuse(&a);
+        ui.press("down down enter");
+        assert_eq!(ui.note(), "");
+        ui.press("up enter");
+        assert_eq!(ui.note(), "No app opened a.txt");
+        assert_eq!(crate::opener::opened(), [b, a]);
     }
 
     #[gpui_kit::test]
@@ -9667,9 +9716,9 @@ mod tests {
 
     /// The finder's key line, as spud shows it.
     const FINDER_KEYS: &str = if cfg!(target_os = "macos") {
-        "⏎ open · ⌘⏎ show in pane · ⌘I all files"
+        "⏎ go to · ⌘⏎ show in pane · ⌘I all files"
     } else {
-        "Enter open · Ctrl+Enter show in pane · Ctrl+I all files"
+        "Enter go to · Ctrl+Enter show in pane · Ctrl+I all files"
     };
 
     /// A small project: code, notes, a build folder its `.gitignore` skips,
@@ -9848,16 +9897,28 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn enter_on_a_file_opens_it_and_leaves_the_pane_be(cx: &mut TestAppContext) {
-        let dir = project_dir("open");
+    fn enter_on_a_file_puts_the_cursor_on_it_in_its_folder(cx: &mut TestAppContext) {
+        let dir = project_dir("file");
         let mut ui = Ui::open_in(cx, dir.clone());
         ui.press("secondary-p").type_text("srcpane");
         assert!(ui.counts("2 of 8"), "{}", ui.label_of("finder-count"));
         ui.press("enter");
         assert!(!ui.shows("finder"));
-        let pane_rs = src_of(&dir).join("pane.rs");
-        assert!(ui.until(|_| crate::opener::opened() == [pane_rs.clone()]));
-        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+        assert_eq!(ui.left("pane-path"), src_of(&dir).display().to_string());
+        assert_eq!(ui.targets(), ["pane.rs"]);
+        assert_eq!(crate::opener::opened(), Vec::<PathBuf>::new());
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_found_file_puts_the_cursor_on_it_in_its_folder(cx: &mut TestAppContext) {
+        let dir = project_dir("click");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-p").type_text("srcpane");
+        assert!(ui.counts("2 of 8"), "{}", ui.label_of("finder-count"));
+        let at = ui.label_bounds(("found", 0usize)).center();
+        ui.activate().press_mouse(at).release_mouse(at);
+        assert_eq!(ui.left("pane-path"), src_of(&dir).display().to_string());
+        assert_eq!(ui.targets(), ["pane.rs"]);
     }
 
     #[gpui_kit::test]
@@ -9879,13 +9940,12 @@ mod tests {
     fn the_show_key_puts_the_cursor_on_the_item_in_its_folder(cx: &mut TestAppContext) {
         let dir = project_dir("show");
         let mut ui = Ui::open_in(cx, dir.clone());
-        ui.press("secondary-p").type_text("srcpane");
+        ui.press("secondary-p").type_text("docs/app/");
         assert!(ui.counts("2 of 8"), "{}", ui.label_of("finder-count"));
         ui.press("secondary-enter");
         assert!(!ui.shows("finder"));
-        assert_eq!(ui.left("pane-path"), src_of(&dir).display().to_string());
-        assert_eq!(ui.targets(), ["pane.rs"]);
-        assert_eq!(crate::opener::opened(), Vec::<PathBuf>::new());
+        assert_eq!(ui.left("pane-path"), dir.join("docs").display().to_string());
+        assert_eq!(ui.targets(), ["app"]);
     }
 
     #[gpui_kit::test]
@@ -9915,15 +9975,14 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn enter_opens_an_odd_name_by_its_real_path(cx: &mut TestAppContext) {
+    fn enter_goes_to_an_odd_name_by_its_real_path(cx: &mut TestAppContext) {
         let dir = project_dir("odd");
-        let odd = dir.join("a [b] ö.txt");
-        fs::write(&odd, "").unwrap();
+        fs::write(dir.join("a [b] ö.txt"), "").unwrap();
         let mut ui = Ui::open_in(cx, dir);
         ui.press("secondary-p").type_text("'[b]");
         assert!(ui.counts("1 of 9"), "{}", ui.label_of("finder-count"));
         ui.press("enter");
-        assert!(ui.until(|_| crate::opener::opened() == [odd.clone()]));
+        assert_eq!(ui.targets(), ["a [b] ö.txt"]);
     }
 
     #[gpui_kit::test]
