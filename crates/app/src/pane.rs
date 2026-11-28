@@ -4473,8 +4473,6 @@ mod tests {
             self
         }
 
-        /// Lets go of the mouse button at `at`.
-        #[cfg(not(windows))]
         /// Brings the window to the front, as it is while in use: only then
         /// does focus leaving a field close what it belongs to.
         fn activate(&mut self) -> &mut Self {
@@ -4507,6 +4505,7 @@ mod tests {
             self
         }
 
+        /// Lets go of the mouse button at `at`.
         fn release_mouse(&mut self, at: Point<Pixels>) -> &mut Self {
             self.cx
                 .update_window(self.window, |_, window, cx| {

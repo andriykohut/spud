@@ -1405,8 +1405,12 @@ mod tests {
 
     #[test]
     fn removing_a_bookmark_from_an_inline_table_keeps_the_others() {
-        let written =
-            write_bookmark("bookmarks = { a = \"/a\", b = \"/b\" }\n", "a", None).unwrap();
+        let text = format!(
+            "bookmarks = {{ a = {}, b = {} }}\n",
+            quoted(&format!("{ROOT}a")),
+            quoted(&format!("{ROOT}b")),
+        );
+        let written = write_bookmark(&text, "a", None).unwrap();
 
         let names: Vec<String> = load(&written)
             .0
@@ -1430,7 +1434,12 @@ mod tests {
 
     #[test]
     fn a_name_taken_by_another_folder_gets_the_next_free_number() {
-        let (settings, _) = load("[bookmarks]\ncrates = \"/a\"\n\"crates 2\" = \"/b\"\n");
+        let text = format!(
+            "[bookmarks]\ncrates = {}\n\"crates 2\" = {}\n",
+            quoted(&format!("{ROOT}a")),
+            quoted(&format!("{ROOT}b")),
+        );
+        let (settings, _) = load(&text);
 
         assert_eq!(settings.free_bookmark_name("crates"), "crates 3");
         assert_eq!(settings.free_bookmark_name("docs"), "docs");
