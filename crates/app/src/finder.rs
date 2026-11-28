@@ -176,6 +176,8 @@ impl Finder {
                     })
                     .occlude()
                     .w(ink::scaled(720.))
+                    // Narrower than its longest line in a small window; the lines wrap.
+                    .min_w_0()
                     .bg(theme.popover)
                     .shadow_lg()
                     .child(
