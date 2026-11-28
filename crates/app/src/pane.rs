@@ -28,7 +28,9 @@ use gpui_kit::{
 #[cfg(any(windows, target_os = "linux"))]
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
-    Entry, Marks, Sort, SortBy, find_prefix, format_modified, format_size, goto,
+    Entry, Marks, Sort, SortBy,
+    drives::space,
+    find_prefix, format_modified, format_size, goto,
     history::{History, Step, Way},
     list_dir, ops,
     recycle::BIN,
@@ -203,6 +205,8 @@ pub fn bind_keys(cx: &mut App) {
     // A browser's key for bookmarking; B for bookmarks.
     bind_tab_key(secondary!("d"), BookmarkThisFolder, cx);
     bind_tab_key(secondary!("b"), workspace::GoToABookmark, cx);
+    // D for drives; the Mac also gets Finder's Cmd+Shift+C below.
+    bind_tab_key(secondary!("shift-d"), workspace::GoToADrive, cx);
     // P as in VS Code's "Go to File", beside the palette's Shift+P.
     bind_tab_key(secondary!("p"), workspace::FindAFile, cx);
     // Mac keyboards have no Insert, and Finder's keys for these; bound after the ones above so
@@ -215,12 +219,15 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("cmd-down", Open, Some(LIST)),
             KeyBinding::new("cmd-up", Parent, Some(LIST)),
             KeyBinding::new("cmd-shift-g", GoToPath, Some(LIST)),
+            // Finder's key for its window listing the volumes.
+            KeyBinding::new("cmd-shift-c", workspace::GoToADrive, Some(LIST)),
             // Finder's Cmd+Shift+., which macOS reports as Cmd+>.
             KeyBinding::new("cmd->", ToggleHidden, Some(LIST)),
             KeyBinding::new("shift-space", NoAction, Some(FIELD)),
             KeyBinding::new("cmd-alt-backspace", NoAction, Some(FIELD)),
             KeyBinding::new("cmd-alt-v", NoAction, Some(FIELD)),
             KeyBinding::new("cmd-shift-g", NoAction, Some(FIELD)),
+            KeyBinding::new("cmd-shift-c", NoAction, Some(FIELD)),
             KeyBinding::new("cmd->", NoAction, Some(FIELD)),
         ]);
         // Finder's Cmd+Shift+] and Cmd+Shift+[, which macOS reports as Cmd+} and Cmd+{.
@@ -938,6 +945,9 @@ pub struct Pane {
     dropping: Option<Dropping>,
     /// Whether hidden items are listed, as the settings said when the folder was last listed.
     show_hidden: bool,
+    /// Free bytes on the shown folder's drive, read with each listing;
+    /// `None` until read, or where the OS doesn't say.
+    free: Option<u64>,
     /// Where copies and moves go to run.
     jobs: Entity<Jobs>,
     /// Tells [`watch`]'s thread which folder to watch.
@@ -1077,6 +1087,7 @@ impl Pane {
             go_to: None,
             dropping: None,
             show_hidden: Store::get(cx).switch(&SHOW_HIDDEN),
+            free: None,
             jobs,
             watching,
             stale: false,
@@ -1320,11 +1331,11 @@ impl Pane {
                     Err(e) if gone(e) => nearest_existing_parent(&dir),
                     _ => None,
                 };
-                (result, up)
+                (result, up, space(&dir).map(|s| s.free))
             }
         });
         self._refresh = cx.spawn(async move |this, cx| {
-            let (result, up) = listing.await;
+            let (result, up, free) = listing.await;
             this.update(cx, |this, cx| {
                 // A folder opened meanwhile has a listing of its own coming.
                 if this.dir != dir || this.table.read(cx).delegate().loading {
@@ -1336,6 +1347,11 @@ impl Pane {
                     this.navigate(up, None, HashSet::new(), cx);
                     this.set_note(format!("{name} was removed"), cx);
                     return;
+                }
+                // A copy that fills the drive changes nothing else here.
+                if this.free != free {
+                    this.free = free;
+                    cx.notify();
                 }
                 let shown = &this.table.read(cx).delegate().entries;
                 if this.error.is_none() && result.as_ref().is_ok_and(|e| e == shown) {
@@ -1586,11 +1602,12 @@ impl Pane {
         });
     }
 
-    /// Goes to the bookmarked folder `dir`, a step in the shown tab's
-    /// history, or with `new_tab` opens it in a new tab when tabs are on;
-    /// says so when it isn't there. Whether it's there is looked up off the
-    /// UI thread, and nothing happens if another tab is shown meanwhile.
-    pub fn go_to_bookmark(&mut self, dir: PathBuf, new_tab: bool, cx: &mut Context<Self>) {
+    /// Goes to the folder `dir`, a bookmark or a drive's root, as a step in
+    /// the shown tab's history, or with `new_tab` opens it in a new tab when
+    /// tabs are on; says so when it isn't there. Whether it's there is looked
+    /// up off the UI thread, and nothing happens if another tab is shown
+    /// meanwhile.
+    pub fn go_to_place(&mut self, dir: PathBuf, new_tab: bool, cx: &mut Context<Self>) {
         let tab = self.shown_tab();
         let there = cx.background_executor().spawn({
             let dir = dir.clone();
@@ -1721,17 +1738,18 @@ impl Pane {
                 Err(e) if up_if_gone && gone(e) => nearest_existing_parent(&dir),
                 _ => None,
             };
-            (result, up)
+            (result, up, space(&dir).map(|s| s.free))
         });
         // Replacing the task drops (cancels) any listing still in flight.
         self._load = cx.spawn(async move |this, cx| {
-            let (result, up) = listing.await;
+            let (result, up, free) = listing.await;
             this.update(cx, |this, cx| {
                 if let Some(up) = up {
                     this.navigate(up, None, HashSet::new(), cx);
                     this.set_note(format!("{name} was removed"), cx);
                     return;
                 }
+                this.free = free;
                 this.show(result, select, row, mark, cx);
                 if mem::take(&mut this.stale) {
                     this.refresh(cx);
@@ -3018,6 +3036,17 @@ impl Render for Pane {
                                         .test_support(),
                                 )
                                 .child(div().flex_1())
+                                // Gives way before the position does, which stays whole.
+                                .children(self.free.map(|free| {
+                                    let free = format!("{} free", format_size(free));
+                                    div()
+                                        .id("pane-free")
+                                        .min_w_0()
+                                        .truncate()
+                                        .aria_label(free.clone())
+                                        .child(free)
+                                        .test_support()
+                                }))
                                 .child(
                                     div()
                                         .id("pane-position")
@@ -3569,6 +3598,7 @@ mod tests {
     use core::prelude::v1::test;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
     use spud_core::{
+        drives::{Details, Kind, Space, Volume},
         settings::{Settings, short_path},
         state::{Start, State},
     };
@@ -5512,6 +5542,23 @@ mod tests {
         ui.press("insert");
         assert_eq!(ui.left("pane-summary"), "1 marked · 2.0k");
         assert_eq!(ui.left("pane-position"), "3 / 6");
+    }
+
+    #[gpui_kit::test]
+    fn the_status_line_shows_the_free_space_of_the_folders_drive(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "free-space");
+        // Other programs change the free space meanwhile, so either side of the render will do.
+        let read = |ui: &Ui| {
+            let space = spud_core::drives::space(&ui.dir).unwrap();
+            format!("{} free", format_size(space.free))
+        };
+        let before = read(&ui);
+        let shown = ui.left("pane-free");
+        let after = read(&ui);
+        assert!(
+            shown == before || shown == after,
+            "{shown:?}, read as {before:?} and {after:?}"
+        );
     }
 
     #[gpui_kit::test]
@@ -9711,6 +9758,329 @@ mod tests {
             .type_text("go to a bookmark")
             .press("enter");
         assert_eq!(ui.bookmark_rows().len(), 1);
+    }
+
+    impl Ui<'_> {
+        /// The rows of the open drive picker.
+        fn drive_rows(&mut self) -> Vec<String> {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    (0usize..)
+                        .map_while(|ix| window.try_find(("drive", ix)))
+                        .map(|row| row.label().unwrap_or_default().to_string())
+                        .collect()
+                })
+                .unwrap()
+        }
+
+        /// Lets a second pass, the drive picker's wait between listings.
+        fn tick(&mut self) -> &mut Self {
+            self.cx.executor().advance_clock(Duration::from_secs(1));
+            self.cx.run_until_parked();
+            self
+        }
+    }
+
+    /// Stand-in drives at folders called `names` in `dir`, made for the
+    /// test, so going to one really goes there.
+    fn drives_in(dir: &Path, names: &[&str]) -> Vec<Volume> {
+        names
+            .iter()
+            .map(|name| {
+                let root = dir.join(name);
+                fs::create_dir_all(&root).unwrap();
+                Volume {
+                    root,
+                    letter: None,
+                    name: (*name).into(),
+                    kind: Kind::External,
+                    file_system: Some("exfat".into()),
+                    offline: false,
+                }
+            })
+            .collect()
+    }
+
+    /// A drive row as it reads with no details yet.
+    fn drive_row(drive: &Volume) -> String {
+        format!("{} {} exfat ext", drive.name, short_path(&drive.root))
+    }
+
+    /// The drive picker's key line, as spud shows it.
+    const DRIVE_KEYS: &str = if cfg!(target_os = "macos") {
+        "⏎ go · ⌘⏎ new tab"
+    } else {
+        "Enter go · Ctrl+Enter new tab"
+    };
+
+    #[gpui_kit::test]
+    fn the_drive_picker_lists_the_drives_for_the_focused_pane(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-list");
+        let drives = drives_in(&dir, &["alpha", "beta"]);
+        crate::drives::source::set_volumes(drives.clone());
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d");
+        assert_eq!(
+            ui.drive_rows(),
+            drives.iter().map(drive_row).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ui.label_of("drive-picker"),
+            "Go to a drive in the left pane"
+        );
+        assert_eq!(ui.label_of("drive-keys"), DRIVE_KEYS);
+        ui.press("escape").press("tab secondary-shift-d");
+        assert_eq!(
+            ui.label_of("drive-picker"),
+            "Go to a drive in the right pane"
+        );
+        ui.press("enter");
+        let right = ui.cx.read(|cx| ui.other_pane.read(cx).dir().to_path_buf());
+        assert_eq!(right, drives[0].root);
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+        if cfg!(target_os = "macos") {
+            ui.press("tab cmd-shift-c");
+            assert_eq!(ui.drive_rows().len(), 2, "Finder's key opens it too");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn typing_in_the_drive_picker_keeps_the_drives_it_matches(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-filter");
+        // Only one name has an ö; any other letter may also be in the temp folder's path.
+        let drives = drives_in(&dir, &["alpha", "fjörd"]);
+        crate::drives::source::set_volumes(drives.clone());
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d").type_text("ö");
+        assert_eq!(ui.drive_rows(), [drive_row(&drives[1])]);
+    }
+
+    #[gpui_kit::test]
+    fn enter_in_the_drive_picker_goes_to_the_drive_and_back_returns(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-go");
+        let drives = drives_in(&dir, &["alpha", "beta"]);
+        crate::drives::source::set_volumes(drives.clone());
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d").press("down enter");
+        assert_eq!(ui.left("pane-path"), drives[1].root.display().to_string());
+        assert_eq!(ui.drive_rows(), Vec::<String>::new());
+        ui.press(BACK);
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn the_new_tab_key_in_the_drive_picker_opens_the_drive_in_a_new_tab(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-tab");
+        let drives = drives_in(&dir, &["alpha"]);
+        crate::drives::source::set_volumes(drives.clone());
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d").press("secondary-enter");
+        assert_eq!(ui.tabs().len(), 2);
+        assert_eq!(ui.left("pane-path"), drives[0].root.display().to_string());
+        ui.press("secondary-w");
+        ui.cx
+            .update(|cx| Store::set(&TABS, Value::Switch(false), cx));
+        ui.press("secondary-shift-d");
+        let go = if cfg!(target_os = "macos") {
+            "⏎ go"
+        } else {
+            "Enter go"
+        };
+        assert_eq!(ui.label_of("drive-keys"), go);
+        ui.press("secondary-enter");
+        assert_eq!(ui.left("pane-path"), drives[0].root.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn a_drive_plugged_in_or_pulled_while_the_picker_is_open_shows_or_drops_within_a_second(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = sample_dir("drive-live");
+        let drives = drives_in(&dir, &["alpha", "beta"]);
+        crate::drives::source::set_volumes(drives[..1].to_vec());
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d");
+        assert_eq!(ui.drive_rows(), [drive_row(&drives[0])]);
+        crate::drives::source::set_volumes(drives.clone());
+        ui.tick();
+        assert_eq!(
+            ui.drive_rows(),
+            drives.iter().map(drive_row).collect::<Vec<_>>()
+        );
+        crate::drives::source::set_volumes(drives[1..].to_vec());
+        ui.tick();
+        assert_eq!(ui.drive_rows(), [drive_row(&drives[1])]);
+    }
+
+    #[gpui_kit::test]
+    fn a_slow_drive_never_holds_the_picker_and_shows_its_details_when_they_arrive(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = sample_dir("drive-slow");
+        let drives = drives_in(&dir, &["alpha", "beta"]);
+        crate::drives::source::set_volumes(drives.clone());
+        crate::drives::source::hold(&drives[1].root);
+        let space = Details::Ready {
+            label: None,
+            file_system: Some("exfat".into()),
+            space: Some(Space {
+                free: 1536,
+                total: 4096,
+            }),
+        };
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d");
+        assert_eq!(
+            ui.drive_rows(),
+            drives.iter().map(drive_row).collect::<Vec<_>>()
+        );
+        ui.type_text("alp").press("enter");
+        assert_eq!(ui.left("pane-path"), drives[0].root.display().to_string());
+        ui.press("secondary-shift-d");
+        crate::drives::source::set_details(&drives[1].root, space);
+        ui.wait();
+        let with_space = format!(
+            "beta {} exfat 1.5k free of 4.0k ext",
+            short_path(&drives[1].root)
+        );
+        assert_eq!(ui.drive_rows()[1], with_space);
+    }
+
+    #[gpui_kit::test]
+    fn the_cursor_stays_on_its_drive_when_the_list_changes(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-cursor");
+        let drives = drives_in(&dir, &["alpha", "beta", "gamma"]);
+        crate::drives::source::set_volumes(drives[1..].to_vec());
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d").press("down");
+        crate::drives::source::set_volumes(drives.clone());
+        ui.tick();
+        ui.press("enter");
+        assert_eq!(ui.left("pane-path"), drives[2].root.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn a_highlighted_drive_that_goes_away_leaves_the_cursor_on_one_still_there(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = sample_dir("drive-gone");
+        let drives = drives_in(&dir, &["alpha", "beta", "gamma"]);
+        crate::drives::source::set_volumes(drives.clone());
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d").press("down");
+        crate::drives::source::set_volumes(vec![drives[0].clone(), drives[2].clone()]);
+        ui.tick();
+        ui.press("enter");
+        assert_eq!(ui.left("pane-path"), drives[2].root.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_drive_with_no_disc_says_so(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-no-disc");
+        let dvd = Volume {
+            root: dir.join("dvd"),
+            letter: Some('F'),
+            name: String::new(),
+            kind: Kind::Disc,
+            file_system: None,
+            offline: false,
+        };
+        crate::drives::source::set_volumes(vec![dvd.clone()]);
+        crate::drives::source::set_details(&dvd.root, Details::NoMedia);
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d");
+        assert_eq!(ui.drive_rows(), ["F: no disc disc"]);
+        ui.press("enter");
+        assert_eq!(ui.note(), "No disc in F:");
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn a_disc_put_in_while_the_picker_is_open_shows_within_a_second(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-disc-in");
+        let drives = drives_in(&dir, &["dvd"]);
+        crate::drives::source::set_volumes(drives.clone());
+        crate::drives::source::set_details(&drives[0].root, Details::NoMedia);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d");
+        let empty = format!("dvd {} exfat no disc ext", short_path(&drives[0].root));
+        assert_eq!(ui.drive_rows(), [empty]);
+        let disc = Details::Ready {
+            label: None,
+            file_system: Some("exfat".into()),
+            space: None,
+        };
+        crate::drives::source::set_details(&drives[0].root, disc);
+        ui.tick();
+        assert_eq!(ui.drive_rows(), [drive_row(&drives[0])]);
+        ui.press("enter");
+        assert_eq!(ui.left("pane-path"), drives[0].root.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_an_offline_drive_tries_it_and_says_when_it_isnt_there(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-offline");
+        let share = Volume {
+            root: dir.join("not-connected"),
+            letter: Some('Z'),
+            name: "nas/backup".into(),
+            kind: Kind::Network,
+            file_system: None,
+            offline: true,
+        };
+        crate::drives::source::set_volumes(vec![share.clone()]);
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d");
+        assert_eq!(ui.drive_rows(), ["Z: nas/backup offline net"]);
+        ui.press("enter");
+        assert_eq!(
+            ui.note(),
+            format!("{} isn't there", short_path(&share.root))
+        );
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn a_drive_whose_folder_has_a_space_goes_to_exactly_that_folder(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-spaced");
+        let drives = drives_in(&dir, &["My Stick"]);
+        crate::drives::source::set_volumes(drives.clone());
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d").press("enter");
+        let here = ui.cx.read(|cx| ui.pane.read(cx).dir().to_path_buf());
+        assert_eq!(here, drives[0].root);
+    }
+
+    #[gpui_kit::test]
+    fn the_drive_keys_do_nothing_from_a_name_field_or_a_prompt(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-field");
+        crate::drives::source::set_volumes(drives_in(&dir, &["alpha"]));
+        // The cursor starts on the folder `alpha`, which F2 renames and Shift+Delete asks about.
+        let mut ui = Ui::open_in(cx, dir);
+        let keys = if cfg!(target_os = "macos") {
+            "secondary-shift-d cmd-shift-c"
+        } else {
+            "secondary-shift-d"
+        };
+        for opens in ["f2", "secondary-l", "secondary-shift-n", "shift-delete"] {
+            ui.press(opens).press(keys);
+            assert_eq!(ui.drive_rows(), Vec::<String>::new(), "{opens}");
+            ui.press("escape");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn go_to_a_drive_can_be_given_a_key_and_run_from_the_palette(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-commands");
+        crate::drives::source::set_volumes(drives_in(&dir, &["alpha"]));
+        let mut ui = Ui::open_in_set(cx, dir, "[keys]\ngo_to_a_drive = \"F9\"\n");
+        ui.press("f9");
+        assert_eq!(ui.drive_rows().len(), 1);
+        ui.press("escape secondary-shift-p")
+            .type_text("go to a drive")
+            .press("enter");
+        assert_eq!(ui.drive_rows().len(), 1);
     }
 
     /// The finder's key line, as spud shows it.

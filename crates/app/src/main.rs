@@ -12,6 +12,7 @@ macro_rules! secondary {
 
 mod bookmarks;
 mod clipboard;
+mod drives;
 mod finder;
 mod icon;
 mod jobs;

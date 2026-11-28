@@ -2,6 +2,7 @@
 //! listings and the queries panes run on them. Keeping it toolkit-free makes
 //! it directly testable and lets it survive a toolkit change.
 
+pub mod drives;
 pub mod find;
 pub mod goto;
 pub mod history;

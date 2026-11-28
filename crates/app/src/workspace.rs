@@ -2,7 +2,7 @@
 //! above the jobs strip, or the viewer over the whole window. It owns what
 //! spans both panes: moving focus between them, copying and moving from one
 //! to the other, the clipboard, undoing the last operation, the command
-//! palette, the bookmark picker and the finder, keeping each pane up to date with
+//! palette, the bookmark picker, the drive picker and the finder, keeping each pane up to date with
 //! changes made from elsewhere, and remembering how the window was left for
 //! the next launch.
 
@@ -23,7 +23,7 @@ use spud_core::{
 use crate::theme as ink;
 use crate::{
     bookmarks::{self, Picker},
-    clipboard,
+    clipboard, drives,
     finder::{self, Finder},
     jobs::{self, JobDone, Jobs, ToggleJobs},
     palette::{self, Palette},
@@ -48,6 +48,7 @@ actions!(
         CopyPaths,
         QuickView,
         GoToABookmark,
+        GoToADrive,
         FindAFile
     ]
 );
@@ -84,6 +85,11 @@ pub fn bind_keys(cx: &mut App) {
         ),
         KeyBinding::new(
             secondary!("enter"),
+            drives::GoInNewTab,
+            Some(drives::CONTEXT),
+        ),
+        KeyBinding::new(
+            secondary!("enter"),
             finder::ShowInPane,
             Some(finder::CONTEXT),
         ),
@@ -113,6 +119,7 @@ pub struct Workspace {
     jobs: Entity<Jobs>,
     pub palette: Option<Palette>,
     pub picker: Option<Picker>,
+    pub drives: Option<drives::Picker>,
     pub finder: Option<Finder>,
     /// Names of the commands run from the palette, most recent first.
     recent: Vec<&'static str>,
@@ -195,6 +202,7 @@ impl Workspace {
             jobs,
             palette: None,
             picker: None,
+            drives: None,
             finder: None,
             recent: Vec::new(),
             put: None,
@@ -543,9 +551,9 @@ impl Workspace {
             return;
         };
         picker.pane.focus_handle(cx).focus(window, cx);
-        picker.pane.update(cx, |pane, cx| {
-            pane.go_to_bookmark(bookmark.path, new_tab, cx)
-        });
+        picker
+            .pane
+            .update(cx, |pane, cx| pane.go_to_place(bookmark.path, new_tab, cx));
         cx.notify();
     }
 
@@ -560,6 +568,53 @@ impl Workspace {
     /// Closes the bookmark picker, leaving focus where it is.
     pub fn close_picker(&mut self, cx: &mut Context<Self>) {
         if self.picker.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Opens the drive picker for the focused pane.
+    fn open_drives(&mut self, _: &GoToADrive, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_and_other(window, cx).0.clone();
+        let side = if active == self.panes[0] {
+            "left"
+        } else {
+            "right"
+        };
+        self.drives = Some(drives::Picker::open(active, side, window, cx));
+        cx.notify();
+    }
+
+    /// Closes the drive picker and takes its pane to the drive in `row`, or
+    /// in the highlighted row with `None`; with `new_tab`, in a new tab. A
+    /// drive with no disc in it only gets a note.
+    pub fn go_to_drive(
+        &mut self,
+        row: Option<usize>,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((volume, details)) = self.drives.as_ref().and_then(|p| p.picked(row, cx)) else {
+            return;
+        };
+        let Some(picker) = self.drives.take() else {
+            return;
+        };
+        picker.pane.focus_handle(cx).focus(window, cx);
+        picker.pane.update(cx, |pane, cx| {
+            if details == Some(spud_core::drives::Details::NoMedia) {
+                let title = drives::row(&volume, details.as_ref()).title;
+                pane.set_note(format!("No disc in {title}"), cx);
+            } else {
+                pane.go_to_place(volume.root, new_tab, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Closes the drive picker, leaving focus where it is.
+    pub fn close_drives(&mut self, cx: &mut Context<Self>) {
+        if self.drives.take().is_some() {
             cx.notify();
         }
     }
@@ -707,6 +762,7 @@ impl Render for Workspace {
             .as_mut()
             .map(|palette| palette.render(recent, window, cx));
         let picker = self.picker.as_mut().map(|picker| picker.render(cx));
+        let drives = self.drives.as_mut().map(|drives| drives.render(window, cx));
         let finder = self.finder.as_mut().map(|finder| finder.render(cx));
         // Linux keeps the system frame where it couldn't get client decorations
         // (X11 without a compositor, or a compositor that insists on its own).
@@ -723,6 +779,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::open_bookmarks))
+            .on_action(cx.listener(Self::open_drives))
             .on_action(cx.listener(Self::open_finder))
             .on_action(cx.listener(Self::copy_files))
             .on_action(cx.listener(Self::cut_files))
@@ -800,6 +857,7 @@ impl Render for Workspace {
             })
             .children(palette)
             .children(picker)
+            .children(drives)
             .children(finder)
     }
 }
