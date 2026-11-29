@@ -5770,6 +5770,8 @@ mod tests {
         let dir = |ui: &mut Ui| ui.cx.read(|cx| ui.pane.read(cx).dir().to_path_buf());
         assert!(ui.until_within(Duration::from_secs(2), |ui| dir(ui) == home));
         assert_eq!(ui.left("pane-note"), "dir was removed");
+        drop(ui);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]
