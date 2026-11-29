@@ -291,6 +291,17 @@ impl Jobs {
         self.last = last;
     }
 
+    /// How many jobs have a source or destination under one of `roots`:
+    /// running, paused, queued, or finished with conflicts left to settle.
+    pub fn using(&self, roots: &[PathBuf]) -> usize {
+        let on = |path: &PathBuf| roots.iter().any(|root| path.starts_with(root));
+        self.list
+            .iter()
+            .filter(|job| !matches!(job.state, State::Finished(_)) || !job.conflicts().is_empty())
+            .filter(|job| job.sources.iter().chain(&job.dests).any(on))
+            .count()
+    }
+
     /// Starts undoing the last file operation as a job whose outcome goes to
     /// `origin`, or says why there's nothing to start.
     pub fn undo(&mut self, origin: Origin, cx: &mut Context<Self>) -> Option<String> {

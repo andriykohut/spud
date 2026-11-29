@@ -909,6 +909,17 @@ pub struct Origin {
     pub tab: u64,
 }
 
+/// Where a tab was before [`Pane::move_off`], for [`Pane::move_back`].
+pub struct Moved {
+    tab: u64,
+    /// The home folder it went to.
+    home: PathBuf,
+    dir: PathBuf,
+    select: Option<PathBuf>,
+    row: Option<usize>,
+    mark: HashSet<PathBuf>,
+}
+
 pub struct Pane {
     dir: PathBuf,
     tabs: Vec<Tab>,
@@ -2072,6 +2083,77 @@ impl Pane {
                     this.prompt_focus.focus(window, cx);
                 }
                 cx.emit(Changed(changed));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Sends every tab showing a folder under one of `roots` to the home
+    /// folder, with no step in its history; gives where each was.
+    pub fn move_off(&mut self, roots: &[PathBuf], cx: &mut Context<Self>) -> Vec<Moved> {
+        let Some(home) = std::env::home_dir() else {
+            return Vec::new();
+        };
+        let mut moved = Vec::new();
+        for ix in 0..self.tabs.len() {
+            let dir = self.tabs[ix].dir.clone();
+            if !roots.iter().any(|root| dir.starts_with(root)) {
+                continue;
+            }
+            let loading = self.table.read(cx).delegate().loading;
+            let (select, row, mark) = if ix == self.shown && !loading {
+                self.held(cx)
+            } else {
+                let tab = &self.tabs[ix];
+                (tab.select.clone(), tab.row, tab.mark.clone())
+            };
+            moved.push(Moved {
+                tab: self.tabs[ix].id,
+                home: home.clone(),
+                dir,
+                select,
+                row,
+                mark,
+            });
+            if ix == self.shown {
+                self.list(home.clone(), None, None, HashSet::new(), false, cx);
+            } else {
+                let tab = &mut self.tabs[ix];
+                (tab.dir, tab.select, tab.row, tab.mark) =
+                    (home.clone(), None, None, HashSet::new());
+            }
+        }
+        cx.notify();
+        moved
+    }
+
+    /// Puts each tab of `moved` still showing the home folder back where it
+    /// was, if that's still there: folder, cursor and marks; a shown tab is
+    /// listed there again. Whether it's there is looked up off the UI thread.
+    pub fn move_back(&mut self, mut moved: Vec<Moved>, cx: &mut Context<Self>) {
+        let there = cx.background_executor().spawn(async move {
+            moved.retain(|was| was.dir.is_dir());
+            moved
+        });
+        cx.spawn(async move |this, cx| {
+            let there = there.await;
+            this.update(cx, |this, cx| {
+                for was in there {
+                    let Some(ix) = this.tabs.iter().position(|t| t.id == was.tab) else {
+                        continue;
+                    };
+                    if ix == this.shown {
+                        if this.dir == was.home {
+                            this.list(was.dir, was.select, was.row, was.mark, true, cx);
+                        }
+                    } else if this.tabs[ix].dir == was.home {
+                        let tab = &mut this.tabs[ix];
+                        (tab.dir, tab.select, tab.row, tab.mark) =
+                            (was.dir, was.select, was.row, was.mark);
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -9797,6 +9879,8 @@ mod tests {
                     kind: Kind::External,
                     file_system: Some("exfat".into()),
                     offline: false,
+                    device: None,
+                    mounted: true,
                 }
             })
             .collect()
@@ -9809,9 +9893,9 @@ mod tests {
 
     /// The drive picker's key line, as spud shows it.
     const DRIVE_KEYS: &str = if cfg!(target_os = "macos") {
-        "⏎ go · ⌘⏎ new tab"
+        "⏎ go · ⌘⏎ new tab · ⌘E eject"
     } else {
-        "Enter go · Ctrl+Enter new tab"
+        "Enter go · Ctrl+Enter new tab · Ctrl+E eject"
     };
 
     #[gpui_kit::test]
@@ -9882,14 +9966,373 @@ mod tests {
         ui.cx
             .update(|cx| Store::set(&TABS, Value::Switch(false), cx));
         ui.press("secondary-shift-d");
-        let go = if cfg!(target_os = "macos") {
-            "⏎ go"
+        let keys = if cfg!(target_os = "macos") {
+            "⏎ go · ⌘E eject"
         } else {
-            "Enter go"
+            "Enter go · Ctrl+E eject"
         };
-        assert_eq!(ui.label_of("drive-keys"), go);
+        assert_eq!(ui.label_of("drive-keys"), keys);
         ui.press("secondary-enter");
         assert_eq!(ui.left("pane-path"), drives[0].root.display().to_string());
+    }
+
+    /// A drive row as it reads while the drive is being ejected.
+    fn ejecting_row(drive: &Volume) -> String {
+        format!(
+            "{} {} exfat ejecting… ext",
+            drive.name,
+            short_path(&drive.root)
+        )
+    }
+
+    impl Ui<'_> {
+        /// Goes to `dir` in the left pane, as a step in its history.
+        fn go(&mut self, dir: &Path) -> &mut Self {
+            let dir = dir.to_path_buf();
+            self.pane
+                .update(self.cx, |pane, cx| pane.go_to_place(dir, false, cx));
+            self.wait()
+        }
+
+        /// The folders of the left pane's tabs, in their order.
+        fn tab_dirs(&self) -> Vec<PathBuf> {
+            self.cx.read(|cx| {
+                self.pane
+                    .read(cx)
+                    .tabs
+                    .iter()
+                    .map(|t| t.dir.clone())
+                    .collect()
+            })
+        }
+
+        /// The right pane's folder.
+        fn other_dir(&self) -> PathBuf {
+            self.cx
+                .read(|cx| self.other_pane.read(cx).dir().to_path_buf())
+        }
+    }
+
+    /// [`drives_in`], with the first two drives on one device.
+    fn drives_on_one_device(dir: &Path) -> Vec<Volume> {
+        let mut drives = drives_in(dir, &["alpha", "beta", "gamma"]);
+        for (drive, device) in drives.iter_mut().zip(["d1", "d1", "d2"]) {
+            drive.device = Some(device.into());
+        }
+        drives
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_e_ejects_the_drive_after_taking_every_tab_off_it(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject");
+        let drives = drives_on_one_device(&dir);
+        let sub = drives[0].root.join("sub");
+        fs::create_dir(&sub).unwrap();
+        crate::drives::source::set_volumes(drives.clone());
+        crate::drives::source::hold_eject(&drives[0].root);
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.go(&sub).press("secondary-t");
+        ui.go(&drives[1].root).press("ctrl-tab");
+        assert_eq!(ui.tab_dirs(), [sub.clone(), drives[1].root.clone()]);
+        ui.press("secondary-shift-d").press("secondary-e");
+        assert_eq!(
+            ui.drive_rows(),
+            [
+                ejecting_row(&drives[0]),
+                ejecting_row(&drives[1]),
+                drive_row(&drives[2])
+            ]
+        );
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(ui.tab_dirs(), [home.clone(), home]);
+        assert_eq!(ui.other_dir(), ui.other);
+        assert_eq!(crate::drives::source::ejected(), [drives[0].root.clone()]);
+        ui.press("secondary-e");
+        assert_eq!(
+            crate::drives::source::ejected(),
+            [drives[0].root.clone()],
+            "ejecting it already"
+        );
+        crate::drives::source::set_volumes(drives[2..].to_vec());
+        crate::drives::source::finish_eject(&drives[0].root, Ok(()));
+        ui.wait();
+        assert_eq!(ui.note(), "Ejected alpha and beta");
+        assert_eq!(ui.drive_rows(), [drive_row(&drives[2])]);
+        ui.press("escape").press(BACK);
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_eject_puts_every_tab_back_and_says_why(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-fail");
+        let drives = drives_in(&dir, &["alpha"]);
+        let sub = drives[0].root.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("one.txt"), "").unwrap();
+        fs::write(sub.join("two.txt"), "").unwrap();
+        crate::drives::source::set_volumes(drives.clone());
+        crate::drives::source::hold_eject(&drives[0].root);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.go(&sub).press("insert");
+        ui.press("secondary-t");
+        ui.go(&drives[0].root).press("insert").press("ctrl-tab");
+        let before = ui.cx.read(|cx| ui.pane.read(cx).held(cx));
+        let two = (
+            Some(sub.join("two.txt")),
+            Some(1),
+            HashSet::from([sub.join("one.txt")]),
+        );
+        assert_eq!(before, two);
+        let root = drives[0].root.clone();
+        (ui.other_pane).update(ui.cx, |pane, cx| pane.go_to_place(root.clone(), false, cx));
+        ui.wait();
+        ui.press("secondary-shift-d").press("secondary-e");
+        assert_eq!(ui.drive_rows(), [ejecting_row(&drives[0])]);
+        assert_eq!(ui.other_dir(), std::env::home_dir().unwrap());
+        crate::drives::source::finish_eject(
+            &drives[0].root,
+            Err("a program has a file open on it".into()),
+        );
+        ui.wait();
+        assert_eq!(ui.other_dir(), root);
+        assert_eq!(ui.tab_dirs(), [sub.clone(), root]);
+        assert_eq!(ui.cx.read(|cx| ui.pane.read(cx).held(cx)), two);
+        assert_eq!(
+            ui.note(),
+            "Couldn't eject alpha: a program has a file open on it"
+        );
+        assert_eq!(ui.drive_rows(), [drive_row(&drives[0])]);
+        ui.press("escape").press("ctrl-tab");
+        let hidden = ui.cx.read(|cx| ui.pane.read(cx).held(cx));
+        assert_eq!(hidden.2, HashSet::from([sub]), "the hidden tab's mark");
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_whose_folder_went_with_a_failed_eject_stays_home(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-half");
+        let drives = drives_in(&dir, &["alpha"]);
+        let root = drives[0].root.clone();
+        crate::drives::source::set_volumes(drives);
+        crate::drives::source::hold_eject(&root);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.go(&root).press("secondary-t").press("secondary-shift-d");
+        ui.press("secondary-e");
+        fs::remove_dir(&root).unwrap();
+        crate::drives::source::finish_eject(&root, Err("target is busy".into()));
+        ui.wait();
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(ui.tab_dirs(), [home.clone(), home]);
+        assert_eq!(ui.note(), "Couldn't eject alpha: target is busy");
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_drive_being_ejected_does_nothing(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-enter");
+        let drives = drives_in(&dir, &["alpha"]);
+        crate::drives::source::set_volumes(drives.clone());
+        crate::drives::source::hold_eject(&drives[0].root);
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d").press("secondary-e");
+        ui.press("enter").press("secondary-enter");
+        assert_eq!(ui.tab_dirs(), [dir]);
+        assert_eq!(ui.drive_rows(), [ejecting_row(&drives[0])]);
+    }
+
+    #[gpui_kit::test]
+    fn a_picker_opened_during_an_eject_lists_the_drives(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-reopen");
+        let drives = drives_in(&dir, &["alpha", "beta"]);
+        crate::drives::source::set_volumes(drives.clone());
+        crate::drives::source::hold_eject(&drives[0].root);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d").press("secondary-e");
+        ui.press("escape").press("secondary-shift-d");
+        assert_eq!(
+            ui.drive_rows(),
+            [ejecting_row(&drives[0]), drive_row(&drives[1])]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_share_that_never_lets_go_doesnt_stop_the_list(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-share");
+        let mut drives = drives_in(&dir, &["alpha", "delta"]);
+        drives[0].kind = Kind::Network;
+        crate::drives::source::set_volumes(drives[..1].to_vec());
+        crate::drives::source::hold_eject(&drives[0].root);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d").press("secondary-e");
+        crate::drives::source::set_volumes(drives.clone());
+        ui.tick();
+        assert_eq!(ui.drive_rows()[1..], [drive_row(&drives[1])]);
+    }
+
+    #[gpui_kit::test]
+    fn the_drive_with_the_home_folder_cant_be_ejected(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-home");
+        let home = std::env::home_dir().unwrap();
+        let mut drives = drives_in(&dir, &["alpha"]);
+        drives[0].root = home;
+        crate::drives::source::set_volumes(drives);
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d").press("secondary-e");
+        assert_eq!(ui.note(), "alpha can't be ejected");
+        assert_eq!(crate::drives::source::ejected(), Vec::<PathBuf>::new());
+        assert_eq!(ui.tab_dirs(), [dir]);
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_taken_elsewhere_during_an_eject_stays_there(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-elsewhere");
+        let [elsewhere, also] = ["elsewhere", "also"].map(|name| dir.join(name));
+        fs::create_dir(&elsewhere).unwrap();
+        fs::create_dir(&also).unwrap();
+        let drives = drives_in(&dir, &["alpha"]);
+        crate::drives::source::set_volumes(drives.clone());
+        crate::drives::source::hold_eject(&drives[0].root);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.go(&drives[0].root).press("secondary-t");
+        ui.press("secondary-shift-d").press("secondary-e");
+        ui.go(&elsewhere).press("escape").press("ctrl-tab");
+        ui.go(&also);
+        // The second tab, hidden, is elsewhere too.
+        crate::drives::source::finish_eject(&drives[0].root, Err("it's busy".into()));
+        ui.wait();
+        assert_eq!(ui.tab_dirs(), [also, elsewhere]);
+        assert_eq!(ui.note(), "Couldn't eject alpha: it's busy");
+    }
+
+    /// A stick at the right pane's folder.
+    fn other_drive(ui: &Ui) -> Volume {
+        Volume {
+            root: ui.other.clone(),
+            letter: None,
+            name: "stick".into(),
+            kind: Kind::External,
+            file_system: Some("exfat".into()),
+            offline: false,
+            device: None,
+            mounted: true,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_e_waits_while_a_job_uses_the_drive(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "eject-job");
+        let stick = other_drive(&ui);
+        crate::drives::source::set_volumes(vec![stick.clone()]);
+        fs::write(ui.other.join("a.txt"), "old").unwrap();
+        ui.press("down alt-c enter");
+        assert!(ui.shows("jobs-strip"));
+        ui.press("secondary-shift-d").press("secondary-e");
+        let key = if cfg!(target_os = "macos") {
+            "⌘J"
+        } else {
+            "Ctrl+J"
+        };
+        assert_eq!(ui.note(), format!("stick is in use by 1 job ({key})"));
+        assert_eq!(ui.other_dir(), ui.other);
+        assert_eq!(crate::drives::source::ejected(), Vec::<PathBuf>::new());
+        // The second key puts the keyboard back in the pane.
+        ui.press("escape").press("secondary-j delete secondary-j");
+        ui.press("secondary-shift-d").press("secondary-e");
+        assert_eq!(crate::drives::source::ejected(), [stick.root]);
+    }
+
+    #[gpui_kit::test]
+    fn a_job_elsewhere_doesnt_hold_up_an_eject(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "eject-job-elsewhere");
+        // Inside a folder, so the listing the keys move through stays as it is.
+        let drives = drives_in(&ui.dir.join("dir"), &["zulu"]);
+        crate::drives::source::set_volumes(drives.clone());
+        fs::write(ui.other.join("a.txt"), "old").unwrap();
+        ui.press("down alt-c enter");
+        assert!(ui.shows("jobs-strip"), "a clash left to settle");
+        ui.press("secondary-shift-d").press("secondary-e");
+        assert_eq!(crate::drives::source::ejected(), [drives[0].root.clone()]);
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_failed_job_doesnt_hold_up_an_eject(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut ui = Ui::open(cx, "eject-failed-job");
+        let stick = other_drive(&ui);
+        crate::drives::source::set_volumes(vec![stick.clone()]);
+        let unreadable = fs::Permissions::from_mode(0o000);
+        fs::set_permissions(ui.dir.join("a.txt"), unreadable).unwrap();
+        ui.press("down alt-c enter");
+        assert!(ui.shows("jobs-strip"), "the failed job stays listed");
+        ui.press("secondary-shift-d").press("secondary-e");
+        assert_eq!(crate::drives::source::ejected(), [stick.root]);
+    }
+
+    #[gpui_kit::test]
+    fn a_device_in_use_names_every_drive_and_job(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "eject-in-use");
+        let twin_dir = ui.dir.join("dir").join("twin");
+        fs::create_dir(&twin_dir).unwrap();
+        let mut stick = other_drive(&ui);
+        stick.device = Some("d1".into());
+        let mut twin = stick.clone();
+        (twin.root, twin.name) = (twin_dir, "twin".into());
+        crate::drives::source::set_volumes(vec![stick, twin]);
+        fs::write(ui.other.join("a.txt"), "old").unwrap();
+        fs::write(ui.other.join("b.txt"), "old").unwrap();
+        ui.press("down alt-c enter").press("down alt-c enter");
+        ui.press("secondary-shift-d").press("secondary-e");
+        let key = if cfg!(target_os = "macos") {
+            "⌘J"
+        } else {
+            "Ctrl+J"
+        };
+        assert_eq!(
+            ui.note(),
+            format!("stick and twin are in use by 2 jobs ({key})")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn internal_and_offline_drives_say_why_they_dont_eject(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-not");
+        let mut drives = drives_in(&dir, &["alpha"]);
+        drives[0].kind = Kind::Internal;
+        let share = Volume {
+            root: dir.join("share"),
+            letter: Some('Z'),
+            name: "nas/backup".into(),
+            kind: Kind::Network,
+            file_system: None,
+            offline: true,
+            device: None,
+            mounted: true,
+        };
+        drives.push(share);
+        crate::drives::source::set_volumes(drives.clone());
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d").press("secondary-e");
+        assert_eq!(ui.note(), "alpha can't be ejected");
+        ui.press("down secondary-e");
+        assert_eq!(ui.note(), "nas/backup (Z:) isn't connected");
+        assert_eq!(crate::drives::source::ejected(), Vec::<PathBuf>::new());
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn the_list_waits_for_an_eject_to_finish(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-list");
+        let drives = drives_in(&dir, &["alpha", "delta"]);
+        crate::drives::source::set_volumes(drives[..1].to_vec());
+        crate::drives::source::hold_eject(&drives[0].root);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d").press("secondary-e");
+        crate::drives::source::set_volumes(drives.clone());
+        ui.tick();
+        assert_eq!(ui.drive_rows(), [ejecting_row(&drives[0])]);
+        crate::drives::source::set_volumes(drives[1..].to_vec());
+        crate::drives::source::finish_eject(&drives[0].root, Ok(()));
+        ui.tick();
+        assert_eq!(ui.drive_rows(), [drive_row(&drives[1])]);
     }
 
     #[gpui_kit::test]
@@ -9985,6 +10428,8 @@ mod tests {
             kind: Kind::Disc,
             file_system: None,
             offline: false,
+            device: None,
+            mounted: true,
         };
         crate::drives::source::set_volumes(vec![dvd.clone()]);
         crate::drives::source::set_details(&dvd.root, Details::NoMedia);
@@ -9994,6 +10439,79 @@ mod tests {
         ui.press("enter");
         assert_eq!(ui.note(), "No disc in F:");
         assert_eq!(ui.left("pane-path"), dir.display().to_string());
+    }
+
+    /// A stick that isn't mounted, at `/dev/sdb1`.
+    fn unmounted_stick() -> Volume {
+        Volume {
+            root: "/dev/sdb1".into(),
+            letter: None,
+            name: "KINGSTON".into(),
+            kind: Kind::External,
+            file_system: Some("exfat".into()),
+            offline: false,
+            device: Some("sdb".into()),
+            mounted: false,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_drive_that_isnt_mounted_mounts_it_and_goes_there(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-mount");
+        let alpha = dir.join("alpha");
+        fs::create_dir(&alpha).unwrap();
+        let stick = unmounted_stick();
+        crate::drives::source::set_volumes(vec![stick.clone()]);
+        crate::drives::source::set_mount(&stick.root, Ok(alpha.clone()));
+        let space = Details::Ready {
+            label: None,
+            file_system: None,
+            space: Some(Space {
+                free: 1536,
+                total: 4096,
+            }),
+        };
+        crate::drives::source::set_details(&stick.root, space);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d");
+        assert_eq!(
+            ui.drive_rows(),
+            ["KINGSTON /dev/sdb1 exfat not mounted ext"]
+        );
+        ui.press("enter");
+        assert_eq!(ui.tab_dirs(), [alpha]);
+        assert_eq!(ui.drive_rows(), Vec::<String>::new());
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_mounts_a_drive_into_a_new_tab(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-mount-tab");
+        let alpha = dir.join("alpha");
+        fs::create_dir(&alpha).unwrap();
+        let stick = unmounted_stick();
+        crate::drives::source::set_volumes(vec![stick.clone()]);
+        crate::drives::source::set_mount(&stick.root, Ok(alpha.clone()));
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d").press("secondary-enter");
+        assert_eq!(ui.tab_dirs(), [dir, alpha]);
+    }
+
+    #[gpui_kit::test]
+    fn a_drive_that_wont_mount_says_why(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-no-mount");
+        let stick = unmounted_stick();
+        crate::drives::source::set_volumes(vec![stick.clone()]);
+        crate::drives::source::set_mount(
+            &stick.root,
+            Err("Not authorized to perform operation".into()),
+        );
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d").press("enter");
+        assert_eq!(
+            ui.note(),
+            "Couldn't mount KINGSTON: Not authorized to perform operation"
+        );
+        assert_eq!(ui.tab_dirs(), [dir]);
     }
 
     #[gpui_kit::test]
@@ -10028,6 +10546,8 @@ mod tests {
             kind: Kind::Network,
             file_system: None,
             offline: true,
+            device: None,
+            mounted: true,
         };
         crate::drives::source::set_volumes(vec![share.clone()]);
         let mut ui = Ui::open_in(cx, dir.clone());

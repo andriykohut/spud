@@ -8,29 +8,28 @@ use std::{
 };
 
 use objc2::rc::autoreleasepool;
+use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{
     NSArray, NSFileManager, NSNumber, NSString, NSURL, NSURLResourceKey,
     NSURLVolumeAvailableCapacityForImportantUsageKey, NSURLVolumeAvailableCapacityKey,
-    NSURLVolumeIsEjectableKey, NSURLVolumeIsInternalKey, NSURLVolumeIsLocalKey,
-    NSURLVolumeIsRemovableKey, NSURLVolumeLocalizedNameKey, NSURLVolumeTotalCapacityKey,
-    NSVolumeEnumerationOptions,
+    NSURLVolumeIsEjectableKey, NSURLVolumeIsLocalKey, NSURLVolumeIsRemovableKey,
+    NSURLVolumeLocalizedNameKey, NSURLVolumeTotalCapacityKey, NSVolumeEnumerationOptions,
 };
 
-use super::{Details, Kind, Space, Volume};
+use super::{Details, Space, Volume, mac_kind, whole_disk};
 
 pub fn list() -> Vec<Volume> {
     autoreleasepool(|_| {
         // SAFETY: these are Foundation's constant key strings.
-        let [name, internal, ejectable, removable, local] = unsafe {
+        let [name, ejectable, removable, local] = unsafe {
             [
                 NSURLVolumeLocalizedNameKey,
-                NSURLVolumeIsInternalKey,
                 NSURLVolumeIsEjectableKey,
                 NSURLVolumeIsRemovableKey,
                 NSURLVolumeIsLocalKey,
             ]
         };
-        let keys = NSArray::from_slice(&[name, internal, ejectable, removable, local]);
+        let keys = NSArray::from_slice(&[name, ejectable, removable, local]);
         let Some(urls) = NSFileManager::defaultManager()
             .mountedVolumeURLsIncludingResourceValuesForKeys_options(
                 Some(&keys),
@@ -51,30 +50,21 @@ pub fn list() -> Vec<Volume> {
                         .and_then(|v| v.downcast::<NSNumber>().ok())
                         .is_some_and(|n| n.as_bool())
                 };
-                let kind = if !flag(local) {
-                    Kind::Network
-                } else if flag(internal) {
-                    Kind::Internal
-                } else if flag(ejectable) || flag(removable) {
-                    Kind::External
-                } else {
-                    Kind::Internal
-                };
+                let kind = mac_kind(flag(local), flag(ejectable), flag(removable));
                 let name = values
                     .objectForKey(name)
                     .and_then(|v| v.downcast::<NSString>().ok())
                     .map_or_else(|| folder_name(&root), |n| n.to_string());
-                let file_system = file_systems
-                    .iter()
-                    .find(|(point, _)| *point == root)
-                    .map(|(_, fs)| fs.clone());
+                let mount = file_systems.iter().find(|m| m.point == root);
                 Some(Volume {
                     root,
                     letter: None,
                     name,
                     kind,
-                    file_system,
+                    file_system: mount.map(|m| m.file_system.clone()),
                     offline: false,
+                    device: mount.and_then(|m| whole_disk(&m.from)),
+                    mounted: true,
                 })
             })
             .collect()
@@ -94,6 +84,29 @@ pub fn details(volume: &Volume) -> Details {
 
 pub fn space(path: &Path) -> Option<Space> {
     capacities(path).ok().flatten()
+}
+
+/// Ejects with Finder's call: it unmounts every volume on the device, then
+/// ejects it. Disk images detach, and shares unmount.
+pub fn eject(volume: &Volume) -> Result<(), String> {
+    autoreleasepool(|_| {
+        let url = NSURL::from_file_path(&volume.root).ok_or("macOS can't read its path")?;
+        NSWorkspace::sharedWorkspace()
+            .unmountAndEjectDeviceAtURL_error(&url)
+            .map_err(|e| {
+                // `fBsyErr`, which comes with no reason in words.
+                if e.code() == -47 && e.domain().to_string() == "NSOSStatusErrorDomain" {
+                    return "a program has a file open on it".to_string();
+                }
+                e.localizedFailureReason()
+                    .unwrap_or_else(|| e.localizedDescription())
+                    .to_string()
+            })
+    })
+}
+
+pub fn mount(volume: &Volume) -> Result<PathBuf, String> {
+    Ok(volume.root.clone())
 }
 
 /// The space Finder shows for `path`'s volume: free counts what macOS can
@@ -126,9 +139,17 @@ fn capacities(path: &Path) -> Result<Option<Space>, ()> {
     })
 }
 
-/// Each mounted file system's mount folder and type, read without waiting
-/// on any of them.
-fn file_systems() -> Vec<(PathBuf, String)> {
+/// A mounted file system, as `getfsstat` has it.
+struct Mounted {
+    /// Where it's mounted.
+    point: PathBuf,
+    file_system: String,
+    /// What's mounted: `/dev/disk4s1`, `//user@nas/media`.
+    from: String,
+}
+
+/// The mounted file systems, read without waiting on any of them.
+fn file_systems() -> Vec<Mounted> {
     // SAFETY: a null buffer only asks how many there are.
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     let Ok(count) = usize::try_from(count) else {
@@ -146,17 +167,19 @@ fn file_systems() -> Vec<(PathBuf, String)> {
     stats
         .iter()
         .map(|s| {
-            // SAFETY: both fields are NUL-terminated C strings.
-            let (point, fs) = unsafe {
+            // SAFETY: the fields are NUL-terminated C strings.
+            let (point, fs, from) = unsafe {
                 (
                     CStr::from_ptr(s.f_mntonname.as_ptr()),
                     CStr::from_ptr(s.f_fstypename.as_ptr()),
+                    CStr::from_ptr(s.f_mntfromname.as_ptr()),
                 )
             };
-            (
-                PathBuf::from(OsStr::from_bytes(point.to_bytes())),
-                fs.to_string_lossy().into_owned(),
-            )
+            Mounted {
+                point: PathBuf::from(OsStr::from_bytes(point.to_bytes())),
+                file_system: fs.to_string_lossy().into_owned(),
+                from: from.to_string_lossy().into_owned(),
+            }
         })
         .collect()
 }

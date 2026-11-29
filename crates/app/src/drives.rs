@@ -4,7 +4,8 @@
 //! a stick plugged in or pulled shows at once, and asks each volume's
 //! details (label, file system, space) on its own, so a share that doesn't
 //! answer holds up only its own row. Picking one takes that pane to the
-//! volume's root or opens it in a new tab.
+//! volume's root or opens it in a new tab. Ctrl+E (⌘E) ejects the device of
+//! the highlighted one.
 
 use std::{cmp::Reverse, collections::HashMap, path::PathBuf, time::Duration};
 
@@ -17,14 +18,14 @@ use gpui_kit::{
     *,
 };
 use spud_core::{
-    drives::{Details, Kind, Volume},
+    drives::{Details, Kind, Volume, ejected_with},
     format_size,
     settings::{TABS, short_path},
 };
 
 use crate::{palette, pane::Pane, settings::Store, theme as ink, workspace::Workspace};
 
-actions!(drives, [GoInNewTab]);
+actions!(drives, [GoInNewTab, Eject]);
 
 pub(crate) const CONTEXT: &str = "DrivePicker";
 /// How long an open picker waits between listings.
@@ -66,18 +67,26 @@ impl Picker {
         field.focus(window, cx);
         let focus_out = Workspace::close_on_focus_out(&field, Workspace::close_drives, window, cx);
         let listing = cx.spawn_in(window, async move |this, cx| {
+            let mut listed_once = false;
             loop {
-                let Ok(listing) = this.update(cx, |_, cx| source::list(cx)) else {
+                // Listing opens every disk on Windows, which could hold up an eject. A new
+                // picker still lists once, so it's never empty.
+                let Ok(listing) = this.update(cx, |this, cx| {
+                    (!listed_once || !this.ejecting_a_disk()).then(|| source::list(cx))
+                }) else {
                     return;
                 };
-                let volumes = listing.await;
-                let listed = this.update(cx, |this, cx| {
-                    if let Some(picker) = &mut this.drives {
-                        picker.listed(volumes, cx);
+                listed_once = true;
+                if let Some(listing) = listing {
+                    let volumes = listing.await;
+                    let listed = this.update(cx, |this, cx| {
+                        if let Some(picker) = &mut this.drives {
+                            picker.listed(volumes, cx);
+                        }
+                    });
+                    if listed.is_err() {
+                        return;
                     }
-                });
-                if listed.is_err() {
-                    return;
                 }
                 cx.background_executor().timer(RELIST).await;
             }
@@ -120,8 +129,9 @@ impl Picker {
         let listed = |root: &PathBuf| volumes.iter().any(|v| &v.root == root);
         self.details.retain(|root, _| listed(root));
         self._asking.retain(|root, _| listed(root));
-        // An offline drive isn't asked: it would only wait out the network.
-        for volume in volumes.iter().filter(|v| !v.offline) {
+        // An offline drive isn't asked, as it would only wait out the network, nor is one
+        // that isn't mounted: its root is a device, which has no space of its own.
+        for volume in volumes.iter().filter(|v| !v.offline && v.mounted) {
             if self._asking.contains_key(&volume.root) {
                 continue;
             }
@@ -143,6 +153,23 @@ impl Picker {
         cx.notify();
     }
 
+    /// Drops the volumes at `roots` from the list, as just ejected.
+    pub fn forget(&mut self, roots: &[PathBuf], cx: &mut Context<Workspace>) {
+        let volumes = self.volumes.iter().filter(|v| !roots.contains(&v.root));
+        self.listed(volumes.cloned().collect(), cx);
+    }
+
+    /// The volumes that eject with `volume`, itself first, with their details.
+    pub fn on_device(&self, volume: &Volume) -> Vec<(Volume, Option<Details>)> {
+        ejected_with(volume, &self.volumes)
+            .into_iter()
+            .map(|v| {
+                let details = self.details.get(&v.root).cloned();
+                (v, details)
+            })
+            .collect()
+    }
+
     /// The volume in `row`, or in the highlighted row with `None`, and its
     /// details if they've arrived.
     pub fn picked(&self, row: Option<usize>, cx: &App) -> Option<(Volume, Option<Details>)> {
@@ -153,9 +180,11 @@ impl Picker {
     }
 
     /// The picker, listing the volumes matching what's typed, best first,
-    /// with a line under them naming its keys.
+    /// with a line under them naming its keys; `ejecting` are the roots of
+    /// the volumes being ejected.
     pub fn render(
         &mut self,
+        ejecting: &[PathBuf],
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> impl IntoElement + use<> {
@@ -176,24 +205,27 @@ impl Picker {
             });
         }
         let items = self.shown.iter().enumerate().map(|(i, volume)| {
-            let row = row(volume, self.details.get(&volume.root));
+            let mut row = row(volume, self.details.get(&volume.root));
+            if ejecting.contains(&volume.root) {
+                row.state = "ejecting…";
+            }
             CommandItem::new()
                 .label(row.title.clone())
                 .child(move |_, _| row.element(i))
         });
-        let hint = if cfg!(target_os = "macos") {
-            ["⏎ go", "⌘⏎ new tab"]
+        let [go, new_tab, eject] = if cfg!(target_os = "macos") {
+            ["⏎ go", "⌘⏎ new tab", "⌘E eject"]
         } else {
-            ["Enter go", "Ctrl+Enter new tab"]
+            ["Enter go", "Ctrl+Enter new tab", "Ctrl+E eject"]
         };
         let hint = if Store::get(cx).switch(&TABS) {
-            hint.join(" · ")
+            [go, new_tab, eject].join(" · ")
         } else {
-            hint[0].to_string()
+            [go, eject].join(" · ")
         };
         let this = cx.entity().downgrade();
-        let (on_query, on_confirm, on_cancel, on_new_tab) =
-            (this.clone(), this.clone(), this.clone(), this);
+        let (on_query, on_confirm, on_cancel, on_new_tab, on_eject) =
+            (this.clone(), this.clone(), this.clone(), this.clone(), this);
         let origin = self.pane.focus_handle(cx);
         let placeholder = format!("Go to a drive in the {} pane", self.side);
         let theme = cx.theme();
@@ -213,6 +245,9 @@ impl Picker {
                         on_new_tab
                             .update(cx, |this, cx| this.go_to_drive(None, true, window, cx))
                             .ok();
+                    })
+                    .on_action(move |_: &Eject, _, cx| {
+                        on_eject.update(cx, |this, cx| this.eject_drive(cx)).ok();
                     })
                     .occlude()
                     .w(ink::scaled(640.))
@@ -292,7 +327,7 @@ pub(crate) struct Row {
     pub place: String,
     pub file_system: String,
     pub space: String,
-    /// `offline` or `no disc`.
+    /// `offline`, `not mounted`, `no disc` or `ejecting…`.
     pub state: &'static str,
     pub tag: &'static str,
 }
@@ -353,21 +388,46 @@ impl Row {
     }
 }
 
+/// The volumes' names for a note: `KINGSTON (E:)`, `E:` without a name,
+/// `KINGSTON` without a letter; several as `A (E:), B (F:) and C (G:)`.
+pub(crate) fn named(volumes: &[(Volume, Option<Details>)]) -> String {
+    let names: Vec<String> = volumes
+        .iter()
+        .map(|(volume, details)| {
+            let name = name_of(volume, details.as_ref());
+            match volume.letter {
+                Some(letter) if name.is_empty() => format!("{letter}:"),
+                Some(letter) => format!("{name} ({letter}:)"),
+                None if name.is_empty() => short_path(&volume.root),
+                None => name.to_string(),
+            }
+        })
+        .collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// A volume's name, or the label its details give it; empty for neither.
+fn name_of<'a>(volume: &'a Volume, details: Option<&'a Details>) -> &'a str {
+    match details {
+        _ if !volume.name.is_empty() => &volume.name,
+        Some(Details::Ready { label, .. }) => label.as_deref().unwrap_or_default(),
+        _ => "",
+    }
+}
+
 /// How the picker shows `volume`, with its `details` if they've arrived.
 pub(crate) fn row(volume: &Volume, details: Option<&Details>) -> Row {
-    let (label, file_system, space) = match details {
+    let (file_system, space) = match details {
         Some(Details::Ready {
-            label,
-            file_system,
-            space,
-        }) => (label.as_deref(), file_system.as_deref(), *space),
-        _ => (None, None, None),
+            file_system, space, ..
+        }) => (file_system.as_deref(), *space),
+        _ => (None, None),
     };
-    let named = if volume.name.is_empty() {
-        label.unwrap_or_default()
-    } else {
-        &volume.name
-    };
+    let named = name_of(volume, details);
     let title = match volume.letter {
         Some(letter) if named.is_empty() => format!("{letter}:"),
         Some(letter) => format!("{letter}: {named}"),
@@ -382,6 +442,8 @@ pub(crate) fn row(volume: &Volume, details: Option<&Details>) -> Row {
     let silent = volume.kind == Kind::Network && details == Some(&Details::Unreachable);
     let state = if volume.offline || silent {
         "offline"
+    } else if !volume.mounted {
+        "not mounted"
     } else if details == Some(&Details::NoMedia) {
         "no disc"
     } else {
@@ -407,6 +469,7 @@ pub(crate) fn row(volume: &Volume, details: Option<&Details>) -> Row {
 pub mod source {
     use gpui_kit::{App, Task};
     use spud_core::drives::{self, Details, Volume};
+    use std::path::PathBuf;
 
     /// The volumes the OS has now.
     pub fn list(cx: &App) -> Task<Vec<Volume>> {
@@ -416,12 +479,36 @@ pub mod source {
     /// The details of `volume`, however long the OS takes to give them.
     pub fn details(volume: &Volume, cx: &App) -> Task<Details> {
         let volume = volume.clone();
+        on_own_thread(move || drives::details(&volume), Details::Unreachable, cx)
+    }
+
+    /// Ejects `volume`'s device, however long the OS takes; `Err` gives the
+    /// OS's reason.
+    pub fn eject(volume: &Volume, cx: &App) -> Task<Result<(), String>> {
+        let volume = volume.clone();
+        on_own_thread(move || drives::eject(&volume), Err("it failed".into()), cx)
+    }
+
+    /// Mounts `volume`, however long the OS takes; gives where it went, or
+    /// `Err` with the OS's reason.
+    pub fn mount(volume: &Volume, cx: &App) -> Task<Result<PathBuf, String>> {
+        let volume = volume.clone();
+        on_own_thread(move || drives::mount(&volume), Err("it failed".into()), cx)
+    }
+
+    /// Runs `work` on a thread of its own; gives `lost` if that dies. What
+    /// the OS waits on, such as a hard-mounted share that's gone, never
+    /// returns, and dropping the task can't stop it, so it mustn't hold one
+    /// of GPUI's shared threads.
+    fn on_own_thread<T: Send + 'static>(
+        work: impl FnOnce() -> T + Send + 'static,
+        lost: T,
+        cx: &App,
+    ) -> Task<T> {
         let (sender, receiver) = futures::channel::oneshot::channel();
-        // Its own thread: a read of a hard-mounted share that's gone never returns, and
-        // dropping the task can't stop it, so it mustn't hold one of GPUI's shared threads.
-        std::thread::spawn(move || sender.send(drives::details(&volume)));
+        std::thread::spawn(move || sender.send(work()));
         cx.background_executor()
-            .spawn(async move { receiver.await.unwrap_or(Details::Unreachable) })
+            .spawn(async move { receiver.await.unwrap_or(lost) })
     }
 }
 
@@ -438,11 +525,19 @@ pub mod source {
         path::{Path, PathBuf},
     };
 
+    /// How an eject went.
+    type Answer = Result<(), String>;
+
     thread_local! {
         static VOLUMES: RefCell<Vec<Volume>> = RefCell::default();
         static DETAILS: RefCell<HashMap<PathBuf, Details>> = RefCell::default();
         /// Roots whose details wait for [`set_details`], with the read waiting, if any.
         static HELD: RefCell<HashMap<PathBuf, Option<oneshot::Sender<Details>>>> = RefCell::default();
+        /// The roots ejects were asked for, in order.
+        static EJECTED: RefCell<Vec<PathBuf>> = RefCell::default();
+        /// Roots whose eject waits for [`finish_eject`], with the eject waiting, if any.
+        static HELD_EJECTS: RefCell<HashMap<PathBuf, Option<oneshot::Sender<Answer>>>> = RefCell::default();
+        static MOUNTS: RefCell<HashMap<PathBuf, Result<PathBuf, String>>> = RefCell::default();
     }
 
     /// The volumes [`set_volumes`] last gave.
@@ -469,6 +564,47 @@ pub mod source {
         }))
     }
 
+    /// Records that `volume` was asked to eject, and ejects it at once; a
+    /// [`hold_eject`]ed one only once [`finish_eject`] answers.
+    pub fn eject(volume: &Volume, cx: &App) -> Task<Answer> {
+        EJECTED.with_borrow_mut(|roots| roots.push(volume.root.clone()));
+        let held = HELD_EJECTS.with_borrow(|held| held.contains_key(&volume.root));
+        if !held {
+            return Task::ready(Ok(()));
+        }
+        let (sender, receiver) = oneshot::channel();
+        HELD_EJECTS.with_borrow_mut(|held| held.insert(volume.root.clone(), Some(sender)));
+        cx.background_executor()
+            .spawn(async move { receiver.await.unwrap_or_else(|_| Err("it failed".into())) })
+    }
+
+    /// What [`set_mount`] gave `volume`, or its root.
+    pub fn mount(volume: &Volume, _: &App) -> Task<Result<PathBuf, String>> {
+        let given = MOUNTS.with_borrow(|mounts| mounts.get(&volume.root).cloned());
+        Task::ready(given.unwrap_or(Ok(volume.root.clone())))
+    }
+
+    /// Makes mounting the volume at `root` give `result`.
+    pub fn set_mount(root: &Path, result: Result<PathBuf, String>) {
+        MOUNTS.with_borrow_mut(|mounts| mounts.insert(root.to_path_buf(), result));
+    }
+
+    /// Makes ejects of the volume at `root` wait for [`finish_eject`].
+    pub fn hold_eject(root: &Path) {
+        HELD_EJECTS.with_borrow_mut(|held| held.insert(root.to_path_buf(), None));
+    }
+
+    /// Answers the eject of the volume at `root` waiting for it.
+    pub fn finish_eject(root: &Path, result: Answer) {
+        let waiting = HELD_EJECTS.with_borrow_mut(|held| held.get_mut(root).and_then(Option::take));
+        waiting.expect("an eject waiting").send(result).unwrap();
+    }
+
+    /// The roots of the volumes asked to eject so far, in order.
+    pub fn ejected() -> Vec<PathBuf> {
+        EJECTED.with_borrow(Clone::clone)
+    }
+
     /// Makes the volumes the OS has `volumes`.
     pub fn set_volumes(volumes: Vec<Volume>) {
         VOLUMES.set(volumes);
@@ -493,6 +629,7 @@ pub mod source {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     // `gpui_kit::*` brings GPUI's `test` macro into scope; plain tests need the built-in one.
     use ::core::prelude::v1::test;
     use spud_core::drives::{Kind, Space};
@@ -505,6 +642,8 @@ mod tests {
             kind,
             file_system: None,
             offline: false,
+            device: None,
+            mounted: true,
         }
     }
 
@@ -553,12 +692,46 @@ mod tests {
     }
 
     #[test]
+    fn drives_are_named_by_name_and_letter() {
+        let stick = volume(r"E:\", Some('E'), "", Kind::External);
+        let labelled = Some(ready(Some("KINGSTON"), "exFAT", None));
+        let plain = volume(r"F:\", Some('F'), "", Kind::External);
+        let mac = volume("/Volumes/KINGSTON", None, "KINGSTON", Kind::External);
+        let share = volume(r"Z:\", Some('Z'), "nas/backup", Kind::Network);
+        let linux = volume("/mnt/data", None, "", Kind::External);
+        assert_eq!(named(&[(stick.clone(), labelled.clone())]), "KINGSTON (E:)");
+        assert_eq!(named(&[(plain.clone(), None)]), "F:");
+        assert_eq!(named(&[(mac.clone(), None)]), "KINGSTON");
+        assert_eq!(named(&[(share.clone(), None)]), "nas/backup (Z:)");
+        assert_eq!(named(&[(linux, None)]), short_path(Path::new("/mnt/data")));
+        assert_eq!(
+            named(&[(stick.clone(), labelled.clone()), (plain.clone(), None)]),
+            "KINGSTON (E:) and F:"
+        );
+        assert_eq!(
+            named(&[(stick, labelled), (plain, None), (mac, None)]),
+            "KINGSTON (E:), F: and KINGSTON"
+        );
+    }
+
+    #[test]
     fn typing_finds_a_drive_by_its_folder_too() {
         let disk = volume("/", None, "/", Kind::Internal);
         let nas = volume("/mnt/media", None, "nas", Kind::Network);
         assert_eq!(
             ranked(&[disk, nas.clone()], &HashMap::new(), "media"),
             [nas]
+        );
+    }
+
+    #[test]
+    fn a_drive_that_isnt_mounted_says_so() {
+        let mut stick = volume("/dev/sdb1", None, "KINGSTON", Kind::External);
+        stick.file_system = Some("exfat".into());
+        stick.mounted = false;
+        assert_eq!(
+            row(&stick, None).label(),
+            "KINGSTON /dev/sdb1 exfat not mounted ext"
         );
     }
 

@@ -50,6 +50,14 @@ pub struct Volume {
     pub file_system: Option<String>,
     /// Whether it's a remembered Windows mapped drive that isn't connected.
     pub offline: bool,
+    /// The physical device it's on, as its OS names it: `disk 2` or `cdrom 0`
+    /// (Windows), `disk4` (macOS), `sdb` (Linux). Volumes with one device eject
+    /// together. `None` for a network volume, or where it can't be told; such a
+    /// volume ejects alone.
+    pub device: Option<String>,
+    /// False for a Linux filesystem that isn't mounted: its `root` is then its
+    /// block device, such as `/dev/sdb1`.
+    pub mounted: bool,
 }
 
 /// Free and total bytes on a volume.
@@ -75,9 +83,26 @@ pub enum Details {
 }
 
 /// Puts `volumes` in the picker's order: by drive letter on Windows; elsewhere
-/// `/` first, then by name, ignoring case.
+/// `/` first, then by name, ignoring case. Those that aren't mounted come
+/// after all the others.
 pub fn sort(volumes: &mut [Volume]) {
-    volumes.sort_by_cached_key(|v| (v.letter, v.root != Path::new("/"), v.name.to_lowercase()));
+    volumes.sort_by_cached_key(|v| {
+        (
+            !v.mounted,
+            v.letter,
+            v.root != Path::new("/"),
+            v.name.to_lowercase(),
+        )
+    });
+}
+
+/// `volume` first, then the others of `volumes` on its device, in their order;
+/// `volume` alone when its device isn't known.
+pub fn ejected_with(volume: &Volume, volumes: &[Volume]) -> Vec<Volume> {
+    let others = volumes
+        .iter()
+        .filter(|v| v.device.is_some() && v.device == volume.device && v.root != volume.root);
+    std::iter::once(volume).chain(others).cloned().collect()
 }
 
 /// A mount from `/proc/self/mountinfo`.
@@ -144,6 +169,139 @@ fn below(path: &Path, dir: &Path) -> bool {
     path != dir && path.starts_with(dir)
 }
 
+/// A block device as `/sys/class/block` and udev know it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Block {
+    /// `sdb1`.
+    pub name: String,
+    /// Its `major:minor`.
+    pub device: (u32, u32),
+    /// Where it resolves to under `/sys`.
+    pub sys_path: String,
+    /// Whether it's a partition of the disk above it.
+    pub partition: bool,
+    /// Whether its disk says it's removable.
+    pub removable: bool,
+    /// Its entry in udev's database.
+    pub udev: String,
+}
+
+/// The filesystems on `blocks` a person can mount: those on a removable or
+/// hot-plugged disk that aren't in `mountinfo` and that udisks doesn't hide,
+/// in the blocks' order. Their roots are their `/dev` paths.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn unmounted(blocks: &[Block], mountinfo: &str) -> Vec<Volume> {
+    let mounts: Vec<Mount> = mountinfo.lines().filter_map(parse_mount).collect();
+    blocks
+        .iter()
+        .filter(|b| udev_property(&b.udev, "ID_FS_USAGE") == Some("filesystem"))
+        .filter(|b| udev_property(&b.udev, "UDISKS_IGNORE") != Some("1"))
+        // An installer stick's whole disk reads as a filesystem too, beside its partitions.
+        .filter(|b| {
+            !(blocks.iter().filter(|p| p.partition))
+                .any(|p| disk_name(&p.sys_path, true).as_ref() == Some(&b.name))
+        })
+        .filter_map(|b| {
+            let root = format!("/dev/{}", b.name);
+            if mounts
+                .iter()
+                .any(|m| m.source == root || m.device == b.device)
+            {
+                return None;
+            }
+            let file_system = udev_property(&b.udev, "ID_FS_TYPE").unwrap_or_default();
+            let mount = Mount {
+                root: PathBuf::new(),
+                source: root.clone(),
+                file_system: file_system.to_string(),
+                device: b.device,
+            };
+            let kind = linux_kind(&mount, &b.sys_path, b.removable);
+            matches!(kind, Kind::External | Kind::Disc).then(|| Volume {
+                name: udev_property(&b.udev, "ID_FS_LABEL_ENC")
+                    .map_or_else(|| b.name.clone(), unhex),
+                root: root.into(),
+                letter: None,
+                kind,
+                file_system: Some(file_system.to_string()),
+                offline: false,
+                device: disk_name(&b.sys_path, b.partition),
+                mounted: false,
+            })
+        })
+        .collect()
+}
+
+/// The value of a property in a udev database entry.
+fn udev_property<'a>(udev: &'a str, key: &str) -> Option<&'a str> {
+    udev.lines()
+        .find_map(|l| l.strip_prefix("E:")?.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// Where `mountinfo` has the block device `source` mounted, its first mount.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn mounted_at(mountinfo: &str, source: &str) -> Option<PathBuf> {
+    mountinfo
+        .lines()
+        .filter_map(parse_mount)
+        .find(|m| m.source == source)
+        .map(|m| m.root)
+}
+
+/// The disk a Linux block device sits on, from its `/sys` path: the parent's
+/// name for a `partition`, its own otherwise.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn disk_name(sys_path: &str, partition: bool) -> Option<String> {
+    let mut names = sys_path.rsplit('/');
+    let name = names.next()?;
+    let disk = if partition { names.next()? } else { name };
+    (!disk.is_empty()).then(|| disk.to_string())
+}
+
+/// The whole disk a macOS mount comes from: `/dev/disk4s1` gives `disk4`.
+/// `None` for a share.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn whole_disk(mounted_from: &str) -> Option<String> {
+    let digits = mounted_from.strip_prefix("/dev/disk")?;
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    Some(format!("disk{}", &digits[..end]))
+}
+
+/// A command-line tool's failure in a few words: the last part, after a
+/// ": ", of its first non-empty line of `output`, without a final ".";
+/// `it failed` when it says nothing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn os_reason(output: &str) -> String {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .and_then(|l| l.rsplit(": ").next())
+        .map(|r| r.trim_end_matches('.'))
+        .filter(|r| !r.is_empty())
+        .unwrap_or("it failed")
+        .to_string()
+}
+
+/// Why Windows refused to eject a device: the `PNP_VETO_TYPE` `kind`, and
+/// the `name` of what vetoed it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn veto_reason(kind: i32, name: &str) -> String {
+    match kind {
+        3 => format!(
+            "{} is using it",
+            name.rsplit(['\\', '/']).next().unwrap_or(name)
+        ),
+        4 => format!("the {name} service is using it"),
+        5 => "a program has a file open on it".into(),
+        6 => "something is still using it".into(),
+        12 => "it needs administrator rights".into(),
+        _ => format!("Windows refused (veto {kind})"),
+    }
+}
+
 /// One mountinfo line: `id parent major:minor root point options [optional…] - fs source super`.
 fn parse_mount(line: &str) -> Option<Mount> {
     let (before, after) = line.split_once(" - ")?;
@@ -178,6 +336,18 @@ pub(crate) fn linux_kind(mount: &Mount, sys_path: &str, removable: bool) -> Kind
     } else if source.starts_with("/dev/sr") {
         Kind::Disc
     } else if sys_path.contains("/usb") || source.starts_with("/dev/mmcblk") || removable {
+        Kind::External
+    } else {
+        Kind::Internal
+    }
+}
+
+/// The kind of a macOS volume, from its resource values.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn mac_kind(local: bool, ejectable: bool, removable: bool) -> Kind {
+    if !local {
+        Kind::Network
+    } else if ejectable || removable {
         Kind::External
     } else {
         Kind::Internal
@@ -279,6 +449,19 @@ pub fn list() -> Vec<Volume> {
 /// belongs off the UI thread, one volume per task.
 pub fn details(volume: &Volume) -> Details {
     os::details(volume)
+}
+
+/// Ejects the device `volume` is on, with every volume on it; a network
+/// volume is disconnected or unmounted alone. Blocks until the OS answers.
+/// `Err` gives the OS's reason in words.
+pub fn eject(volume: &Volume) -> Result<(), String> {
+    os::eject(volume)
+}
+
+/// Mounts a volume that isn't mounted and gives where it went; one that is
+/// mounted gives its root. Blocks until the OS answers.
+pub fn mount(volume: &Volume) -> Result<PathBuf, String> {
+    os::mount(volume)
 }
 
 /// Free and total space of the volume `path` is on, as the OS's file manager
@@ -437,6 +620,14 @@ mod tests {
     }
 
     #[test]
+    fn mac_kinds() {
+        assert_eq!(mac_kind(false, true, false), Kind::Network);
+        assert_eq!(mac_kind(true, true, false), Kind::External, "a USB disk");
+        assert_eq!(mac_kind(true, false, true), Kind::External, "an SD card");
+        assert_eq!(mac_kind(true, false, false), Kind::Internal);
+    }
+
+    #[test]
     fn a_gvfs_share_reads_as_server_slash_share() {
         assert_eq!(gvfs_name("smb-share:server=nas,share=media"), "nas/media");
         assert_eq!(gvfs_name("sftp:host=box.local,user=u"), "box.local");
@@ -465,6 +656,8 @@ mod tests {
             kind: Kind::Internal,
             file_system: None,
             offline: false,
+            device: None,
+            mounted: true,
         }
     }
 
@@ -506,8 +699,9 @@ mod tests {
     #[test]
     fn the_boot_volume_is_listed() {
         let boot = boot_volume();
-        assert!(!boot.offline);
+        assert!(!boot.offline && boot.mounted);
         assert_eq!(boot.kind, Kind::Internal);
+        assert!(boot.device.is_some());
     }
 
     #[test]
@@ -548,5 +742,340 @@ mod tests {
             assert!(!root.starts_with("/System/Volumes"), "{root:?}");
             let _ = root;
         }
+    }
+
+    #[test]
+    fn drives_that_arent_mounted_sort_last() {
+        let mut volumes = [
+            Volume {
+                mounted: false,
+                ..volume("/dev/sdb1", None, "A")
+            },
+            volume("/media/u/Z", None, "Z"),
+            volume("/", None, "/"),
+        ];
+        sort(&mut volumes);
+        assert_eq!(names(&volumes), ["/", "Z", "A"]);
+    }
+
+    #[test]
+    fn drives_on_one_device_eject_together() {
+        let on = |name: &str, device: Option<&str>| Volume {
+            device: device.map(str::to_string),
+            ..volume(&format!("/Volumes/{name}"), None, name)
+        };
+        let volumes = [
+            on("a", Some("disk4")),
+            on("b", Some("disk4")),
+            on("c", Some("disk5")),
+            on("n", None),
+            on("m", None),
+        ];
+        let together = |ix: usize| ejected_with(&volumes[ix], &volumes);
+        assert_eq!(names(&together(0)), ["a", "b"]);
+        assert_eq!(names(&together(1)), ["b", "a"]);
+        assert_eq!(names(&together(3)), ["n"]);
+    }
+
+    #[test]
+    fn a_mac_volumes_device_is_its_whole_disk() {
+        let disk = |from: &str| whole_disk(from);
+        assert_eq!(disk("/dev/disk4s1").as_deref(), Some("disk4"));
+        assert_eq!(disk("/dev/disk12").as_deref(), Some("disk12"));
+        assert_eq!(disk("/dev/disk3s1s1").as_deref(), Some("disk3"));
+        assert_eq!(disk("//u@nas/media"), None);
+        assert_eq!(disk("map auto_home"), None);
+    }
+
+    #[test]
+    fn a_linux_devices_disk_is_the_whole_one() {
+        let usb = "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/host0/block/sdb";
+        let disk = |path: &str, partition: bool| disk_name(path, partition);
+        assert_eq!(
+            disk(&format!("{usb}/sdb1"), true).as_deref(),
+            Some("sdb"),
+            "a partition"
+        );
+        assert_eq!(disk(usb, false).as_deref(), Some("sdb"), "a whole disk");
+        assert_eq!(
+            disk("/sys/devices/mmc0:0001/block/mmcblk0/mmcblk0p1", true).as_deref(),
+            Some("mmcblk0")
+        );
+        assert_eq!(
+            disk("/sys/devices/pci/nvme/nvme0/nvme0n1/nvme0n1p2", true).as_deref(),
+            Some("nvme0n1"),
+            "NVMe has no /block/"
+        );
+        assert_eq!(
+            disk("/sys/devices/pci/nvme/nvme0/nvme0n1", false).as_deref(),
+            Some("nvme0n1")
+        );
+        assert_eq!(disk("", false), None);
+    }
+
+    fn block(name: &str, device: (u32, u32), sys_path: &str, udev: &str) -> Block {
+        Block {
+            name: name.into(),
+            device,
+            sys_path: sys_path.into(),
+            partition: name.ends_with(|c: char| c.is_ascii_digit()) && !name.starts_with("sr"),
+            removable: false,
+            udev: udev.into(),
+        }
+    }
+
+    #[test]
+    fn filesystems_on_removable_disks_that_arent_mounted_are_listed() {
+        let usb = |path: &str| format!("/sys/devices/pci0000:00/usb1/1-1/host0/block/{path}");
+        let fs = |kind: &str, label: &str| {
+            format!("E:ID_FS_USAGE=filesystem\nE:ID_FS_TYPE={kind}\n{label}E:DEVLINKS=/dev/x\n")
+        };
+        let blocks = [
+            block(
+                "sdb1",
+                (8, 17),
+                &usb("sdb/sdb1"),
+                &fs("exfat", "E:ID_FS_LABEL_ENC=MY\\x20STICK\n"),
+            ),
+            block("sdb2", (8, 18), &usb("sdb/sdb2"), &fs("ext4", "")),
+            // An installer stick: the whole disk reads as a filesystem beside its partitions.
+            block(
+                "sdb",
+                (8, 16),
+                &usb("sdb"),
+                &(fs("iso9660", "") + "E:ID_PART_TABLE_TYPE=dos\n"),
+            ),
+            block(
+                "sdc1",
+                (8, 33),
+                &usb("sdc/sdc1"),
+                "E:ID_FS_USAGE=other\nE:ID_FS_TYPE=swap\n",
+            ),
+            block(
+                "sdc2",
+                (8, 34),
+                &usb("sdc/sdc2"),
+                "E:ID_FS_USAGE=crypto\nE:ID_FS_TYPE=crypto_LUKS\n",
+            ),
+            block(
+                "mmcblk0p1",
+                (179, 1),
+                "/sys/devices/platform/mmc0:0001/block/mmcblk0/mmcblk0p1",
+                &fs("vfat", ""),
+            ),
+            block(
+                "nvme0n1p3",
+                (259, 3),
+                "/sys/devices/pci0000:00/nvme/nvme0/nvme0n1/nvme0n1p3",
+                &fs("ntfs", ""),
+            ),
+            block(
+                "sdd1",
+                (8, 49),
+                &usb("sdd/sdd1"),
+                &(fs("vfat", "") + "E:UDISKS_IGNORE=1\n"),
+            ),
+            Block {
+                removable: true,
+                ..block(
+                    "sr0",
+                    (11, 0),
+                    "/sys/devices/pci0000:00/ata2/host1/target1:0:0/1:0:0:0/block/sr0",
+                    &fs("iso9660", ""),
+                )
+            },
+            block("sde1", (8, 65), &usb("sde/sde1"), &fs("btrfs", "")),
+        ];
+        let mountinfo = [
+            line(
+                "8:18",
+                "/",
+                "/run/media/u/DATA",
+                "ext4",
+                "/dev/disk/by-uuid/1234",
+            ),
+            line("0:45", "/", "/run/media/u/BTRFS", "btrfs", "/dev/sde1"),
+        ]
+        .concat();
+        let listed = |root: &str, name: &str, fs: &str, kind: Kind, device: &str| Volume {
+            kind,
+            file_system: Some(fs.into()),
+            device: Some(device.into()),
+            mounted: false,
+            ..volume(root, None, name)
+        };
+        assert_eq!(
+            unmounted(&blocks, &mountinfo),
+            [
+                listed("/dev/sdb1", "MY STICK", "exfat", Kind::External, "sdb"),
+                listed(
+                    "/dev/mmcblk0p1",
+                    "mmcblk0p1",
+                    "vfat",
+                    Kind::External,
+                    "mmcblk0"
+                ),
+                listed("/dev/sr0", "sr0", "iso9660", Kind::Disc, "sr0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mounted_device_is_found_where_it_mounted() {
+        let mountinfo = [
+            line(
+                "8:17",
+                "/",
+                r"/run/media/u/MY\040STICK",
+                "exfat",
+                "/dev/sdb1",
+            ),
+            line("8:17", "/", "/srv/bind", "exfat", "/dev/sdb1"),
+        ]
+        .concat();
+        assert_eq!(
+            mounted_at(&mountinfo, "/dev/sdb1"),
+            Some("/run/media/u/MY STICK".into())
+        );
+        assert_eq!(mounted_at(&mountinfo, "/dev/sdc1"), None);
+    }
+
+    #[test]
+    fn tool_errors_read_as_their_reason() {
+        let mount = "Error mounting /dev/sdb1: GDBus.Error:org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain: Not authorized to perform operation\n";
+        assert_eq!(os_reason(mount), "Not authorized to perform operation");
+        assert_eq!(
+            os_reason("\numount: /mnt/nas: must be superuser to unmount.\n"),
+            "must be superuser to unmount"
+        );
+        assert_eq!(
+            os_reason("umount: /mnt/nas: target is busy."),
+            "target is busy"
+        );
+        assert_eq!(os_reason(""), "it failed");
+        assert_eq!(os_reason(" \n"), "it failed");
+    }
+
+    #[test]
+    fn windows_vetoes_read_as_their_reason() {
+        let excel = r"C:\Program Files\Office\EXCEL.EXE";
+        assert_eq!(veto_reason(3, excel), "EXCEL.EXE is using it");
+        assert_eq!(veto_reason(4, "WSearch"), "the WSearch service is using it");
+        assert_eq!(veto_reason(5, ""), "a program has a file open on it");
+        assert_eq!(veto_reason(6, "x"), "something is still using it");
+        assert_eq!(veto_reason(12, ""), "it needs administrator rights");
+        assert_eq!(veto_reason(9, ""), "Windows refused (veto 9)");
+    }
+
+    /// A disk image attached to the Mac for a test. Dropping it detaches it by
+    /// force, with every volume on it, and deletes it.
+    #[cfg(target_os = "macos")]
+    struct DiskImage {
+        dir: PathBuf,
+        disk: String,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl DiskImage {
+        /// An APFS image with one volume called `name`.
+        fn attach(name: &str) -> DiskImage {
+            let dir = std::env::temp_dir().join(format!("spud-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            // An APFS container takes another volume only past a gigabyte.
+            let dmg = dir.join("image.sparseimage");
+            run(
+                "hdiutil",
+                &[
+                    "create",
+                    "-size",
+                    "2g",
+                    "-type",
+                    "SPARSE",
+                    "-fs",
+                    "APFS",
+                    "-volname",
+                    name,
+                    &dmg.to_string_lossy(),
+                ],
+            );
+            let attached = run("hdiutil", &["attach", &dmg.to_string_lossy()]);
+            // The first line names the image's own disk, then its partitions follow.
+            let disk = attached.split_whitespace().next().unwrap().to_string();
+            DiskImage { dir, disk }
+        }
+
+        /// The volume called `name`, once it's listed.
+        fn volume(&self, name: &str) -> Volume {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(volume) = list().into_iter().find(|v| v.name == name) {
+                    return volume;
+                }
+                assert!(std::time::Instant::now() < deadline, "{name} isn't listed");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for DiskImage {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", "-force", &self.disk])
+                .output();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A command's standard output; the test fails when it fails.
+    #[cfg(target_os = "macos")]
+    fn run(command: &str, args: &[&str]) -> String {
+        let output = std::process::Command::new(command)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command} {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "attaches a disk image"]
+    fn a_disk_image_ejects_with_every_volume_on_it() {
+        let image = DiskImage::attach("SpudEjectOne");
+        let one = image.volume("SpudEjectOne");
+        let container = one.device.clone().expect("a device");
+        run(
+            "diskutil",
+            &["apfs", "addVolume", &container, "APFS", "SpudEjectTwo"],
+        );
+        let two = image.volume("SpudEjectTwo");
+        assert_eq!(one.device, two.device);
+        let together = ejected_with(&one, &list());
+        assert_eq!(names(&together), ["SpudEjectOne", "SpudEjectTwo"]);
+        eject(&one).unwrap();
+        let listed = list();
+        for name in ["SpudEjectOne", "SpudEjectTwo"] {
+            assert!(!names(&listed).contains(&name), "{name} is still listed");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "attaches a disk image"]
+    fn ejecting_a_busy_disk_image_says_why() {
+        let image = DiskImage::attach("SpudEjectBusy");
+        let volume = image.volume("SpudEjectBusy");
+        let file = std::fs::File::create(volume.root.join("held.txt")).unwrap();
+        assert_eq!(
+            eject(&volume),
+            Err("a program has a file open on it".to_string())
+        );
+        assert!(list().iter().any(|v| v.name == "SpudEjectBusy"));
+        drop(file);
     }
 }

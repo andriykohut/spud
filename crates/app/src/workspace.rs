@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 
 use spud_core::{
+    drives::{Details, Kind, Volume},
     settings::TABS,
     state::{Place, Start, State},
     transfer::Transfer,
@@ -27,7 +28,7 @@ use crate::{
     finder::{self, Finder},
     jobs::{self, JobDone, Jobs, ToggleJobs},
     palette::{self, Palette},
-    pane::{self, Changed, Pane},
+    pane::{self, Changed, Moved, Pane},
     settings::Store,
     settings_screen::{Closed, OpenSettings, OpenSettingsFile, SettingsScreen, ShowKeys},
     viewer::{CloseViewer, Viewer},
@@ -88,6 +89,7 @@ pub fn bind_keys(cx: &mut App) {
             drives::GoInNewTab,
             Some(drives::CONTEXT),
         ),
+        KeyBinding::new(secondary!("e"), drives::Eject, Some(drives::CONTEXT)),
         KeyBinding::new(
             secondary!("enter"),
             finder::ShowInPane,
@@ -114,12 +116,29 @@ struct Put {
     cut: bool,
 }
 
+/// An eject under way.
+struct Ejecting {
+    /// The roots of the device's volumes, and their names for the note.
+    roots: Vec<PathBuf>,
+    names: String,
+    /// Whether it's a disk, not a share.
+    disk: bool,
+    /// Where each pane's tabs were before they moved off the device.
+    moved: [Vec<Moved>; 2],
+    /// The pane its note goes to.
+    pane: Entity<Pane>,
+    _task: Task<()>,
+}
+
 pub struct Workspace {
     pub panes: [Entity<Pane>; 2],
     jobs: Entity<Jobs>,
     pub palette: Option<Palette>,
     pub picker: Option<Picker>,
     pub drives: Option<drives::Picker>,
+    ejects: Vec<Ejecting>,
+    /// Mounts the picked drive, then goes to it.
+    _mounting: Task<()>,
     pub finder: Option<Finder>,
     /// Names of the commands run from the palette, most recent first.
     recent: Vec<&'static str>,
@@ -203,6 +222,8 @@ impl Workspace {
             palette: None,
             picker: None,
             drives: None,
+            ejects: Vec::new(),
+            _mounting: Task::ready(()),
             finder: None,
             recent: Vec::new(),
             put: None,
@@ -586,7 +607,9 @@ impl Workspace {
 
     /// Closes the drive picker and takes its pane to the drive in `row`, or
     /// in the highlighted row with `None`; with `new_tab`, in a new tab. A
-    /// drive with no disc in it only gets a note.
+    /// drive that isn't mounted is mounted first. A drive with no disc in it,
+    /// or one that won't mount, only gets a note; one being ejected does
+    /// nothing.
     pub fn go_to_drive(
         &mut self,
         row: Option<usize>,
@@ -597,12 +620,29 @@ impl Workspace {
         let Some((volume, details)) = self.drives.as_ref().and_then(|p| p.picked(row, cx)) else {
             return;
         };
+        if self.ejecting().contains(&volume.root) {
+            return;
+        }
         let Some(picker) = self.drives.take() else {
             return;
         };
         picker.pane.focus_handle(cx).focus(window, cx);
+        if !volume.mounted {
+            let names = drives::named(&[(volume.clone(), details)]);
+            let mounting = drives::source::mount(&volume, cx);
+            let pane = picker.pane;
+            self._mounting = cx.spawn(async move |_, cx| {
+                let mounted = mounting.await;
+                pane.update(cx, |pane, cx| match mounted {
+                    Ok(root) => pane.go_to_place(root, new_tab, cx),
+                    Err(reason) => pane.set_note(format!("Couldn't mount {names}: {reason}"), cx),
+                });
+            });
+            cx.notify();
+            return;
+        }
         picker.pane.update(cx, |pane, cx| {
-            if details == Some(spud_core::drives::Details::NoMedia) {
+            if details == Some(Details::NoMedia) {
                 let title = drives::row(&volume, details.as_ref()).title;
                 pane.set_note(format!("No disc in {title}"), cx);
             } else {
@@ -610,6 +650,110 @@ impl Workspace {
             }
         });
         cx.notify();
+    }
+
+    /// Ejects the highlighted drive's whole device, unless a job is using it.
+    /// Every tab showing a folder on it goes home first, and goes back if the
+    /// OS refuses. An internal drive, or the one the home folder is on, isn't
+    /// ejected.
+    pub fn eject_drive(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = &self.drives else {
+            return;
+        };
+        let Some((volume, details)) = picker.picked(None, cx) else {
+            return;
+        };
+        if self.ejecting().contains(&volume.root) {
+            return;
+        }
+        let pane = picker.pane.clone();
+        let group: Vec<(Volume, Option<Details>)> = picker.on_device(&volume);
+        let roots: Vec<PathBuf> = group.iter().map(|(v, _)| v.root.clone()).collect();
+        let holds_home = std::env::home_dir()
+            .is_some_and(|home| roots.iter().any(|root| home.starts_with(root)));
+        let refusal = if volume.kind == Kind::Internal || holds_home {
+            Some("can't be ejected")
+        } else if volume.offline {
+            Some("isn't connected")
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            let note = format!("{} {why}", drives::named(&[(volume, details)]));
+            pane.update(cx, |pane, cx| pane.set_note(note, cx));
+            return;
+        }
+        let names = drives::named(&group);
+        let jobs = self.jobs.read(cx).using(&roots);
+        if jobs > 0 {
+            let are = if group.len() == 1 { "is" } else { "are" };
+            let by = if jobs == 1 {
+                "1 job".into()
+            } else {
+                format!("{jobs} jobs")
+            };
+            let key = crate::keys::shown(&ToggleJobs, cx)
+                .map_or_else(String::new, |key| format!(" ({key})"));
+            let note = format!("{names} {are} in use by {by}{key}");
+            pane.update(cx, |pane, cx| pane.set_note(note, cx));
+            return;
+        }
+        let moved =
+            (self.panes.clone()).map(|pane| pane.update(cx, |pane, cx| pane.move_off(&roots, cx)));
+        let ejected = drives::source::eject(&volume, cx);
+        let task = cx.spawn({
+            let roots = roots.clone();
+            async move |this, cx| {
+                let result = ejected.await;
+                this.update(cx, |this, cx| this.ejected(&roots, result, cx))
+                    .ok();
+            }
+        });
+        self.ejects.push(Ejecting {
+            roots,
+            names,
+            disk: volume.kind != Kind::Network,
+            moved,
+            pane,
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    /// Takes in how the eject of the device with the volumes at `roots` went:
+    /// drops them from the picker and says so, or puts the tabs back and says
+    /// why not.
+    fn ejected(&mut self, roots: &[PathBuf], result: Result<(), String>, cx: &mut Context<Self>) {
+        let Some(ix) = self.ejects.iter().position(|e| e.roots == roots) else {
+            return;
+        };
+        let eject = self.ejects.swap_remove(ix);
+        let note = match result {
+            Ok(()) => {
+                if let Some(picker) = &mut self.drives {
+                    picker.forget(roots, cx);
+                }
+                format!("Ejected {}", eject.names)
+            }
+            Err(reason) => {
+                for (pane, moved) in self.panes.clone().into_iter().zip(eject.moved) {
+                    pane.update(cx, |pane, cx| pane.move_back(moved, cx));
+                }
+                format!("Couldn't eject {}: {reason}", eject.names)
+            }
+        };
+        eject.pane.update(cx, |pane, cx| pane.set_note(note, cx));
+        cx.notify();
+    }
+
+    /// The roots of every volume an eject is under way for.
+    pub fn ejecting(&self) -> Vec<PathBuf> {
+        self.ejects.iter().flat_map(|e| e.roots.clone()).collect()
+    }
+
+    /// Whether an eject of a disk is under way, not only of shares.
+    pub fn ejecting_a_disk(&self) -> bool {
+        self.ejects.iter().any(|e| e.disk)
     }
 
     /// Closes the drive picker, leaving focus where it is.
@@ -762,7 +906,8 @@ impl Render for Workspace {
             .as_mut()
             .map(|palette| palette.render(recent, window, cx));
         let picker = self.picker.as_mut().map(|picker| picker.render(cx));
-        let drives = self.drives.as_mut().map(|drives| drives.render(window, cx));
+        let ejecting = self.ejecting();
+        let drives = (self.drives.as_mut()).map(|drives| drives.render(&ejecting, window, cx));
         let finder = self.finder.as_mut().map(|finder| finder.render(cx));
         // Linux keeps the system frame where it couldn't get client decorations
         // (X11 without a compositor, or a compositor that insists on its own).

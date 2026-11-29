@@ -1,32 +1,56 @@
 //! Drive letters as Explorer shows them, with mapped drives that are
 //! remembered but not connected.
 
-use std::{ffi::c_void, path::Path};
-
-use windows_sys::Win32::{
-    Foundation::{
-        CloseHandle, ERROR_CONNECTION_UNAVAIL, ERROR_NOT_READY, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, NO_ERROR,
-    },
-    NetworkManagement::WNet::{
-        NETRESOURCEW, RESOURCE_REMEMBERED, RESOURCETYPE_DISK, WNetCloseEnum, WNetEnumResourceW,
-        WNetGetConnectionW, WNetOpenEnumW,
-    },
-    Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW,
-        GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
-    },
-    System::{
-        Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode},
-        IO::DeviceIoControl,
-        Ioctl::{
-            IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
-            STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
-        },
-    },
+use std::{
+    ffi::c_void,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
-use super::{Details, Kind, Space, Volume, share_name, windows_kind};
+use windows_sys::{
+    Win32::{
+        Devices::{
+            DeviceAndDriverInstallation::{
+                CM_DEVCAP_REMOVABLE, CM_DRP_CAPABILITIES, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+                CM_Get_DevNode_Registry_PropertyW, CM_Get_Device_Interface_List_SizeW,
+                CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_PropertyW, CM_Get_Parent,
+                CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CM_Request_Device_EjectW,
+                CR_REMOVE_VETOED, CR_SUCCESS, PNP_VETO_TYPE,
+            },
+            Properties::DEVPKEY_Device_InstanceId,
+        },
+        Foundation::{
+            CloseHandle, ERROR_CONNECTION_UNAVAIL, ERROR_NO_MEDIA_IN_DRIVE, ERROR_NOT_READY, FALSE,
+            GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
+        },
+        NetworkManagement::WNet::{
+            NETRESOURCEW, RESOURCE_REMEMBERED, RESOURCETYPE_DISK, WNetCancelConnection2W,
+            WNetCloseEnum, WNetEnumResourceW, WNetGetConnectionW, WNetOpenEnumW,
+        },
+        Storage::FileSystem::{
+            CreateFileW, FILE_DEVICE_CD_ROM, FILE_DEVICE_DVD, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+            OPEN_EXISTING,
+        },
+        System::{
+            Diagnostics::Debug::{
+                SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode,
+            },
+            IO::DeviceIoControl,
+            Ioctl::{
+                FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, GUID_DEVINTERFACE_DISK,
+                IOCTL_STORAGE_EJECT_MEDIA, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                IOCTL_STORAGE_MEDIA_REMOVAL, IOCTL_STORAGE_QUERY_PROPERTY, PREVENT_MEDIA_REMOVAL,
+                PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
+                STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+            },
+        },
+    },
+    core::GUID,
+};
+
+use super::{Details, Kind, Space, Volume, share_name, veto_reason, windows_kind};
 
 /// `GetDriveTypeW`'s answers that matter here.
 const DRIVE_NO_ROOT_DIR: u32 = 1;
@@ -52,9 +76,11 @@ pub fn list() -> Vec<Volume> {
                 Some((remote, connected)) => (share_name(&remote), !connected),
                 None => (String::new(), false),
             };
-            let bus = (drive_type != DRIVE_REMOTE)
-                .then(|| bus_type(letter))
-                .flatten();
+            let (bus, device) = if drive_type == DRIVE_REMOTE {
+                (None, None)
+            } else {
+                storage(letter)
+            };
             Some(Volume {
                 root: root.into(),
                 letter: Some(letter),
@@ -62,6 +88,8 @@ pub fn list() -> Vec<Volume> {
                 kind: windows_kind(drive_type, bus),
                 file_system: None,
                 offline,
+                device,
+                mounted: true,
             })
         })
         .collect();
@@ -74,6 +102,8 @@ pub fn list() -> Vec<Volume> {
                 kind: Kind::Network,
                 file_system: None,
                 offline: true,
+                device: None,
+                mounted: true,
             });
         }
     }
@@ -170,54 +200,328 @@ fn connection(letter: char) -> Option<(String, bool)> {
     Some((text(&remote)?, connected))
 }
 
-/// The storage bus of the drive at `letter` (`STORAGE_BUS_TYPE`), asked of
-/// the device opened with no access, which doesn't touch its media.
-fn bus_type(letter: char) -> Option<u32> {
-    let device = wide(&format!(r"\\.\{letter}:"));
-    // SAFETY: `device` is NUL-terminated; the handle is closed below.
-    let handle: HANDLE = unsafe {
-        CreateFileW(
-            device.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+/// The storage bus of the drive at `letter` (`STORAGE_BUS_TYPE`) and the
+/// device it's on: `cdrom 0` or `disk 2`. Both are asked of the device opened
+/// with no access, which doesn't touch its media.
+fn storage(letter: char) -> (Option<u32>, Option<String>) {
+    let Ok(drive) = Handle::open(&volume_path(letter), 0) else {
+        return (None, None);
+    };
+    let device = drive.device_number().map(|(disc, number)| {
+        let kind = if disc { "cdrom" } else { "disk" };
+        format!("{kind} {number}")
+    });
+    (drive.bus_type(), device)
+}
+
+/// The drive letter's volume as a device path: `\\.\E:`.
+fn volume_path(letter: char) -> Vec<u16> {
+    wide(&format!(r"\\.\{letter}:"))
+}
+
+/// Ejects the device behind `volume`'s drive letter, or disconnects the
+/// mapped drive there.
+pub fn eject(volume: &Volume) -> Result<(), String> {
+    let Some(letter) = volume.letter else {
+        return Err("it has no drive letter".into());
+    };
+    quietly(|| match volume.kind {
+        Kind::Network => disconnect(letter),
+        // A USB disc drive is removable itself, but it's the disc that's ejected.
+        Kind::Disc => eject_media(&volume_path(letter), GENERIC_READ),
+        _ => eject_device(letter),
+    })
+}
+
+pub fn mount(volume: &Volume) -> Result<PathBuf, String> {
+    Ok(volume.root.clone())
+}
+
+fn disconnect(letter: char) -> Result<(), String> {
+    let local = wide(&format!("{letter}:"));
+    // SAFETY: `local` is NUL-terminated.
+    let result = unsafe { WNetCancelConnection2W(local.as_ptr(), 0, FALSE) };
+    if result == NO_ERROR {
+        Ok(())
+    } else {
+        Err(os_message(result))
+    }
+}
+
+/// Ejects the removable device behind the drive at `letter`. Media in a
+/// reader that isn't removable itself is ejected on its own.
+fn eject_device(letter: char) -> Result<(), String> {
+    let path = volume_path(letter);
+    let drive = Handle::open(&path, 0).map_err(os_message)?;
+    let device = drive.device_number();
+    // An open handle on the device would veto its ejection.
+    drop(drive);
+    match device.and_then(|(_, number)| removable_ancestor(number)) {
+        Some(node) => eject_node(node),
+        None => eject_media(&path, GENERIC_READ | GENERIC_WRITE),
+    }
+}
+
+/// The nearest removable ancestor of disk `number`, as a device node: the USB
+/// device of a USB stick.
+fn removable_ancestor(number: u32) -> Option<u32> {
+    let mut node = interfaces(&GUID_DEVINTERFACE_DISK)
+        .into_iter()
+        .find(|path| {
+            Handle::open(path, 0).is_ok_and(|disk| disk.device_number() == Some((false, number)))
+        })
+        .and_then(|path| device_node(&path))?;
+    loop {
+        let mut parent = 0;
+        // SAFETY: `parent` is valid to write.
+        if unsafe { CM_Get_Parent(&mut parent, node, 0) } != CR_SUCCESS {
+            return None;
+        }
+        node = parent;
+        if is_removable(node) {
+            return Some(node);
+        }
+    }
+}
+
+/// The present device interfaces of `class`, as NUL-terminated paths.
+fn interfaces(class: &GUID) -> Vec<Vec<u16>> {
+    let mut len = 0;
+    // SAFETY: the count and GUID are valid to read and write.
+    let sized = unsafe {
+        CM_Get_Device_Interface_List_SizeW(
+            &mut len,
+            class,
             std::ptr::null(),
-            OPEN_EXISTING,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        )
+    };
+    if sized != CR_SUCCESS {
+        return Vec::new();
+    }
+    let mut list = vec![0u16; len as usize];
+    // SAFETY: the buffer holds `len` characters, as the call above asked for.
+    let filled = unsafe {
+        CM_Get_Device_Interface_ListW(
+            class,
+            std::ptr::null(),
+            list.as_mut_ptr(),
+            len,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        )
+    };
+    if filled != CR_SUCCESS {
+        return Vec::new();
+    }
+    list.split(|&c| c == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| path.iter().copied().chain([0]).collect())
+        .collect()
+}
+
+/// The device node of the device at the interface path `path`.
+fn device_node(path: &[u16]) -> Option<u32> {
+    let mut id = [0u16; 512];
+    let (mut kind, mut size) = (0, size_of_val(&id) as u32);
+    // SAFETY: the buffer is `size` bytes long and `path` is NUL-terminated.
+    let read = unsafe {
+        CM_Get_Device_Interface_PropertyW(
+            path.as_ptr(),
+            &DEVPKEY_Device_InstanceId,
+            &mut kind,
+            id.as_mut_ptr().cast::<u8>(),
+            &mut size,
             0,
-            std::ptr::null_mut(),
         )
     };
-    if handle == INVALID_HANDLE_VALUE {
+    if read != CR_SUCCESS {
         return None;
     }
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-    // The descriptor is followed by strings; 1 KB holds what's needed.
-    let mut buffer = [0u64; 128];
-    let mut returned = 0u32;
-    // SAFETY: the query and buffer are valid for the sizes given.
-    let asked = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast::<c_void>(),
-            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            buffer.as_mut_ptr().cast::<c_void>(),
-            size_of_val(&buffer) as u32,
-            &mut returned,
+    let mut node = 0;
+    // SAFETY: the buffer's text is NUL-terminated and `node` is valid to write.
+    let located = unsafe { CM_Locate_DevNodeW(&mut node, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
+    (located == CR_SUCCESS).then_some(node)
+}
+
+/// Whether the device can be removed while Windows runs.
+fn is_removable(node: u32) -> bool {
+    let (mut capabilities, mut size) = (0u32, size_of::<u32>() as u32);
+    // SAFETY: the buffer is `size` bytes long, as the registry value is.
+    let read = unsafe {
+        CM_Get_DevNode_Registry_PropertyW(
+            node,
+            CM_DRP_CAPABILITIES,
             std::ptr::null_mut(),
+            (&raw mut capabilities).cast::<c_void>(),
+            &mut size,
+            0,
         )
     };
-    // SAFETY: the handle came from CreateFileW above.
-    unsafe { CloseHandle(handle) };
-    if asked == 0 || (returned as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
-        return None;
+    read == CR_SUCCESS && capabilities & CM_DEVCAP_REMOVABLE != 0
+}
+
+/// Asks PnP to eject the device `node`, some times over, since what opened
+/// it for a moment, such as the indexer, lets go of it again.
+fn eject_node(node: u32) -> Result<(), String> {
+    let mut reason = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(500));
+        }
+        let (mut veto, mut name): (PNP_VETO_TYPE, _) = (0, [0u16; 260]);
+        // SAFETY: the veto type and name are valid to write, and the name
+        // buffer keeps Windows from showing a dialog instead.
+        let result = unsafe {
+            CM_Request_Device_EjectW(node, &mut veto, name.as_mut_ptr(), name.len() as u32, 0)
+        };
+        match result {
+            CR_SUCCESS if veto == 0 => return Ok(()),
+            CR_SUCCESS | CR_REMOVE_VETOED => {
+                reason = veto_reason(veto, &text(&name).unwrap_or_default())
+            }
+            other => reason = format!("Windows refused (error {other})"),
+        }
     }
-    // SAFETY: the call filled at least a whole descriptor into the aligned buffer.
-    let descriptor = unsafe { &*buffer.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>() };
-    u32::try_from(descriptor.BusType).ok()
+    Err(reason)
+}
+
+/// Ejects the media in the drive at `path`, as Microsoft's KB165721 does:
+/// lock the volume, dismount it, allow the media's removal, eject. An empty
+/// drive opens its tray. A disc drive takes read `access` alone; other drives
+/// need writing too.
+fn eject_media(path: &[u16], access: u32) -> Result<(), String> {
+    let drive = Handle::open(path, access).map_err(os_message)?;
+    let mut lock = drive.control(FSCTL_LOCK_VOLUME, None::<&()>, &mut []);
+    for _ in 1..3 {
+        if lock.is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+        lock = drive.control(FSCTL_LOCK_VOLUME, None::<&()>, &mut []);
+    }
+    match lock {
+        Ok(_) => {
+            drive
+                .control(FSCTL_DISMOUNT_VOLUME, None::<&()>, &mut [])
+                .map_err(os_message)?;
+        }
+        Err(ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE) => {}
+        Err(_) => return Err("a program has a file open on it".into()),
+    }
+    let allowed = PREVENT_MEDIA_REMOVAL {
+        PreventMediaRemoval: false,
+    };
+    drive
+        .control(IOCTL_STORAGE_MEDIA_REMOVAL, Some(&allowed), &mut [])
+        .map_err(os_message)?;
+    drive
+        .control(IOCTL_STORAGE_EJECT_MEDIA, None::<&()>, &mut [])
+        .map_err(os_message)?;
+    Ok(())
+}
+
+/// What Windows says of the error `code`, without its number.
+fn os_message(code: u32) -> String {
+    let message = std::io::Error::from_raw_os_error(code as i32).to_string();
+    let message = message
+        .rsplit_once(" (os error ")
+        .map_or(message.as_str(), |(words, _)| words);
+    message.trim_end_matches('.').to_string()
+}
+
+/// A device or volume opened for control calls, closed when dropped.
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle was opened by `open` and is closed once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+impl Handle {
+    /// Opens `path`, such as `\\.\E:` or a device interface's, for `access`,
+    /// sharing it with everything else. `Err` gives Windows' error code.
+    fn open(path: &[u16], access: u32) -> Result<Handle, u32> {
+        // SAFETY: `path` is NUL-terminated; the handle is closed when dropped.
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            // SAFETY: read right after the failed call.
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(Handle(handle))
+        }
+    }
+
+    /// Runs the control call `code` with `input`, its answer in `output`;
+    /// gives how many bytes it answered, or Windows' error code.
+    fn control<I>(&self, code: u32, input: Option<&I>, output: &mut [u64]) -> Result<usize, u32> {
+        let mut returned = 0u32;
+        // SAFETY: the input and output are valid for the sizes given.
+        let done = unsafe {
+            DeviceIoControl(
+                self.0,
+                code,
+                input.map_or(std::ptr::null(), |i| (&raw const *i).cast::<c_void>()),
+                input.map_or(0, |_| size_of::<I>() as u32),
+                output.as_mut_ptr().cast::<c_void>(),
+                size_of_val(output) as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if done == 0 {
+            // SAFETY: read right after the failed call.
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(returned as usize)
+        }
+    }
+
+    /// The storage bus the device is on (`STORAGE_BUS_TYPE`).
+    fn bus_type(&self) -> Option<u32> {
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        // The descriptor is followed by strings; 1 KB holds what's needed.
+        let mut answer = [0u64; 128];
+        let returned = self
+            .control(IOCTL_STORAGE_QUERY_PROPERTY, Some(&query), &mut answer)
+            .ok()?;
+        if returned < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+            return None;
+        }
+        // SAFETY: the call filled at least a whole descriptor into the aligned buffer.
+        let descriptor = unsafe { &*answer.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>() };
+        u32::try_from(descriptor.BusType).ok()
+    }
+
+    /// Whether the device is an optical drive, and its number.
+    fn device_number(&self) -> Option<(bool, u32)> {
+        let mut answer = [0u64; 2];
+        let returned = self
+            .control(IOCTL_STORAGE_GET_DEVICE_NUMBER, None::<&()>, &mut answer)
+            .ok()?;
+        if returned < size_of::<STORAGE_DEVICE_NUMBER>() {
+            return None;
+        }
+        // SAFETY: the call filled a whole STORAGE_DEVICE_NUMBER into the aligned buffer.
+        let number = unsafe { &*answer.as_ptr().cast::<STORAGE_DEVICE_NUMBER>() };
+        let disc = matches!(number.DeviceType, FILE_DEVICE_CD_ROM | FILE_DEVICE_DVD);
+        Some((disc, number.DeviceNumber))
+    }
 }
 
 /// The drive letters Windows remembers mapping, with their shares.
