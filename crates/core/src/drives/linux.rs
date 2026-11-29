@@ -89,8 +89,12 @@ pub fn eject(volume: &Volume) -> Result<(), String> {
     let Some(disk) = volume.device.as_deref() else {
         return Err("spud can't tell which device it's on".into());
     };
+    let mounted = mounted_on(disk);
+    if mounted.is_empty() && !disk.starts_with("sr") && !on_usb(disk) {
+        return Err("it isn't mounted".into());
+    }
     let mut unmounted = Vec::new();
-    let ejected = mounted_on(disk)
+    let ejected = mounted
         .into_iter()
         .try_for_each(|source| {
             run("udisksctl", &["unmount", "-b", &source])?;
@@ -109,11 +113,9 @@ pub fn eject(volume: &Volume) -> Result<(), String> {
 /// Powers off the USB disk `disk`, or opens a disc's tray.
 fn release(disk: &str) -> Result<(), String> {
     let device = format!("/dev/{disk}");
-    let usb = fs::canonicalize(Path::new("/sys/block").join(disk))
-        .is_ok_and(|s| s.to_string_lossy().contains("/usb"));
     if disk.starts_with("sr") {
         run("eject", &[&device])
-    } else if usb {
+    } else if on_usb(disk) {
         run("udisksctl", &["power-off", "-b", &device])
     } else {
         Ok(())
@@ -134,6 +136,12 @@ pub fn mount(volume: &Volume) -> Result<PathBuf, String> {
             .err()
             .unwrap_or_else(|| "it mounted somewhere spud can't see".into())),
     }
+}
+
+/// Whether `disk` hangs off a USB port.
+fn on_usb(disk: &str) -> bool {
+    fs::canonicalize(Path::new("/sys/block").join(disk))
+        .is_ok_and(|s| s.to_string_lossy().contains("/usb"))
 }
 
 /// Runs `tool`, which must not read the terminal; `Err` gives its reason.
@@ -280,13 +288,15 @@ fn labels() -> HashMap<PathBuf, String> {
         .collect()
 }
 
-/// Whether the disk the block device at `sys` is on says it's removable; a
-/// partition asks the disk it's part of.
+/// Whether the disk the block device at `sys` is on says it's removable, or is
+/// an SD card, which doesn't; a partition asks the disk it's part of.
 fn removable(sys: &Path) -> bool {
-    let read = |dir: &Path| fs::read_to_string(dir.join("removable")).ok();
-    read(sys)
-        .or_else(|| read(sys.parent()?))
-        .is_some_and(|r| r.trim() == "1")
+    let read = |file: &str| {
+        let of = |dir: &Path| fs::read_to_string(dir.join(file)).ok();
+        of(sys).or_else(|| of(sys.parent()?))
+    };
+    read("removable").is_some_and(|r| r.trim() == "1")
+        || read("device/type").is_some_and(|kind| kind.starts_with("SD"))
 }
 
 fn folder_name(root: &Path) -> String {

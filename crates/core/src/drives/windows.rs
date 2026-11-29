@@ -137,10 +137,7 @@ fn quietly<T>(read: impl FnOnce() -> T) -> T {
 }
 
 fn read_details(volume: &Volume) -> Details {
-    let mut root = volume.root.to_string_lossy().into_owned();
-    if !root.ends_with('\\') {
-        root.push('\\');
-    }
+    let root = with_backslash(&volume.root);
     let (mut label, mut file_system) = ([0u16; 261], [0u16; 261]);
     // SAFETY: `root` is NUL-terminated and both buffers hold the lengths given.
     let read = unsafe {
@@ -175,7 +172,7 @@ fn read_space(path: &Path) -> Option<Space> {
     // SAFETY: the path is NUL-terminated and the counts are valid to write.
     let read = unsafe {
         GetDiskFreeSpaceExW(
-            wide(&path.to_string_lossy()).as_ptr(),
+            wide(&with_backslash(path)).as_ptr(),
             &mut free,
             &mut total,
             std::ptr::null_mut(),
@@ -393,7 +390,8 @@ fn eject_media(path: &[u16], access: u32) -> Result<(), String> {
     let drive = Handle::open(path, access).map_err(os_message)?;
     let mut lock = drive.control(FSCTL_LOCK_VOLUME, None::<&()>, &mut []);
     for _ in 1..3 {
-        if lock.is_ok() {
+        // Only a drive in use is worth trying again, not an empty one.
+        if matches!(lock, Ok(_) | Err(ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE)) {
             break;
         }
         thread::sleep(Duration::from_millis(500));
@@ -568,6 +566,15 @@ fn remembered() -> Vec<(char, String)> {
     // SAFETY: opened above.
     unsafe { WNetCloseEnum(handle) };
     found
+}
+
+/// `path` ending in a backslash, as the volume calls want of a share's root.
+fn with_backslash(path: &Path) -> String {
+    let mut text = path.to_string_lossy().into_owned();
+    if !text.ends_with('\\') {
+        text.push('\\');
+    }
+    text
 }
 
 fn wide(text: &str) -> Vec<u16> {

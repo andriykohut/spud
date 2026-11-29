@@ -180,7 +180,7 @@ pub(crate) struct Block {
     pub sys_path: String,
     /// Whether it's a partition of the disk above it.
     pub partition: bool,
-    /// Whether its disk says it's removable.
+    /// Whether its disk says it's removable, or is an SD card.
     pub removable: bool,
     /// Its entry in udev's database.
     pub udev: String,
@@ -327,7 +327,7 @@ fn unescape(field: &str) -> String {
 }
 
 /// The kind of the Linux `mount`, whose block device sits at `sys_path`
-/// under `/sys` and whose disk reports `removable`.
+/// under `/sys` and whose disk is `removable` or an SD card.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn linux_kind(mount: &Mount, sys_path: &str, removable: bool) -> Kind {
     let source = mount.source.as_str();
@@ -335,7 +335,7 @@ pub(crate) fn linux_kind(mount: &Mount, sys_path: &str, removable: bool) -> Kind
         Kind::Network
     } else if source.starts_with("/dev/sr") {
         Kind::Disc
-    } else if sys_path.contains("/usb") || source.starts_with("/dev/mmcblk") || removable {
+    } else if sys_path.contains("/usb") || removable {
         Kind::External
     } else {
         Kind::Internal
@@ -448,7 +448,11 @@ pub fn list() -> Vec<Volume> {
 /// The slow read of one volume. It may wait out a network timeout, so it
 /// belongs off the UI thread, one volume per task.
 pub fn details(volume: &Volume) -> Details {
-    os::details(volume)
+    let mut details = os::details(volume);
+    if let Details::Ready { space, .. } = &mut details {
+        *space = sized(*space);
+    }
+    details
 }
 
 /// Ejects the device `volume` is on, with every volume on it; a network
@@ -468,7 +472,13 @@ pub fn mount(volume: &Volume) -> Result<PathBuf, String> {
 /// reports it (on a Mac, free counts space macOS can purge); `None` when the
 /// OS doesn't say. May wait on a share.
 pub fn space(path: &Path) -> Option<Space> {
-    os::space(path)
+    sized(os::space(path))
+}
+
+/// `None` for a volume that reports no size, as an automount placeholder or
+/// a GVfs share does.
+fn sized(space: Option<Space>) -> Option<Space> {
+    space.filter(|s| s.total > 0)
 }
 
 #[cfg(test)]
@@ -598,8 +608,14 @@ mod tests {
         assert_eq!(kind("iso9660", "/dev/sr0", block, false), Kind::Disc);
         assert_eq!(kind("vfat", "/dev/sdb1", usb, false), Kind::External);
         assert_eq!(
-            kind("exfat", "/dev/mmcblk0p1", block, false),
-            Kind::External
+            kind("exfat", "/dev/mmcblk0p1", block, true),
+            Kind::External,
+            "an SD card"
+        );
+        assert_eq!(
+            kind("ext4", "/dev/mmcblk0p1", block, false),
+            Kind::Internal,
+            "an eMMC disk"
         );
         assert_eq!(kind("vfat", "/dev/sdb1", block, true), Kind::External);
         for fs in ["nfs4", "cifs", "smb3", "fuse.sshfs"] {
@@ -625,6 +641,13 @@ mod tests {
         assert_eq!(mac_kind(true, true, false), Kind::External, "a USB disk");
         assert_eq!(mac_kind(true, false, true), Kind::External, "an SD card");
         assert_eq!(mac_kind(true, false, false), Kind::Internal);
+    }
+
+    #[test]
+    fn a_volume_that_reports_no_size_has_no_space() {
+        let space = |free, total| Some(Space { free, total });
+        assert_eq!(sized(space(0, 0)), None, "an automount placeholder");
+        assert_eq!(sized(space(0, 4096)), space(0, 4096), "a full disk");
     }
 
     #[test]
@@ -857,10 +880,20 @@ mod tests {
                 &usb("sdc/sdc2"),
                 "E:ID_FS_USAGE=crypto\nE:ID_FS_TYPE=crypto_LUKS\n",
             ),
+            Block {
+                removable: true,
+                ..block(
+                    "mmcblk0p1",
+                    (179, 1),
+                    "/sys/devices/platform/mmc0:0001/block/mmcblk0/mmcblk0p1",
+                    &fs("vfat", ""),
+                )
+            },
+            // A partition of an eMMC disk, as a system has.
             block(
-                "mmcblk0p1",
-                (179, 1),
-                "/sys/devices/platform/mmc0:0001/block/mmcblk0/mmcblk0p1",
+                "mmcblk1p1",
+                (179, 9),
+                "/sys/devices/platform/mmc1:0001/block/mmcblk1/mmcblk1p1",
                 &fs("vfat", ""),
             ),
             block(

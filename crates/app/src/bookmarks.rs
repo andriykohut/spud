@@ -192,6 +192,8 @@ impl Picker {
                     })
                     .occlude()
                     .w(ink::scaled(560.))
+                    // Narrower than its longest line in a small window; the lines wrap.
+                    .min_w_0()
                     .bg(theme.popover)
                     .shadow_lg()
                     .child(

@@ -10441,6 +10441,32 @@ mod tests {
         assert_eq!(ui.left("pane-path"), dir.display().to_string());
     }
 
+    #[gpui_kit::test]
+    fn the_drive_and_bookmark_pickers_fit_a_narrow_window_at_any_text_size(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = sample_dir("drive-narrow");
+        crate::drives::source::set_volumes(drives_in(&dir, &["alpha"]));
+        let settings = format!(
+            "[look]\ntext_size = 20\n{}",
+            bookmarks_table(&[("here", &dir)])
+        );
+        let mut ui = Ui::open_in_set(cx, dir, &settings);
+        ui.resize(600.);
+        for (keys, id) in [
+            ("secondary-shift-d", "drive-picker"),
+            ("secondary-b", "bookmark-picker"),
+        ] {
+            ui.press(keys);
+            let picker = ui.label_bounds(id);
+            assert!(
+                picker.left() >= px(0.) && picker.right() <= px(600.),
+                "{id}: {picker:?}"
+            );
+            ui.press("escape");
+        }
+    }
+
     /// A stick that isn't mounted, at `/dev/sdb1`.
     fn unmounted_stick() -> Volume {
         Volume {
