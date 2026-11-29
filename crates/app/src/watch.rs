@@ -6,7 +6,8 @@
 //! it. A folder on a network mount, whose OS often hears nothing of changes
 //! made from other machines, or one that can't be watched (on Windows, any
 //! folder on a share), is instead looked at every second and listed again
-//! every few seconds.
+//! every few seconds. On Windows, whose notices say nothing when a drive is
+//! pulled out, every folder is looked at to see that it's still there.
 
 use std::{
     path::{Path, PathBuf},
@@ -58,7 +59,7 @@ pub fn watch(dirs: Receiver<PathBuf>, changed: UnboundedSender<()>) {
     let mut stamp = None;
     let mut sent = Instant::now();
     loop {
-        let next = if recheck {
+        let next = if recheck || cfg!(windows) {
             dirs.recv_timeout(GLANCE)
         } else {
             dirs.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -67,7 +68,12 @@ pub fn watch(dirs: Receiver<PathBuf>, changed: UnboundedSender<()>) {
             Ok(dir) => dirs.try_iter().last().unwrap_or(dir),
             Err(RecvTimeoutError::Timeout) => {
                 let now = shown.as_deref().and_then(modified);
-                if now != stamp || sent.elapsed() >= RECHECK {
+                let look = if recheck {
+                    now != stamp || sent.elapsed() >= RECHECK
+                } else {
+                    now.is_some() != stamp.is_some()
+                };
+                if look {
                     (stamp, sent) = (now, Instant::now());
                     if changed.unbounded_send(()).is_err() {
                         return;

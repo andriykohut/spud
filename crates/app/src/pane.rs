@@ -5749,6 +5749,29 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn a_drive_that_vanishes_sends_the_pane_home_within_two_seconds(cx: &mut TestAppContext) {
+        let root = sample_dir("watch-vanish");
+        let drives = spud_core::drives::list();
+        let free = ('G'..='X').find(|&l| drives.iter().all(|v| v.letter != Some(l)));
+        let drive = format!("{}:", free.expect("a free drive letter"));
+        let subst = |args: &[&str]| {
+            let done = std::process::Command::new("subst").args(args).status();
+            assert!(done.unwrap().success(), "subst {args:?}");
+        };
+        subst(&[&drive, root.to_str().unwrap()]);
+        let mut ui = Ui::open_in(cx, PathBuf::from(format!("{drive}/dir")));
+        ui.watching();
+        // The folder behind the letter stays, so its watch hears nothing, as
+        // when a stick is pulled out.
+        subst(&[&drive, "/D"]);
+        let home = std::env::home_dir().unwrap();
+        let dir = |ui: &mut Ui| ui.cx.read(|cx| ui.pane.read(cx).dir().to_path_buf());
+        assert!(ui.until_within(Duration::from_secs(2), |ui| dir(ui) == home));
+        assert_eq!(ui.left("pane-note"), "dir was removed");
+    }
+
     #[gpui_kit::test]
     fn a_folder_moved_away_sends_the_pane_up_to_its_parent(cx: &mut TestAppContext) {
         let root = sample_dir("watch-moved");
