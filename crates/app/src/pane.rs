@@ -4207,10 +4207,13 @@ mod tests {
         /// Sends the window to the back and brings it to the front again, as
         /// switching to another app and back does.
         fn switch_away_and_back(&mut self) -> &mut Self {
+            self.switch_away().activate()
+        }
+
+        /// Sends the window to the back, as switching to another app does.
+        fn switch_away(&mut self) -> &mut Self {
             let mut cx = VisualTestContext::from_window(self.window, self.cx);
             cx.deactivate_window();
-            cx.update(|window, _| window.activate_window());
-            cx.run_until_parked();
             self
         }
 
@@ -10700,6 +10703,47 @@ mod tests {
         ui.tick();
         ui.press("enter");
         assert_eq!(ui.left("pane-path"), drives[1].root.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn overlays_stay_open_while_another_app_is_in_front(cx: &mut TestAppContext) {
+        let dir = sample_dir("overlays-away");
+        let drives = drives_in(&dir, &["alpha"]);
+        crate::drives::source::set_volumes(drives.clone());
+        let marked = dir.join("dir");
+        let settings = bookmarks_table(&[("marked", &marked)]);
+        let mut ui = Ui::open_in_set(cx, dir.clone(), &settings);
+        ui.activate();
+        ui.press("secondary-shift-d").switch_away_and_back();
+        ui.press("enter");
+        assert_eq!(ui.left("pane-path"), drives[0].root.display().to_string());
+        ui.press("secondary-b").switch_away_and_back();
+        ui.press("enter");
+        assert_eq!(ui.left("pane-path"), marked.display().to_string());
+        ui.go(&dir);
+        ui.press("secondary-p").type_text("alph");
+        ui.switch_away_and_back().type_text("a/");
+        assert!(ui.counts("1 of 8"), "{}", ui.label_of("finder-count"));
+        // The first one clears what's typed.
+        ui.press("escape").press("escape");
+        ui.press("secondary-shift-p").type_text("nf");
+        ui.switch_away_and_back().press("enter");
+        assert!(ui.left_bounds("pane-bar").is_some(), "the new folder bar");
+    }
+
+    #[gpui_kit::test]
+    fn the_drive_list_goes_on_while_another_app_is_in_front(cx: &mut TestAppContext) {
+        let dir = sample_dir("drives-away");
+        let drives = drives_in(&dir, &["alpha", "delta"]);
+        crate::drives::source::set_volumes(drives[..1].to_vec());
+        let mut ui = Ui::open_in(cx, dir);
+        ui.activate().press("secondary-shift-d").switch_away();
+        crate::drives::source::set_volumes(drives.clone());
+        ui.tick();
+        assert_eq!(
+            ui.drive_rows(),
+            [drive_row(&drives[0]), drive_row(&drives[1])]
+        );
     }
 
     #[gpui_kit::test]

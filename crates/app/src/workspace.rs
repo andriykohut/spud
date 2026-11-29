@@ -806,23 +806,37 @@ impl Workspace {
     }
 
     /// Calls `close` once focus leaves the overlay whose query field is
-    /// `field` for somewhere outside it, or the window goes to the back.
+    /// `field` for somewhere outside it. It stays open while the window is in
+    /// the back.
     pub fn close_on_focus_out(
         field: &FocusHandle,
         close: fn(&mut Self, &mut Context<Self>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        let field_ = field.clone();
-        cx.on_focus_out(field, window, move |this, _, window, cx| {
-            // A press on a row focuses the list holding the field; focus goes
-            // back to the field and the overlay stays, so the press lands as a click.
-            if window.is_window_active() && field_.within_focused(window, cx) {
-                field_.focus(window, cx);
-            } else {
-                close(this, cx);
+        let stay_or_close = {
+            let field = field.clone();
+            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                // A press on a row focuses the list holding the field; focus goes
+                // back to the field and the overlay stays, so the press lands as a click.
+                // A window going to the back leaves focus where it is, on the field.
+                if field.within_focused(window, cx) {
+                    field.focus(window, cx);
+                } else {
+                    close(this, cx);
+                }
             }
-        })
+        };
+        let left = cx.on_focus_out(field, window, {
+            let stay_or_close = stay_or_close.clone();
+            move |this, _, window, cx| stay_or_close(this, window, cx)
+        });
+        // A click that brings the window back can move focus before a frame is drawn, which
+        // isn't a focus-out.
+        let back = cx.observe_window_activation(window, move |_, window, cx| {
+            cx.on_next_frame(window, stay_or_close.clone());
+        });
+        Subscription::join(left, back)
     }
 
     /// Reloads the pane `from` didn't change if it shows one of the changed
