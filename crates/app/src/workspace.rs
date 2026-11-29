@@ -654,8 +654,8 @@ impl Workspace {
 
     /// Ejects the highlighted drive's whole device, unless a job is using it.
     /// Every tab showing a folder on it goes home first, and goes back if the
-    /// OS refuses. An internal drive, or the one the home folder is on, isn't
-    /// ejected.
+    /// OS refuses. An internal drive, the one the home folder is on, or a mapped
+    /// drive that doesn't answer isn't ejected.
     pub fn eject_drive(&mut self, cx: &mut Context<Self>) {
         let Some(picker) = &self.drives else {
             return;
@@ -671,9 +671,13 @@ impl Workspace {
         let roots: Vec<PathBuf> = group.iter().map(|(v, _)| v.root.clone()).collect();
         let holds_home = std::env::home_dir()
             .is_some_and(|home| roots.iter().any(|root| home.starts_with(root)));
+        // Its mapping would only stay, disconnected; elsewhere a dead share can be unmounted.
+        let dead_mapping = volume.kind == Kind::Network
+            && volume.letter.is_some()
+            && details == Some(Details::Unreachable);
         let refusal = if volume.kind == Kind::Internal || holds_home {
             Some("can't be ejected")
-        } else if volume.offline {
+        } else if volume.offline || dead_mapping {
             Some("isn't connected")
         } else {
             None

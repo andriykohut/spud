@@ -2757,6 +2757,33 @@ impl Render for Pane {
             }
         }
         let last = parts.len() - 1;
+        // The status line's summary and free space, which take only the room the rest of it leaves.
+        let rest = h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_3()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("pane-summary")
+                    .min_w_0()
+                    .truncate()
+                    .aria_label(summary.clone())
+                    .when(marked, |summary| summary.text_color(theme.yellow))
+                    .child(summary)
+                    .test_support(),
+            )
+            .child(div().flex_1())
+            .children(self.free.map(|free| {
+                let free = format!("{} free", format_size(free));
+                div()
+                    .id("pane-free")
+                    .min_w_0()
+                    .truncate()
+                    .aria_label(free.clone())
+                    .child(free)
+                    .test_support()
+            }));
         let mono = theme.mono_font_family.clone();
         let here = if active {
             theme.foreground
@@ -3057,88 +3084,67 @@ impl Render for Pane {
                             })
                             .into_any_element()
                     }
-                    None => h_flex()
-                        .id("pane-status")
-                        .test_support()
-                        .flex_none()
-                        .h(ink::scaled(26.))
-                        .px(ink::scaled(14.))
-                        .gap_3()
-                        .overflow_hidden()
-                        // What doesn't fit ends in "…"; the position on the right stays whole.
-                        .font_family(mono)
-                        .text_size(theme.mono_font_size)
-                        .text_color(rgb(ink::QUIET))
-                        .map(|status| match &hint {
-                            // While files are dragged over the pane, it says only where they'd go.
-                            Some(hint) => status.child(
-                                div()
-                                    .id("pane-drop")
-                                    .min_w_0()
-                                    .truncate()
-                                    .aria_label(hint.clone())
-                                    .text_color(theme.foreground)
-                                    .child(hint.clone())
-                                    .test_support(),
-                            ),
-                            None => status
-                                .children(
-                                    self.busy.as_ref().map(|busy| {
-                                        div().min_w_0().truncate().child(busy.to_string())
-                                    }),
-                                )
-                                .children(self.finding().then(|| {
-                                    let find = format!("find: {}", self.find);
+                    None => {
+                        h_flex()
+                            .id("pane-status")
+                            .test_support()
+                            .flex_none()
+                            .h(ink::scaled(26.))
+                            .px(ink::scaled(14.))
+                            .gap_3()
+                            .overflow_hidden()
+                            // What doesn't fit ends in "…"; the position on the right stays whole.
+                            .font_family(mono)
+                            .text_size(theme.mono_font_size)
+                            .text_color(rgb(ink::QUIET))
+                            .map(|status| match &hint {
+                                // While files are dragged over the pane, it says only where they'd go.
+                                Some(hint) => status.child(
                                     div()
-                                        .id("pane-find")
+                                        .id("pane-drop")
                                         .min_w_0()
                                         .truncate()
-                                        .aria_label(find.clone())
-                                        .child(find)
-                                        .test_support()
-                                }))
-                                .children(self.note.clone().map(|note| {
-                                    div()
-                                        .id("pane-note")
-                                        .min_w_0()
-                                        .truncate()
-                                        .aria_label(note.clone())
+                                        .aria_label(hint.clone())
                                         .text_color(theme.foreground)
-                                        .child(note)
-                                        .test_support()
-                                }))
-                                .child(
-                                    div()
-                                        .id("pane-summary")
-                                        .min_w_0()
-                                        .truncate()
-                                        .aria_label(summary.clone())
-                                        .when(marked, |summary| summary.text_color(theme.yellow))
-                                        .child(summary)
-                                        .test_support(),
-                                )
-                                .child(div().flex_1())
-                                // Gives way before the position does, which stays whole.
-                                .children(self.free.map(|free| {
-                                    let free = format!("{} free", format_size(free));
-                                    div()
-                                        .id("pane-free")
-                                        .min_w_0()
-                                        .truncate()
-                                        .aria_label(free.clone())
-                                        .child(free)
-                                        .test_support()
-                                }))
-                                .child(
-                                    div()
-                                        .id("pane-position")
-                                        .flex_none()
-                                        .aria_label(position.clone())
-                                        .child(position)
+                                        .child(hint.clone())
                                         .test_support(),
                                 ),
-                        })
-                        .into_any_element(),
+                                None => status
+                                    .children(self.busy.as_ref().map(|busy| {
+                                        div().min_w_0().truncate().child(busy.to_string())
+                                    }))
+                                    .children(self.finding().then(|| {
+                                        let find = format!("find: {}", self.find);
+                                        div()
+                                            .id("pane-find")
+                                            .min_w_0()
+                                            .truncate()
+                                            .aria_label(find.clone())
+                                            .child(find)
+                                            .test_support()
+                                    }))
+                                    .children(self.note.clone().map(|note| {
+                                        div()
+                                            .id("pane-note")
+                                            .min_w_0()
+                                            .truncate()
+                                            .aria_label(note.clone())
+                                            .text_color(theme.foreground)
+                                            .child(note)
+                                            .test_support()
+                                    }))
+                                    .child(rest)
+                                    .child(
+                                        div()
+                                            .id("pane-position")
+                                            .flex_none()
+                                            .aria_label(position.clone())
+                                            .child(position)
+                                            .test_support(),
+                                    ),
+                            })
+                            .into_any_element()
+                    }
                 },
             })
             .children(self.suggestion_list(cx))
@@ -9340,6 +9346,44 @@ mod tests {
         }
     }
 
+    #[gpui_kit::test]
+    fn a_note_is_cut_only_once_the_summary_and_the_free_space_are_gone(cx: &mut TestAppContext) {
+        let dir = sample_dir("note-narrow");
+        let drives = drives_in(&dir, &["alpha"]);
+        crate::drives::source::set_volumes(drives.clone());
+        crate::drives::source::hold_eject(&drives[0].root);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d").press("secondary-e");
+        crate::drives::source::finish_eject(
+            &drives[0].root,
+            Err("a program has a file open on it".into()),
+        );
+        ui.wait();
+        let whole = ui
+            .resize(2000.)
+            .left_bounds("pane-note")
+            .unwrap()
+            .size
+            .width;
+        let mut cut = false;
+        for width in (200..=2000).rev().step_by(50) {
+            ui.resize(width as f32);
+            let note = ui.left_bounds("pane-note").unwrap().size.width;
+            let rest = ["pane-summary", "pane-free"]
+                .map(|id| ui.left_bounds(id).map_or(px(0.), |b| b.size.width));
+            let position = ui.left_bounds("pane-position").unwrap();
+            assert!(position.right() <= px(width as f32 / 2.), "window {width}");
+            if note < whole - px(1.) {
+                cut = true;
+                assert!(
+                    rest.iter().all(|&w| w < px(1.)),
+                    "window {width}: the note is cut to {note:?} of {whole:?} beside {rest:?}"
+                );
+            }
+        }
+        assert!(cut, "the narrowest window cuts it");
+    }
+
     /// The keys that go back and forward through a tab's history here.
     const BACK: &str = if cfg!(target_os = "macos") {
         "cmd-["
@@ -10316,6 +10360,37 @@ mod tests {
         assert_eq!(ui.note(), "nas/backup (Z:) isn't connected");
         assert_eq!(crate::drives::source::ejected(), Vec::<PathBuf>::new());
         assert_eq!(ui.left("pane-path"), dir.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn a_mapped_drive_that_doesnt_answer_isnt_disconnected(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-silent");
+        let mut drives = drives_in(&dir, &["silent"]);
+        drives[0].letter = Some('Z');
+        drives[0].kind = Kind::Network;
+        crate::drives::source::set_volumes(drives.clone());
+        crate::drives::source::set_details(&drives[0].root, Details::Unreachable);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d").press("secondary-e");
+        assert_eq!(ui.note(), "silent (Z:) isn't connected");
+        assert_eq!(crate::drives::source::ejected(), Vec::<PathBuf>::new());
+    }
+
+    #[gpui_kit::test]
+    fn a_mounted_share_or_a_stick_that_doesnt_answer_is_ejected(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-eject-dead");
+        let mut drives = drives_in(&dir, &["dead", "raw"]);
+        drives[0].kind = Kind::Network;
+        drives[1].letter = Some('E');
+        for drive in &drives {
+            crate::drives::source::set_details(&drive.root, Details::Unreachable);
+        }
+        crate::drives::source::set_volumes(drives.clone());
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d").press("secondary-e");
+        assert_eq!(ui.note(), "Ejected dead");
+        ui.press("secondary-e");
+        assert_eq!(ui.note(), "Ejected raw (E:)");
     }
 
     #[gpui_kit::test]
