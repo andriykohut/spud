@@ -33,6 +33,13 @@ use windows_sys::{
             GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
             OPEN_EXISTING,
         },
+        Storage::Vhd::{
+            DETACH_VIRTUAL_DISK_FLAG_NONE, DetachVirtualDisk,
+            GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, GetStorageDependencyInformation,
+            OPEN_VIRTUAL_DISK_FLAG_NONE, OpenVirtualDisk, STORAGE_DEPENDENCY_INFO,
+            STORAGE_DEPENDENCY_INFO_VERSION_2, VIRTUAL_DISK_ACCESS_DETACH, VIRTUAL_STORAGE_TYPE,
+            VIRTUAL_STORAGE_TYPE_DEVICE_ISO,
+        },
         System::{
             Diagnostics::Debug::{
                 SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode,
@@ -384,10 +391,11 @@ fn eject_node(node: u32) -> Result<(), String> {
 
 /// Ejects the media in the drive at `path`, as Microsoft's KB165721 does:
 /// lock the volume, dismount it, allow the media's removal, eject. An empty
-/// drive opens its tray. A disc drive takes read `access` alone; other drives
-/// need writing too.
+/// drive opens its tray, and a mounted image's drive goes away. A disc drive
+/// takes read `access` alone; other drives need writing too.
 fn eject_media(path: &[u16], access: u32) -> Result<(), String> {
     let drive = Handle::open(path, access).map_err(os_message)?;
+    let image = drive.image_file();
     let mut lock = drive.control(FSCTL_LOCK_VOLUME, None::<&()>, &mut []);
     for _ in 1..3 {
         // Only a drive in use is worth trying again, not an empty one.
@@ -406,6 +414,10 @@ fn eject_media(path: &[u16], access: u32) -> Result<(), String> {
         Err(ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE) => {}
         Err(_) => return Err("a program has a file open on it".into()),
     }
+    // Ejecting an image's media would leave its drive behind, empty.
+    if let Some(image) = image {
+        return detach_image(&image);
+    }
     let allowed = PREVENT_MEDIA_REMOVAL {
         PreventMediaRemoval: false,
     };
@@ -416,6 +428,36 @@ fn eject_media(path: &[u16], access: u32) -> Result<(), String> {
         .control(IOCTL_STORAGE_EJECT_MEDIA, None::<&()>, &mut [])
         .map_err(os_message)?;
     Ok(())
+}
+
+/// Takes away the drive that the ISO file `image` is mounted as, even
+/// from under open files.
+fn detach_image(image: &[u16]) -> Result<(), String> {
+    // All zeros: Windows tells the image's type itself.
+    let any_type = VIRTUAL_STORAGE_TYPE::default();
+    let mut disk: HANDLE = std::ptr::null_mut();
+    // SAFETY: `image` is NUL-terminated and `disk` is valid to write.
+    let opened = unsafe {
+        OpenVirtualDisk(
+            &any_type,
+            image.as_ptr(),
+            VIRTUAL_DISK_ACCESS_DETACH,
+            OPEN_VIRTUAL_DISK_FLAG_NONE,
+            std::ptr::null(),
+            &mut disk,
+        )
+    };
+    if opened != NO_ERROR {
+        return Err(os_message(opened));
+    }
+    let disk = Handle(disk);
+    // SAFETY: the handle is open.
+    let detached = unsafe { DetachVirtualDisk(disk.0, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) };
+    if detached == NO_ERROR {
+        Ok(())
+    } else {
+        Err(os_message(detached))
+    }
 }
 
 /// What Windows says of the error `code`, without its number.
@@ -504,6 +546,44 @@ impl Handle {
         // SAFETY: the call filled at least a whole descriptor into the aligned buffer.
         let descriptor = unsafe { &*answer.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>() };
         u32::try_from(descriptor.BusType).ok()
+    }
+
+    /// The ISO file the volume is mounted from, as a NUL-terminated path;
+    /// `None` for a real drive or another kind of image.
+    fn image_file(&self) -> Option<Vec<u16>> {
+        // The paths follow the records; 4 KB holds them.
+        let mut answer = [0u64; 512];
+        let info = answer.as_mut_ptr().cast::<STORAGE_DEPENDENCY_INFO>();
+        let mut used = 0;
+        // SAFETY: the buffer is aligned and as long as given, and the version
+        // set says which records to fill.
+        let read = unsafe {
+            (*info).Version = STORAGE_DEPENDENCY_INFO_VERSION_2;
+            GetStorageDependencyInformation(
+                self.0,
+                GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES,
+                size_of_val(&answer) as u32,
+                info,
+                &mut used,
+            )
+        };
+        // SAFETY: the call filled `info` in.
+        if read != NO_ERROR || unsafe { (*info).NumberEntries } == 0 {
+            return None;
+        }
+        // SAFETY: there's a record, and its paths point into the buffer.
+        let (host, path) = unsafe {
+            let record = &(*info).Anonymous.Version2Entries[0];
+            // A virtual hard disk could lose what's being written to it.
+            if record.VirtualStorageType.DeviceId != VIRTUAL_STORAGE_TYPE_DEVICE_ISO {
+                return None;
+            }
+            (
+                pointed(record.HostVolumeName)?,
+                pointed(record.DependentVolumeRelativePath)?,
+            )
+        };
+        Some(wide(&(host + &path)))
     }
 
     /// Whether the device is an optical drive, and its number.

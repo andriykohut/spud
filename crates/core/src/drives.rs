@@ -1105,7 +1105,7 @@ mod tests {
     }
 
     /// A command's standard output; the test fails when it fails.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn run(command: &str, args: &[&str]) -> String {
         let output = std::process::Command::new(command)
             .args(args)
@@ -1154,5 +1154,99 @@ mod tests {
         );
         assert!(list().iter().any(|v| v.name == "SpudEjectBusy"));
         drop(file);
+    }
+
+    /// An ISO holding `held.txt`, mounted until it's dropped.
+    #[cfg(windows)]
+    struct Iso {
+        dir: PathBuf,
+        letter: char,
+    }
+
+    #[cfg(windows)]
+    impl Iso {
+        fn mount(name: &str) -> Iso {
+            let dir = std::env::temp_dir().join(format!("spud-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("held.txt"), "held").unwrap();
+            let mut iso = Iso { dir, letter: ' ' };
+            // Git's own tar, which may be first in PATH, can't write an ISO.
+            let tar = Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\tar.exe");
+            run(
+                &tar.to_string_lossy(),
+                &[
+                    "--format",
+                    "iso9660",
+                    "-cf",
+                    &iso.image(),
+                    "-C",
+                    &iso.dir.to_string_lossy(),
+                    "held.txt",
+                ],
+            );
+            let mount = format!(
+                "(Mount-DiskImage '{}' -PassThru | Get-Volume).DriveLetter",
+                iso.image()
+            );
+            iso.letter = run("powershell", &["-NoProfile", "-Command", &mount])
+                .chars()
+                .next()
+                .unwrap();
+            iso
+        }
+
+        fn image(&self) -> String {
+            self.dir.join("image.iso").to_string_lossy().into_owned()
+        }
+
+        /// Its drive, while that's listed.
+        fn volume(&self) -> Option<Volume> {
+            list().into_iter().find(|v| v.letter == Some(self.letter))
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Iso {
+        fn drop(&mut self) {
+            let dismount = format!("Dismount-DiskImage '{}'", self.image());
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &dismount])
+                .output();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "mounts an ISO"]
+    fn ejecting_a_mounted_iso_takes_its_drive_away() {
+        let iso = Iso::mount("eject-iso");
+        let volume = iso.volume().expect("its drive");
+        assert_eq!(volume.kind, Kind::Disc);
+        eject(&volume).unwrap();
+        // Its letter goes some milliseconds after it's detached.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while iso.volume().is_some() {
+            assert!(std::time::Instant::now() < deadline, "it's still listed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "mounts an ISO"]
+    fn ejecting_a_busy_iso_says_why() {
+        let iso = Iso::mount("busy-iso");
+        let volume = iso.volume().expect("its drive");
+        let file = std::fs::File::open(volume.root.join("held.txt")).unwrap();
+        assert_eq!(
+            eject(&volume),
+            Err("a program has a file open on it".to_string())
+        );
+        assert_eq!(
+            std::io::read_to_string(&file).unwrap(),
+            "held",
+            "it's still mounted"
+        );
     }
 }
