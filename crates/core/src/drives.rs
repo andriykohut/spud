@@ -470,7 +470,8 @@ pub fn eject(volume: &Volume) -> Result<(), String> {
 }
 
 /// Mounts a volume that isn't mounted and gives where it went; one that is
-/// mounted gives its root. Blocks until the OS answers.
+/// mounted gives its root. An offline mapped drive is connected again with its
+/// saved login, without asking for one. Blocks until the OS answers.
 pub fn mount(volume: &Volume) -> Result<PathBuf, String> {
     os::mount(volume)
 }

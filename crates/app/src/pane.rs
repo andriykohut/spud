@@ -10663,6 +10663,46 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn enter_on_an_offline_drive_says_why_it_doesnt_connect(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-connect");
+        let mut drives = drives_in(&dir, &["nas"]);
+        drives[0].letter = Some('Z');
+        drives[0].kind = Kind::Network;
+        drives[0].offline = true;
+        crate::drives::source::set_volumes(drives.clone());
+        crate::drives::source::set_mount(
+            &drives[0].root,
+            Err("The network name cannot be found".into()),
+        );
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("secondary-shift-d").press("enter");
+        assert_eq!(
+            ui.note(),
+            "Couldn't connect nas (Z:): The network name cannot be found"
+        );
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn a_share_ejected_and_listed_again_offline_is_highlighted(cx: &mut TestAppContext) {
+        let dir = sample_dir("drive-again");
+        let mut drives = drives_in(&dir, &["alpha", "nas"]);
+        drives[1].letter = Some('Z');
+        drives[1].kind = Kind::Network;
+        crate::drives::source::set_volumes(drives.clone());
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("secondary-shift-d")
+            .type_text("nas")
+            .press("secondary-e");
+        assert_eq!(ui.note(), "Ejected nas (Z:)");
+        drives[1].offline = true;
+        crate::drives::source::set_volumes(drives.clone());
+        ui.tick();
+        ui.press("enter");
+        assert_eq!(ui.left("pane-path"), drives[1].root.display().to_string());
+    }
+
+    #[gpui_kit::test]
     fn a_drive_whose_folder_has_a_space_goes_to_exactly_that_folder(cx: &mut TestAppContext) {
         let dir = sample_dir("drive-spaced");
         let drives = drives_in(&dir, &["My Stick"]);

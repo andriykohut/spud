@@ -25,8 +25,9 @@ use windows_sys::{
             GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
         },
         NetworkManagement::WNet::{
-            NETRESOURCEW, RESOURCE_REMEMBERED, RESOURCETYPE_DISK, WNetCancelConnection2W,
-            WNetCloseEnum, WNetEnumResourceW, WNetGetConnectionW, WNetOpenEnumW,
+            NETRESOURCEW, RESOURCE_REMEMBERED, RESOURCETYPE_DISK, WNetAddConnection2W,
+            WNetCancelConnection2W, WNetCloseEnum, WNetEnumResourceW, WNetGetConnectionW,
+            WNetOpenEnumW,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_DEVICE_CD_ROM, FILE_DEVICE_DVD, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -238,7 +239,35 @@ pub fn eject(volume: &Volume) -> Result<(), String> {
 }
 
 pub fn mount(volume: &Volume) -> Result<PathBuf, String> {
+    if let Some(letter) = volume.letter
+        && volume.offline
+    {
+        connect(letter)?;
+    }
     Ok(volume.root.clone())
+}
+
+/// Connects the mapped drive remembered at `letter`, unless it's connected by
+/// now or no longer mapped. Windows asks no one for a login here.
+fn connect(letter: char) -> Result<(), String> {
+    let Some((remote, false)) = connection(letter) else {
+        return Ok(());
+    };
+    let (mut local, mut remote) = (wide(&format!("{letter}:")), wide(&remote));
+    let share = NETRESOURCEW {
+        dwType: RESOURCETYPE_DISK,
+        lpLocalName: local.as_mut_ptr(),
+        lpRemoteName: remote.as_mut_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: the names are NUL-terminated and outlive the call; no user or
+    // password means the saved login.
+    let result = unsafe { WNetAddConnection2W(&share, std::ptr::null(), std::ptr::null(), 0) };
+    if result == NO_ERROR {
+        Ok(())
+    } else {
+        Err(os_message(result))
+    }
 }
 
 fn disconnect(letter: char) -> Result<(), String> {

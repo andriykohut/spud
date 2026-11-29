@@ -607,9 +607,9 @@ impl Workspace {
 
     /// Closes the drive picker and takes its pane to the drive in `row`, or
     /// in the highlighted row with `None`; with `new_tab`, in a new tab. A
-    /// drive that isn't mounted is mounted first. A drive with no disc in it,
-    /// or one that won't mount, only gets a note; one being ejected does
-    /// nothing.
+    /// drive that isn't mounted is mounted first, and an offline mapped drive
+    /// connected. A drive with no disc in it, or one that won't mount or
+    /// connect, only gets a note; one being ejected does nothing.
     pub fn go_to_drive(
         &mut self,
         row: Option<usize>,
@@ -627,7 +627,8 @@ impl Workspace {
             return;
         };
         picker.pane.focus_handle(cx).focus(window, cx);
-        if !volume.mounted {
+        if !volume.mounted || volume.offline {
+            let verb = if volume.offline { "connect" } else { "mount" };
             let names = drives::named(&[(volume.clone(), details)]);
             let mounting = drives::source::mount(&volume, cx);
             let pane = picker.pane;
@@ -635,7 +636,7 @@ impl Workspace {
                 let mounted = mounting.await;
                 pane.update(cx, |pane, cx| match mounted {
                     Ok(root) => pane.go_to_place(root, new_tab, cx),
-                    Err(reason) => pane.set_note(format!("Couldn't mount {names}: {reason}"), cx),
+                    Err(reason) => pane.set_note(format!("Couldn't {verb} {names}: {reason}"), cx),
                 });
             });
             cx.notify();

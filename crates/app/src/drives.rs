@@ -189,7 +189,8 @@ impl Picker {
         cx: &mut Context<Workspace>,
     ) -> impl IntoElement + use<> {
         self.shown = ranked(&self.volumes, &self.details, &self.query);
-        if let Some((root, row)) = self.hold.take() {
+        // With no rows there's nothing to put the cursor on; a share's row may come back, offline.
+        if let Some((root, row)) = self.hold.take_if(|_| !self.shown.is_empty()) {
             let last = self.shown.len().saturating_sub(1);
             let want = self
                 .shown
