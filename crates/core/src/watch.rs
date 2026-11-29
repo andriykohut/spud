@@ -9,8 +9,14 @@
 //! handle to close; [`Watcher`] closes it at once, reports a change, opens
 //! the folder again once the other program is done, and reports a change
 //! again for anything changed while it wasn't watching.
+//!
+//! An open handle also keeps its drive from being ejected. Windows asks those
+//! who registered their handle before it ejects a drive, and tells them when a
+//! program tries to lock one to eject its media; the watch closes its handle
+//! then too, and stays away for a moment so the eject can go through.
 
 use std::{
+    ffi::c_void,
     io,
     mem::{size_of_val, zeroed},
     os::windows::ffi::OsStrExt,
@@ -21,33 +27,49 @@ use std::{
     time::Duration,
 };
 
-use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
-    Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-        FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
-    },
-    System::{
-        IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED},
-        Ioctl::{
-            FSCTL_REQUEST_OPLOCK, OPLOCK_LEVEL_CACHE_HANDLE, OPLOCK_LEVEL_CACHE_READ,
-            REQUEST_OPLOCK_CURRENT_VERSION, REQUEST_OPLOCK_INPUT_BUFFER,
-            REQUEST_OPLOCK_INPUT_FLAG_REQUEST, REQUEST_OPLOCK_OUTPUT_BUFFER,
+use windows_sys::{
+    Win32::{
+        Devices::DeviceAndDriverInstallation::{
+            CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICECUSTOMEVENT,
+            CM_NOTIFY_ACTION_DEVICEQUERYREMOVE, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER,
+            CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE, CM_Register_Notification,
+            CM_Unregister_Notification, CR_SUCCESS, HCMNOTIFICATION,
         },
-        Threading::{
-            CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+        Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            ReadDirectoryChangesW,
         },
+        System::{
+            IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED},
+            Ioctl::{
+                FSCTL_REQUEST_OPLOCK, OPLOCK_LEVEL_CACHE_HANDLE, OPLOCK_LEVEL_CACHE_READ,
+                REQUEST_OPLOCK_CURRENT_VERSION, REQUEST_OPLOCK_INPUT_BUFFER,
+                REQUEST_OPLOCK_INPUT_FLAG_REQUEST, REQUEST_OPLOCK_OUTPUT_BUFFER,
+            },
+            Threading::{
+                CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+            },
+        },
+        UI::WindowsAndMessaging::GUID_IO_VOLUME_LOCK,
     },
+    core::GUID,
 };
 
 /// How long a watch that let go of its folder waits before opening it again,
 /// so the program that needed the folder can finish with it.
 const LET_GO: Duration = Duration::from_millis(50);
 
-/// How long a watch whose folder couldn't be opened again waits to try once more.
+/// How long a watch whose folder couldn't be opened again waits to try once
+/// more, and how long one stays away from a drive being ejected.
 const RETRY: Duration = Duration::from_secs(1);
+
+/// How long Windows, asking to eject a drive, is made to wait at most for the
+/// watch to close its folder.
+const LEAVE_BY: Duration = Duration::from_secs(2);
 
 /// Watches one folder from a thread of its own until dropped.
 pub struct Watcher {
@@ -101,13 +123,19 @@ fn run(dir: &Path, stop: &Event, started: mpsc::SyncSender<io::Result<()>>, chan
                     // Whatever changed while the folder was let go sent no notice.
                     None => changed(),
                 }
-                if !watch.wait(stop) {
-                    return;
-                }
+                let woke = watch.wait(stop);
                 // Closing the folder lets a program waiting for it go ahead.
                 drop(watch);
-                changed();
-                if stop.wait(LET_GO) {
+                let away = match woke {
+                    Woke::Stopped => return,
+                    Woke::Changed => {
+                        changed();
+                        LET_GO
+                    }
+                    // Told of a change, the pane would open the folder in the eject's way.
+                    Woke::Asked => RETRY,
+                };
+                if stop.wait(away) {
                     return;
                 }
             }
@@ -133,6 +161,60 @@ struct Watch {
     folder: HANDLE,
     oplock: Box<Pending<REQUEST_OPLOCK_OUTPUT_BUFFER>>,
     changes: Box<Pending<[u32; 256]>>,
+    ejecting: Box<Ejecting>,
+    /// Null when Windows couldn't register it.
+    notices: HCMNOTIFICATION,
+}
+
+/// What ended a wait on a [`Watch`].
+enum Woke {
+    Stopped,
+    /// Something changed in the folder, or another program needs it.
+    Changed,
+    /// Something is about to eject the folder's drive.
+    Asked,
+}
+
+/// What the watch and Windows' notices about its drive tell each other.
+struct Ejecting {
+    asked: Event,
+    closed: Event,
+}
+
+/// Takes Windows' notices about the drive of a registered folder; `ejecting`
+/// is its [`Ejecting`].
+unsafe extern "system" fn on_notice(
+    _: HCMNOTIFICATION,
+    ejecting: *const c_void,
+    action: CM_NOTIFY_ACTION,
+    data: *const CM_NOTIFY_EVENT_DATA,
+    _: u32,
+) -> u32 {
+    // SAFETY: the watch unregisters before freeing it, which waits for this to return.
+    let ejecting = unsafe { &*ejecting.cast::<Ejecting>() };
+    match action {
+        CM_NOTIFY_ACTION_DEVICEQUERYREMOVE => {
+            ejecting.asked.set();
+            // Windows goes on to eject once this returns.
+            ejecting.closed.wait(LEAVE_BY);
+        }
+        // SAFETY: a custom event of a registered handle carries its GUID.
+        CM_NOTIFY_ACTION_DEVICECUSTOMEVENT
+            if same_guid(
+                unsafe { (*data).u.DeviceHandle.EventGuid },
+                GUID_IO_VOLUME_LOCK,
+            ) =>
+        {
+            ejecting.asked.set();
+        }
+        _ => {}
+    }
+    // Zero agrees to the eject.
+    0
+}
+
+fn same_guid(a: GUID, b: GUID) -> bool {
+    (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
 }
 
 impl Watch {
@@ -143,6 +225,10 @@ impl Watch {
             ..Default::default()
         };
         let (oplock, changes) = (Pending::new(out)?, Pending::new([0; 256])?);
+        let ejecting = Box::new(Ejecting {
+            asked: Event::new()?,
+            closed: Event::new()?,
+        });
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: `wide` ends in a NUL.
         let folder = unsafe {
@@ -163,6 +249,8 @@ impl Watch {
             folder,
             oplock,
             changes,
+            ejecting,
+            notices: ptr::null_mut(),
         };
 
         let input = REQUEST_OPLOCK_INPUT_BUFFER {
@@ -218,16 +306,45 @@ impl Watch {
             return Err(io::Error::last_os_error());
         }
         changes.started = true;
+
+        // SAFETY: CM_NOTIFY_FILTER is plain data.
+        let mut filter: CM_NOTIFY_FILTER = unsafe { zeroed() };
+        filter.cbSize = size_of::<CM_NOTIFY_FILTER>() as u32;
+        filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE;
+        filter.u.DeviceHandle.hTarget = folder;
+        // SAFETY: the context is boxed, and dropping the watch unregisters before freeing it.
+        let registered = unsafe {
+            CM_Register_Notification(
+                &filter,
+                (&raw const *watch.ejecting).cast(),
+                Some(on_notice),
+                &mut watch.notices,
+            )
+        };
+        if registered != CR_SUCCESS {
+            watch.notices = ptr::null_mut();
+        }
         Ok(watch)
     }
 
-    /// Blocks until something changes in the folder or another program needs
-    /// it (`true`), or `stop` is set (`false`).
-    fn wait(&self, stop: &Event) -> bool {
-        let events = [self.oplock.event.0, self.changes.event.0, stop.0];
-        // SAFETY: all three are open event handles.
-        let woke = unsafe { WaitForMultipleObjects(3, events.as_ptr(), 0, INFINITE) };
-        woke == WAIT_OBJECT_0 || woke == WAIT_OBJECT_0 + 1
+    /// Blocks until something changes in the folder, another program needs it
+    /// or its drive, or `stop` is set.
+    fn wait(&self, stop: &Event) -> Woke {
+        let events = [
+            stop.0,
+            self.ejecting.asked.0,
+            self.oplock.event.0,
+            self.changes.event.0,
+        ];
+        // SAFETY: all four are open event handles.
+        let woke = unsafe { WaitForMultipleObjects(4, events.as_ptr(), 0, INFINITE) };
+        if woke == WAIT_OBJECT_0 {
+            Woke::Stopped
+        } else if woke == WAIT_OBJECT_0 + 1 {
+            Woke::Asked
+        } else {
+            Woke::Changed
+        }
     }
 }
 
@@ -237,6 +354,12 @@ impl Drop for Watch {
         self.changes.finish(self.folder);
         // SAFETY: nothing is pending on the handle any more.
         unsafe { CloseHandle(self.folder) };
+        // A notice being taken waits for this, and unregistering waits for the notice.
+        self.ejecting.closed.set();
+        if !self.notices.is_null() {
+            // SAFETY: registered by `new`, and this isn't the notice's thread.
+            unsafe { CM_Unregister_Notification(self.notices) };
+        }
     }
 }
 
