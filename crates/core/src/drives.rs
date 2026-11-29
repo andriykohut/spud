@@ -270,15 +270,22 @@ pub(crate) fn whole_disk(mounted_from: &str) -> Option<String> {
 }
 
 /// A command-line tool's failure in a few words: the last part, after a
-/// ": ", of its first non-empty line of `output`, without a final ".";
-/// `it failed` when it says nothing.
+/// ": ", of its first non-empty line of `output`, without a final "." or the
+/// `(udisks-error-quark, 4)` udisks may add; `it failed` when it says nothing.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn os_reason(output: &str) -> String {
     output
         .lines()
         .map(str::trim)
+        // Without a terminal, `udisksctl` says it can't ask for a password
+        // there before it says what it was refused.
+        .filter(|l| !l.starts_with("Error creating textual authentication agent"))
         .find(|l| !l.is_empty())
         .and_then(|l| l.rsplit(": ").next())
+        .map(|r| match r.rsplit_once(" (") {
+            Some((reason, code)) if code.contains("-quark, ") => reason,
+            _ => r,
+        })
         .map(|r| r.trim_end_matches('.'))
         .filter(|r| !r.is_empty())
         .unwrap_or("it failed")
@@ -475,8 +482,7 @@ pub fn space(path: &Path) -> Option<Space> {
     sized(os::space(path))
 }
 
-/// `None` for a volume that reports no size, as an automount placeholder or
-/// a GVfs share does.
+/// `None` for a volume that reports no size, as a GVfs share can.
 fn sized(space: Option<Space>) -> Option<Space> {
     space.filter(|s| s.total > 0)
 }
@@ -646,7 +652,7 @@ mod tests {
     #[test]
     fn a_volume_that_reports_no_size_has_no_space() {
         let space = |free, total| Some(Space { free, total });
-        assert_eq!(sized(space(0, 0)), None, "an automount placeholder");
+        assert_eq!(sized(space(0, 0)), None, "a share that doesn't say");
         assert_eq!(sized(space(0, 4096)), space(0, 4096), "a full disk");
     }
 
@@ -977,6 +983,20 @@ mod tests {
     fn tool_errors_read_as_their_reason() {
         let mount = "Error mounting /dev/sdb1: GDBus.Error:org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain: Not authorized to perform operation\n";
         assert_eq!(os_reason(mount), "Not authorized to perform operation");
+        let agent = "Error creating textual authentication agent: Error opening current controlling terminal for the process (`/dev/tty'): No such device or address (polkit-error-quark, 0)\n";
+        assert_eq!(
+            os_reason(&format!("{agent}{mount}")),
+            "Not authorized to perform operation"
+        );
+        let power_off = "Error powering off drive: GDBus.Error:org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain: Not authorized to perform operation (udisks-error-quark, 4)\n";
+        assert_eq!(
+            os_reason(&format!("{agent}{power_off}")),
+            "Not authorized to perform operation"
+        );
+        assert_eq!(
+            os_reason("umount: /mnt/a (b, c): target is busy (x)."),
+            "target is busy (x)"
+        );
         assert_eq!(
             os_reason("\numount: /mnt/nas: must be superuser to unmount.\n"),
             "must be superuser to unmount"
@@ -987,6 +1007,30 @@ mod tests {
         );
         assert_eq!(os_reason(""), "it failed");
         assert_eq!(os_reason(" \n"), "it failed");
+    }
+
+    /// Reading its space would mount the share behind it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_automount_placeholder_is_not_read() {
+        let placeholder = Volume {
+            root: std::env::temp_dir(),
+            letter: None,
+            name: "media".into(),
+            kind: Kind::Internal,
+            file_system: Some("autofs".into()),
+            offline: false,
+            device: None,
+            mounted: true,
+        };
+        assert_eq!(
+            details(&placeholder),
+            Details::Ready {
+                label: None,
+                file_system: Some("autofs".into()),
+                space: None,
+            }
+        );
     }
 
     #[test]

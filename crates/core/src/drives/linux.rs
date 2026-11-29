@@ -253,6 +253,14 @@ fn gvfs_dir() -> PathBuf {
 }
 
 pub fn details(volume: &Volume) -> Details {
+    if volume.file_system.as_deref() == Some("autofs") {
+        // `statvfs` would mount the share the placeholder stands for.
+        return Details::Ready {
+            label: None,
+            file_system: volume.file_system.clone(),
+            space: None,
+        };
+    }
     match statvfs(&volume.root) {
         Some(space) => Details::Ready {
             label: None,
