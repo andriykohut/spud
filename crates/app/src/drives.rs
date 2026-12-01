@@ -261,6 +261,16 @@ impl Picker {
                             .filterable(false)
                             .placeholder(placeholder)
                             .items(items)
+                            .footer(move |_, _, _| {
+                                div()
+                                    .id("drive-keys")
+                                    .aria_label(hint.clone())
+                                    .px(ink::scaled(12.))
+                                    .py(ink::scaled(4.))
+                                    .text_color(rgb(ink::FAINT))
+                                    .child(hint.clone())
+                                    .test_support()
+                            })
                             .on_query(move |query, _, cx| {
                                 let query = query.to_string();
                                 on_query
@@ -287,16 +297,6 @@ impl Picker {
                                     this.update(cx, |this, cx| this.close_drives(cx)).ok();
                                 });
                             }),
-                    )
-                    .child(
-                        div()
-                            .id("drive-keys")
-                            .aria_label(hint.clone())
-                            .px(ink::scaled(12.))
-                            .py(ink::scaled(4.))
-                            .text_color(rgb(ink::FAINT))
-                            .child(hint)
-                            .test_support(),
                     )
                     .test_support(),
             )

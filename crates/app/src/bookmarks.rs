@@ -213,6 +213,18 @@ impl Picker {
                                         .test_support()
                                 })
                             })
+                            .when(!none, |command| {
+                                command.footer(move |_, _, _| {
+                                    div()
+                                        .id("bookmark-keys")
+                                        .aria_label(hint.clone())
+                                        .px(ink::scaled(12.))
+                                        .py(ink::scaled(4.))
+                                        .text_color(rgb(ink::FAINT))
+                                        .child(hint.clone())
+                                        .test_support()
+                                })
+                            })
                             .on_query(move |query, _, cx| {
                                 let query = query.to_string();
                                 on_query
@@ -240,18 +252,6 @@ impl Picker {
                                 });
                             }),
                     )
-                    .when(!none, |picker| {
-                        picker.child(
-                            div()
-                                .id("bookmark-keys")
-                                .aria_label(hint.clone())
-                                .px(ink::scaled(12.))
-                                .py(ink::scaled(4.))
-                                .text_color(rgb(ink::FAINT))
-                                .child(hint)
-                                .test_support(),
-                        )
-                    })
                     .test_support(),
             )
     }
