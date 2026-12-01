@@ -11756,6 +11756,20 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_text_size_stays_when_the_colour_scheme_changes(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "scheme-size");
+        // Nothing reads a broken file again, which would set the size once more.
+        ui.edit_settings("[look\n");
+        assert!(ui.until(|ui| ui.note().starts_with("settings.toml line 1")));
+        ui.press("secondary-=")
+            .press("secondary-,")
+            .type_text("colour scheme")
+            .press("down right");
+        let size = ui.cx.read(|cx| cx.theme().font_size);
+        assert_eq!(size, px(13.));
+    }
+
+    #[gpui_kit::test]
     fn a_colour_scheme_put_in_the_settings_file_keeps_the_text_size(cx: &mut TestAppContext) {
         let size = "[look]\ntext_size = 20\n";
         let mut ui = Ui::open_in_set(cx, sample_dir("scheme-edit"), size);

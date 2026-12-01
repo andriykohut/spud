@@ -270,7 +270,9 @@ fn draw_in(name: &'static str, cx: &mut App) {
     let theme = (tones.named().iter()).fold(theme, |theme, (tone, colour)| {
         theme.replace(&format!("{{{tone}}}"), &format!("#{colour:06x}"))
     });
-    let registry = ThemeRegistry::global_mut(cx);
+    // Not the app's registry: UI Kit applies the theme over again when that changes, which would
+    // put back its text size.
+    let mut registry = ThemeRegistry::default();
     registry.load_themes_from_str(&theme).expect("theme.json");
     let theme = registry.themes()[name].clone();
     cx.set_global(Shown(tones));
