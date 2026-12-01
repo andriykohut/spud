@@ -248,15 +248,32 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// A folder for one test, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A folder for one test holding the files `names`, each holding its name.
-    fn scratch(test: &str, names: &[&str]) -> PathBuf {
+    fn scratch(test: &str, names: &[&str]) -> Scratch {
         let dir = std::env::temp_dir().join(format!("spud-bulk-{}-{test}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         for name in names {
             fs::write(dir.join(name), name).unwrap();
         }
-        dir
+        Scratch(dir)
     }
 
     /// The folder's items as "name: what it holds", sorted.
