@@ -429,6 +429,11 @@ impl Render for Viewer {
                 .into_any_element(),
         };
         let title = self.title();
+        // The title starts with the name; the rest says what's shown of it.
+        let details = title
+            .strip_prefix(name.as_str())
+            .unwrap_or_default()
+            .to_string();
         v_flex()
             .id("viewer")
             .key_context(CONTEXT)
@@ -463,15 +468,21 @@ impl Render for Viewer {
                     .gap_4()
                     .text_size(ink::scaled(12.))
                     .child(
-                        div()
+                        h_flex()
                             .id("viewer-title")
                             .aria_label(title.clone())
                             .test_support()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(title),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(name.clone()),
+                            )
+                            .child(div().flex_none().text_color(rgb(ink::QUIET)).child(details)),
                     )
                     .child(
                         div()
