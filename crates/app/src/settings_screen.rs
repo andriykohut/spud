@@ -751,7 +751,7 @@ impl Render for SettingsScreen {
             .size_full()
             .rounded_t(ink::scaled(6.))
             .bg(rgb(ink::PANE))
-            .text_size(ink::scaled(13.))
+            .text_size(ink::scaled(12.))
             .on_action(cx.listener(Self::close))
             .child(
                 h_flex()

@@ -152,7 +152,7 @@ pub const TEXT_SIZE: Setting = Setting {
     kind: Kind::Number {
         min: 10,
         max: 20,
-        default: 13,
+        default: 12,
     },
     words: "font zoom scale bigger smaller larger",
 };
@@ -851,7 +851,7 @@ mod tests {
         assert!(settings.switch(&REOPEN));
         assert!(settings.switch(&FOLDERS_ON_TOP));
         assert_eq!(settings.choice(&DEFAULT_SORT), "name");
-        assert_eq!(settings.number(&TEXT_SIZE), 13);
+        assert_eq!(settings.number(&TEXT_SIZE), 12);
     }
 
     fn lines(lines: &[&str]) -> Vec<String> {

@@ -3420,7 +3420,7 @@ impl Pane {
                 .py(ink::scaled(4.))
                 .rounded(ink::scaled(4.))
                 .bg(cx.theme().muted)
-                .text_size(ink::scaled(13.))
+                .text_size(ink::scaled(12.))
                 .text_color(rgb(ink::FILE))
                 .children(go_to.suggestions.iter().take(SUGGESTIONS).enumerate().map(
                     |(ix, name)| {
@@ -8428,11 +8428,11 @@ mod tests {
         let mut ui = Ui::open(cx, "zoom-keys");
         ui.press("secondary-= secondary-+");
         assert!(
-            ui.settings_file().contains("[look]\ntext_size = 15\n"),
+            ui.settings_file().contains("[look]\ntext_size = 14\n"),
             "{}",
             ui.settings_file()
         );
-        ui.press("secondary-- secondary-- secondary-- secondary--");
+        ui.press("secondary-- secondary-- secondary--");
         assert!(ui.settings_file().contains("text_size = 11\n"));
         ui.press("secondary-0");
         assert!(!ui.settings_file().contains("text_size"));
@@ -8442,28 +8442,29 @@ mod tests {
     fn the_settings_screen_steps_the_text_size(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "zoom-screen");
         ui.press("secondary-,").type_text("text size");
-        assert_eq!(ui.settings_rows(), ["Text size: 13"]);
+        assert_eq!(ui.settings_rows(), ["Text size: 12"]);
         ui.press("down right right");
-        assert_eq!(ui.settings_rows(), ["Text size: 15"]);
+        assert_eq!(ui.settings_rows(), ["Text size: 14"]);
         ui.press("secondary-0");
         assert_eq!(
             ui.settings_rows(),
-            ["Text size: 13"],
+            ["Text size: 12"],
             "the keys work here too"
         );
     }
 
-    /// The elements drawn now whose height doesn't grow by 20/13 when the
-    /// text size goes from 13 to 20 with the zoom keys, with their heights.
+    /// The elements drawn now whose height doesn't grow by 20/12 when the
+    /// text size goes from 12 to 20 with the zoom keys, with their heights.
     fn unscaled(ui: &mut Ui) -> Vec<String> {
         let before = ui.press("secondary-0").drawn();
         ui.press(
-            "secondary-= secondary-= secondary-= secondary-= secondary-= secondary-= secondary-=",
+            "secondary-= secondary-= secondary-= secondary-= secondary-= secondary-= secondary-= \
+             secondary-=",
         );
         assert!(ui.settings_file().contains("text_size = 20"));
         let after = ui.drawn();
         assert!(
-            after.len() >= before.len() * 3 / 4,
+            after.len() >= before.len() * 2 / 3,
             "{} drawn of {}",
             after.len(),
             before.len()
@@ -8477,7 +8478,7 @@ mod tests {
             })
             .filter_map(|(path, b)| {
                 let a = after.get(path)?;
-                let wanted = b.size.height * (20. / 13.);
+                let wanted = b.size.height * (20. / 12.);
                 let tail = path.rsplit('/').take(3).collect::<Vec<_>>();
                 // Layout snaps to whole pixels, so a row far down can be a pixel and a bit off.
                 ((a.size.height - wanted).abs() > px(2.)).then(|| {
@@ -8558,7 +8559,7 @@ mod tests {
         let mut ui = Ui::open_in_set(cx, sample_dir("zoom-start"), "[look]\ntext_size = 20\n");
         let bar = ui.left_bounds("pane-path").unwrap();
         assert!(
-            (bar.size.height - px(32. * 20. / 13.)).abs() < px(1.),
+            (bar.size.height - px(32. * 20. / 12.)).abs() < px(1.),
             "{bar:?}"
         );
     }
@@ -8568,11 +8569,12 @@ mod tests {
         let mut ui = Ui::open(cx, "zoom-columns");
         let before = ui.left_bounds(("sort-by", 1usize)).unwrap().size.width;
         ui.press(
-            "secondary-= secondary-= secondary-= secondary-= secondary-= secondary-= secondary-=",
+            "secondary-= secondary-= secondary-= secondary-= secondary-= secondary-= secondary-= \
+             secondary-=",
         );
         let after = ui.left_bounds(("sort-by", 1usize)).unwrap().size.width;
         assert!(
-            (after - before * (20. / 13.)).abs() < px(2.),
+            (after - before * (20. / 12.)).abs() < px(2.),
             "{before} -> {after}"
         );
     }
@@ -8583,14 +8585,14 @@ mod tests {
         ui.press("secondary-shift-p")
             .type_text("bigger text")
             .press("enter");
-        assert!(ui.settings_file().contains("text_size = 14\n"));
+        assert!(ui.settings_file().contains("text_size = 13\n"));
         ui.press("secondary-shift-p")
             .type_text("smaller text")
             .press("enter")
             .press("secondary-shift-p")
             .type_text("smaller text")
             .press("enter");
-        assert!(ui.settings_file().contains("text_size = 12\n"));
+        assert!(ui.settings_file().contains("text_size = 11\n"));
         ui.press("secondary-shift-p")
             .type_text("default text size")
             .press("enter");
@@ -9073,7 +9075,7 @@ mod tests {
         let mut ui = with_keys(cx, "keys-global", r#"bigger_text = "F7""#);
         ui.press("secondary-j f7");
         assert!(
-            ui.settings_file().contains("text_size = 14\n"),
+            ui.settings_file().contains("text_size = 13\n"),
             "{}",
             ui.settings_file()
         );
@@ -9647,7 +9649,7 @@ mod tests {
         let mut ui = Ui::open(cx, "narrow-sizes");
         ui.press("secondary-- secondary-- secondary--");
         for size in 10..=20 {
-            assert!(ui.settings_file().contains(&format!("text_size = {size}")) || size == 13);
+            assert!(ui.settings_file().contains(&format!("text_size = {size}")) || size == 12);
             for width in [1000., 800., 600., 500., 400., 300.] {
                 let last = *ui.resize(width).columns().last().unwrap();
                 let header = ui.left_bounds(("sort-by", last)).unwrap();

@@ -26,7 +26,7 @@ use crate::settings::Store;
 actions!(ink, [BiggerText, SmallerText, DefaultTextSize]);
 
 /// The text size spud's own sizes are given at: Ink's, and the setting's default.
-pub(crate) const BASE: f32 = 13.;
+pub(crate) const BASE: f32 = 12.;
 
 /// A size of `pixels` at the default text size, growing and shrinking with
 /// the text size.
@@ -80,9 +80,10 @@ pub(crate) fn field(input: &Entity<InputState>, cx: &App) -> Input {
 pub(crate) fn init(cx: &mut App) {
     cx.text_system()
         .add_fonts(vec![
-            Cow::Borrowed(include_bytes!("../fonts/Geist-Regular.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../fonts/Geist-Medium.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../fonts/GeistMono-Regular.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/JetBrainsMonoNL-Regular.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/JetBrainsMonoNL-Medium.ttf").as_slice()),
+            // What a Markdown preview draws strong text and headings in.
+            Cow::Borrowed(include_bytes!("../fonts/JetBrainsMonoNL-Bold.ttf").as_slice()),
         ])
         .expect("bundled fonts");
     let registry = ThemeRegistry::global_mut(cx);
