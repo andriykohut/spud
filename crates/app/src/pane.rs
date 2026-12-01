@@ -7533,21 +7533,31 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_search_wants_its_letters_within_one_word_not_spread_over_many(cx: &mut TestAppContext) {
-        let mut ui = Ui::open(cx, "settings-words");
-        ui.press("secondary-,").type_text("sort");
+    fn the_search_finds_settings_by_the_start_of_a_word(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "settings-start");
+        ui.press("secondary-,").type_text("font");
         assert_eq!(
             ui.settings_rows(),
-            ["Folders on top: on", "Default sort: Name A→Z"],
-            "not Reopen, whose words have s, o, r, t only across several of them"
+            [
+                "Font: JetBrains Mono NL",
+                "Monospaced font: JetBrains Mono NL",
+                "Text size: 12"
+            ],
+            "not Folders on top, which has f, o, n, t only here and there"
+        );
+        ui.press("escape").type_text("look siz");
+        assert_eq!(
+            ui.settings_rows(),
+            ["Monospaced font: JetBrains Mono NL", "Text size: 12"],
+            "each word typed, by the page or the setting's own words"
         );
     }
 
     #[gpui_kit::test]
     fn a_letter_typed_in_the_list_goes_to_the_search(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "settings-letter");
-        ui.press("secondary-, down o n t o p");
-        assert_eq!(ui.settings_rows(), ["Folders on top: on"]);
+        ui.press("secondary-, down d o t f");
+        assert_eq!(ui.settings_rows(), ["Show hidden files: off"]);
     }
 
     #[gpui_kit::test]

@@ -25,7 +25,6 @@ use spud_core::settings::{self as core, Kind, Page, Setting};
 use crate::{
     keys::{self, Listed},
     layout::{content_width, margin},
-    palette,
     settings::Store,
     theme as ink,
 };
@@ -227,12 +226,11 @@ impl SettingsScreen {
                 page => settings(page).collect(),
             };
         }
-        // Each extra word on its own: letters in order across a run of words find too much.
         let found = |row: &Row| match row {
-            Row::Setting(s) => [s.label, s.page.title()]
-                .into_iter()
-                .chain(s.words.split_whitespace())
-                .any(|text| palette::score(&query, text).is_some()),
+            Row::Setting(s) => {
+                let words = format!("{} {} {}", s.label, s.page.title(), s.words);
+                found_by(&query, &words, &[])
+            }
             Row::Command(c) => found_by(&query, c.label, &keys::keys_of(c.action, cx)),
             Row::Fixed((_, label, fixed)) => found_by(&query, label, &[fixed.shown(cx)]),
         };
@@ -886,7 +884,7 @@ impl Render for SettingsScreen {
 /// Whether `query` finds what's labelled `label` and run by `keys`: each
 /// word typed starts a word of the label, or what's typed starts one of the
 /// keys. Letters spread over the label, as the palette takes them, find too
-/// much among this many commands.
+/// much: "font" would find "Folders on top".
 fn found_by(query: &str, label: &str, keys: &[String]) -> bool {
     let query = query.to_lowercase();
     let label = label.to_lowercase();
