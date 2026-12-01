@@ -28,7 +28,7 @@ use gpui_kit::{
 #[cfg(any(windows, target_os = "linux"))]
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
-    Entry, Marks, Sort, SortBy,
+    Entry, Marks, Sort, SortBy, bulk,
     drives::space,
     find_prefix, format_modified, format_size, goto,
     history::{History, Step, Way},
@@ -2353,13 +2353,19 @@ impl Pane {
         self.navigate(to, came_from, HashSet::new(), cx);
     }
 
-    /// Opens the rename field in the cursor row with the name selected up to its extension.
+    /// Opens the rename field in the cursor row with the name selected up to
+    /// its extension; with several items marked, leaves it to the workspace
+    /// to list their names.
     fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
         // A running operation reloads the rows when it finishes, which would move the field.
         if self.busy.is_some() {
             return;
         }
         let table = self.table.read(cx);
+        if table.delegate().marks.count() > 1 {
+            cx.propagate();
+            return;
+        }
         let Some((row, entry)) = table
             .selected_row()
             .and_then(|ix| Some((ix, table.delegate().entries.get(ix)?)))
@@ -2375,6 +2381,51 @@ impl Pane {
         self.table.update(cx, |t, cx| {
             t.delegate_mut().rename = Some((row, input));
             cx.notify();
+        });
+    }
+
+    /// Renames each item of `pairs`, all of them in the folder shown, from
+    /// its first path to its second. Those that couldn't be renamed stay marked.
+    pub fn rename_all(
+        &mut self,
+        pairs: Vec<(PathBuf, PathBuf)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let table = self.table.read(cx);
+        let cursor = table
+            .selected_row()
+            .and_then(|ix| Some(table.delegate().entries.get(ix)?.path.clone()));
+        let count = pairs.len();
+        let items = if count == 1 { "item" } else { "items" };
+        let busy = format!("Renaming {count} {items}...");
+        self.run_op(busy, Vec::new(), window, cx, move || {
+            let renamed = bulk::rename(&pairs);
+            let select = cursor.map(|path| {
+                let new = renamed.done.iter().find(|(from, _)| *from == path);
+                new.map_or(path, |(_, to)| to.clone())
+            });
+            let failed = renamed.failed.len();
+            let error = renamed
+                .failed
+                .first()
+                .map(|(_, why)| format!("Couldn't rename {failed} of {count} {items}: {why}"));
+            let last = match &renamed.done[..] {
+                [] => None,
+                [(from, to)] => Some(format!(
+                    "rename of {} to {}",
+                    file_name(from),
+                    file_name(to)
+                )),
+                done => Some(format!("rename of {} items", done.len())),
+            };
+            Outcome {
+                select,
+                mark: renamed.failed.into_iter().map(|(path, _)| path).collect(),
+                error,
+                last: last.map(|what| Last::Did(Done::Renamed(renamed.done), what)),
+                prompt: None,
+            }
         });
     }
 
@@ -2480,13 +2531,7 @@ impl Pane {
             let renamed = ops::rename(&path, &name);
             let last = renamed.as_ref().ok().map(|to| {
                 let what = format!("rename of {} to {name}", file_name(&path));
-                Last::Did(
-                    Done::Renamed {
-                        from: path.clone(),
-                        to: to.clone(),
-                    },
-                    what,
-                )
+                Last::Did(Done::Renamed(vec![(path.clone(), to.clone())]), what)
             });
             Outcome {
                 last,
@@ -3969,6 +4014,7 @@ mod tests {
                 crate::workspace::bind_keys(cx);
                 crate::jobs::bind_keys(cx);
                 crate::viewer::bind_keys(cx);
+                crate::rename_list::bind_keys(cx);
                 crate::keys::follow(cx);
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -4303,6 +4349,18 @@ mod tests {
                 .unwrap();
             self.cx.run_until_parked();
             self
+        }
+
+        /// The names in the rename list; empty while it's closed.
+        fn names(&mut self) -> String {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let list = window.try_find_by_label("New names")?;
+                    Some(list.value().unwrap_or_default().to_string())
+                })
+                .unwrap()
+                .unwrap_or_default()
         }
 
         /// Whether a name field is showing why the typed name can't be used.
@@ -5281,6 +5339,272 @@ mod tests {
         let mut ui = Ui::open(cx, "ren-cursor");
         let targets = ui.press("down f2").type_text("z").press("enter").targets();
         assert_eq!(targets, ["z.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn f2_lists_the_names_of_the_marked_items(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list");
+        let name = ui.dir.file_name().unwrap().to_string_lossy().into_owned();
+        ui.press("down insert insert f2");
+        assert_eq!(ui.names(), "a.txt\nb.txt");
+        assert_eq!(
+            ui.label_of("rename-title"),
+            format!("Rename 2 items in {name}")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn f2_with_one_item_marked_renames_the_cursor_row(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-one");
+        ui.press("down insert f2").type_text("x").press("enter");
+        assert!(ui.exists("a.txt"));
+        assert!(ui.exists("x.txt"));
+        assert!(!ui.exists("b.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn the_palettes_rename_lists_the_names_of_the_marked_items(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-palette");
+        ui.press("down insert insert secondary-shift-p")
+            .type_text("rename")
+            .press("enter");
+        assert_eq!(ui.names(), "a.txt\nb.txt");
+    }
+
+    #[gpui_kit::test]
+    fn enter_renames_every_item_in_the_list(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-enter");
+        ui.press("down insert insert insert f2 end")
+            .type_text(".old")
+            .press("down")
+            .type_text(".bak")
+            .press("enter");
+        assert!(!ui.shows("rename-list"));
+        assert_eq!(
+            ui.names_on_disk(),
+            ["a.txt.old", "b.txt.bak", "c.txt", "d.txt", "dir", "e.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn several_cursors_edit_several_names(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-cursors");
+        ui.press("down insert insert f2 secondary-alt-down")
+            .type_text("x")
+            .press("enter");
+        assert!(ui.exists("xa.txt") && ui.exists("xb.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn after_renaming_a_list_the_cursor_stays_on_its_item(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-cursor");
+        let targets = ui
+            .press("down insert insert up f2 down")
+            .type_text("z")
+            .press("enter")
+            .targets();
+        assert_eq!(targets, ["zb.txt"], "and nothing is marked");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_gives_swapped_items_their_names_back(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-undo");
+        let read = |ui: &Ui, name| fs::read_to_string(ui.dir.join(name)).unwrap();
+        fs::write(ui.dir.join("a.txt"), "A").unwrap();
+        fs::write(ui.dir.join("b.txt"), "B").unwrap();
+        fs::write(ui.dir.join("c.txt"), "C").unwrap();
+        ui.press("down insert insert insert f2 secondary-a")
+            .type_text("b.txt\nc.txt\na.txt")
+            .press("enter");
+        assert_eq!(read(&ui, "b.txt"), "A");
+        assert_eq!(read(&ui, "c.txt"), "B");
+        assert_eq!(read(&ui, "a.txt"), "C");
+        ui.press("secondary-z");
+        assert_eq!(read(&ui, "a.txt"), "A");
+        assert_eq!(read(&ui, "b.txt"), "B");
+        assert_eq!(read(&ui, "c.txt"), "C");
+        assert_eq!(ui.note(), "Undid rename of 3 items");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_leaves_an_item_whose_old_name_is_taken(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-undo-taken");
+        ui.press("down insert insert f2 secondary-a")
+            .type_text("x.txt\ny.txt")
+            .press("enter");
+        fs::write(ui.dir.join("a.txt"), "new").unwrap();
+        ui.press("secondary-z");
+        assert!(ui.exists("x.txt") && ui.exists("b.txt"));
+        assert!(!ui.exists("y.txt"));
+        assert!(ui.note().contains("left alone: x.txt"), "{}", ui.note());
+    }
+
+    #[gpui_kit::test]
+    fn a_list_left_as_it_was_renames_nothing(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-same");
+        ui.press("down insert insert f2 enter");
+        assert!(!ui.shows("rename-list"));
+        assert_eq!(ui.targets(), ["a.txt", "b.txt"], "still marked");
+        ui.press("secondary-z");
+        assert_eq!(ui.note(), "Nothing to undo");
+    }
+
+    #[gpui_kit::test]
+    fn escape_leaves_the_list_and_asks_once_names_were_edited(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-esc");
+        ui.press("down insert insert f2 escape");
+        assert!(!ui.shows("rename-list"));
+        ui.press("f2").type_text("x").press("escape");
+        assert_eq!(
+            ui.label_of("rename-status"),
+            "Esc again drops the new names"
+        );
+        ui.type_text("y").press("escape");
+        assert!(ui.shows("rename-list"), "an edit takes the first Esc back");
+        ui.press("escape");
+        assert!(!ui.shows("rename-list"));
+        assert!(ui.exists("a.txt"));
+        let targets = ui.press("down escape").targets();
+        assert_eq!(targets, ["d.txt"], "keys reach the file list again");
+    }
+
+    #[gpui_kit::test]
+    fn a_name_that_cant_be_used_holds_the_list_open_on_its_line(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-problem");
+        ui.press("down insert insert insert f2 secondary-a")
+            .type_text("x.txt\ne.txt\nc.txt")
+            .press("enter");
+        assert_eq!(
+            ui.label_of("rename-status"),
+            "line 2: \"e.txt\" already exists"
+        );
+        assert!(ui.exists("a.txt"));
+        ui.type_text("f");
+        assert_eq!(ui.names(), "x.txt\nfe.txt\nc.txt", "the caret is there");
+        ui.press("enter");
+        assert!(ui.exists("x.txt") && ui.exists("fe.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn the_name_of_an_item_the_pane_doesnt_list_cant_be_used(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-hidden");
+        fs::write(ui.dir.join(".h"), "").unwrap();
+        ui.press("down insert insert f2 secondary-a")
+            .type_text(".h\nb.txt");
+        assert_eq!(
+            ui.label_of("rename-status"),
+            "line 1: \".h\" already exists"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_list_says_what_an_edited_name_was(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-was");
+        ui.press("down insert insert f2").type_text("x");
+        assert_eq!(ui.label_of("rename-status"), "was a.txt");
+        assert_eq!(ui.label_of("rename-count"), "1 of 2 change");
+        ui.press("down");
+        assert_eq!(ui.label_of("rename-status"), "");
+    }
+
+    #[gpui_kit::test]
+    fn what_couldnt_be_renamed_is_told_and_stays_marked(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-fail");
+        ui.press("down insert insert f2 secondary-a")
+            .type_text("x.txt\ny.txt");
+        // Taken after the list read the folder's names.
+        fs::write(ui.dir.join("y.txt"), "").unwrap();
+        let targets = ui.press("enter").targets();
+        assert!(ui.exists("x.txt") && ui.exists("b.txt"));
+        assert_eq!(targets, ["b.txt"]);
+        let why = ui.left("pane-error");
+        assert!(why.starts_with("Couldn't rename 1 of 2 items: "), "{why}");
+        ui.press("secondary-z");
+        assert!(ui.exists("a.txt"), "the one renamed can be undone");
+    }
+
+    #[gpui_kit::test]
+    fn tab_and_brackets_put_nothing_of_their_own_in_a_name(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-tab");
+        ui.press("down insert insert f2 tab end").type_text("(");
+        assert_eq!(ui.names(), "a.txt(\nb.txt");
+    }
+
+    #[gpui_kit::test]
+    fn finding_in_the_list_keeps_it_open(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-find");
+        ui.press("down insert insert f2 secondary-f")
+            .type_text("txt")
+            .press("enter");
+        assert!(ui.shows("rename-list"), "Enter goes to the next match");
+        ui.press("escape");
+        assert!(ui.shows("rename-list"), "Esc closes the search");
+        ui.press("escape");
+        assert!(!ui.shows("rename-list"));
+    }
+
+    #[gpui_kit::test]
+    fn escape_goes_back_to_one_cursor_before_leaving_the_list(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-esc-cursors");
+        ui.press("down insert insert f2 secondary-alt-down escape");
+        assert!(ui.shows("rename-list"));
+        ui.press("escape");
+        assert!(!ui.shows("rename-list"));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_in_the_list_undoes_only_its_edits(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-text-undo");
+        ui.press("down f2").type_text("z").press("enter");
+        ui.press("home down insert insert f2").type_text("x");
+        assert_eq!(ui.names(), "xb.txt\nc.txt");
+        ui.press("secondary-z secondary-z secondary-z");
+        assert_eq!(ui.names(), "b.txt\nc.txt");
+        assert!(ui.exists("z.txt"), "the rename before isn't undone");
+    }
+
+    #[gpui_kit::test]
+    fn window_wide_keys_leave_the_list_the_keyboard(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-focus");
+        ui.press("down insert insert f2 secondary-j").type_text("x");
+        assert_eq!(ui.names(), "xa.txt\nb.txt");
+    }
+
+    #[gpui_kit::test]
+    fn the_keys_page_lists_the_rename_lists_keys(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-keys");
+        ui.press("secondary-,").type_text("rename");
+        let rows = ui.fixed_rows();
+        assert!(
+            rows.iter().any(|r| r.starts_with("Rename the items: ")),
+            "{rows:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_name_typed_before_the_folder_was_read_is_checked_once_it_was(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "list-slow");
+        ui.press("down insert insert").press_now("f2");
+        ui.cx
+            .update_window(ui.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("shift-end", cx);
+                window.input("e.txt", cx);
+            })
+            .unwrap();
+        assert_eq!(ui.label_of("rename-status"), "was a.txt");
+        ui.wait();
+        assert_eq!(
+            ui.label_of("rename-status"),
+            "line 1: \"e.txt\" already exists"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_rename_list_grows_with_the_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zoom-list");
+        ui.press("down insert insert f2").type_text("x");
+        assert_eq!(unscaled(&mut ui), Vec::<String>::new());
     }
 
     #[gpui_kit::test]

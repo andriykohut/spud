@@ -29,6 +29,7 @@ use crate::{
     jobs::{self, JobDone, Jobs, ToggleJobs},
     palette::{self, Palette},
     pane::{self, Changed, Moved, Pane},
+    rename_list::{self, RenameList},
     settings::Store,
     settings_screen::{Closed, OpenSettings, OpenSettingsFile, SettingsScreen, ShowKeys},
     viewer::{CloseViewer, Viewer},
@@ -147,6 +148,8 @@ pub struct Workspace {
     put: Option<Put>,
     /// The open viewer and the pane it was opened from.
     viewer: Option<(Entity<Viewer>, Entity<Pane>)>,
+    /// The open rename list and the pane whose items it names.
+    rename_list: Option<(Entity<RenameList>, Entity<Pane>)>,
     /// The open settings screen and where the focus was before it opened.
     settings: Option<(Entity<SettingsScreen>, FocusHandle)>,
     /// Where what spud remembers between launches goes; `None` when the OS
@@ -228,6 +231,7 @@ impl Workspace {
             recent: Vec::new(),
             put: None,
             viewer: None,
+            rename_list: None,
             settings: None,
             state_file,
             focused,
@@ -346,6 +350,26 @@ impl Workspace {
             pane.update(cx, |pane, cx| pane.put_cursor_on(&shown, cx));
             pane.focus_handle(cx).focus(window, cx);
         }
+        cx.notify();
+    }
+
+    /// Lists the names of the focused pane's marked items to rename them.
+    fn list_names(&mut self, _: &pane::Rename, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.active_and_other(window, cx).0.clone();
+        let paths = pane.read(cx).targets(cx);
+        let list = cx.new(|cx| RenameList::new(paths, window, cx));
+        cx.subscribe_in(&list, window, |this, _, closed, window, cx| {
+            let rename_list::Closed(renames) = closed;
+            if let Some((_, pane)) = this.rename_list.take() {
+                pane.focus_handle(cx).focus(window, cx);
+                if !renames.is_empty() {
+                    pane.update(cx, |pane, cx| pane.rename_all(renames.clone(), window, cx));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        self.rename_list = Some((list, pane));
         cx.notify();
     }
 
@@ -934,6 +958,11 @@ impl Render for Workspace {
             || matches!(window.window_decorations(), Decorations::Client { .. });
         let jobs = self.jobs.clone();
         let theme = cx.theme();
+        // The settings screen opens over the others.
+        let over_panes = (self.settings.as_ref())
+            .map(|(screen, _)| AnyView::from(screen.clone()))
+            .or_else(|| Some(self.viewer.as_ref()?.0.clone().into()))
+            .or_else(|| Some(self.rename_list.as_ref()?.0.clone().into()));
         v_flex()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::switch_pane))
@@ -952,6 +981,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_paths))
             .on_action(cx.listener(Self::quick_view))
             .on_action(cx.listener(Self::close_viewer))
+            .on_action(cx.listener(Self::list_names))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_settings_file))
             .on_action(cx.listener(Self::show_keys))
@@ -980,22 +1010,9 @@ impl Render for Workspace {
                         }),
                 )
             })
-            .map(|this| match (&self.settings, &self.viewer) {
-                (Some((screen, _)), _) => this.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .px(ink::scaled(6.))
-                        .child(screen.clone()),
-                ),
-                (None, Some((viewer, _))) => this.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .px(ink::scaled(6.))
-                        .child(viewer.clone()),
-                ),
-                (None, None) => this
+            .map(|this| match over_panes {
+                Some(view) => this.child(div().flex_1().min_h_0().px(ink::scaled(6.)).child(view)),
+                None => this
                     .child(
                         h_flex()
                             .flex_1()

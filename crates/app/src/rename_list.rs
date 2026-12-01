@@ -1,0 +1,244 @@
+//! The full-window list F2 opens over the file list when several items are
+//! marked: their names as text, a line each, to edit and rename in one go.
+//! The workspace shows it and runs the renames it asks for.
+
+use std::path::PathBuf;
+
+use crate::{jobs::ToggleJobs, theme as ink};
+use gpui_kit::{
+    component::{
+        ActiveTheme as _, h_flex,
+        input::{
+            Editor, EditorState, Enter, Escape, GutterDecoration, GutterDecorationCollection,
+            InputEvent, Position,
+        },
+        v_flex,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use spud_core::bulk::{self, Batch, Checked};
+
+const CONTEXT: &str = "RenameList";
+/// The names' editor, without the fields of its search.
+const NAMES: &str = "RenameList > (Input && mode == editor)";
+
+pub fn bind_keys(cx: &mut App) {
+    // The editor would indent the name.
+    cx.bind_keys([KeyBinding::new("tab", NoAction, Some(NAMES))]);
+}
+
+/// The list is done with: the renames to run, or none.
+pub struct Closed(pub Vec<(PathBuf, PathBuf)>);
+
+pub struct RenameList {
+    /// The name of the folder the items are in.
+    folder: String,
+    batch: Batch,
+    editor: Entity<EditorState>,
+    /// The bars in the gutter beside the lines that changed.
+    bars: GutterDecorationCollection,
+    checked: Checked,
+    /// Whether Escape was pressed once, with edits to lose.
+    leaving: bool,
+    _folder_read: Task<()>,
+}
+
+impl RenameList {
+    /// A list of `paths`, at least one, in one folder.
+    pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let dir = paths[0].parent().map(PathBuf::from).unwrap_or_default();
+        let folder = dir.file_name().map_or_else(
+            || dir.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let batch = Batch::new(paths);
+        let text = batch.text();
+        let editor = cx.new(|cx| {
+            let mut editor = EditorState::new(window, cx)
+                .submit_on_enter(true)
+                .soft_wrap(false)
+                .folding(false)
+                .auto_close(false)
+                .scroll_beyond_last_line(Some(0));
+            editor.set_value(text, window, cx);
+            editor
+        });
+        let bars = editor.update(cx, |e, cx| {
+            e.focus(window, cx);
+            e.create_gutter_decorations_collection(Vec::new(), cx)
+        });
+        cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                this.leaving = false;
+                this.check(cx);
+            }
+        })
+        .detach();
+        // The status line follows the caret.
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        let names = cx
+            .background_executor()
+            .spawn(async move { bulk::names_in(&dir) });
+        let folder_read = cx.spawn(async move |this, cx| {
+            let names = names.await;
+            this.update(cx, |this, cx| {
+                this.batch.set_folder(&names);
+                this.check(cx);
+            })
+            .ok();
+        });
+        Self {
+            folder,
+            batch,
+            editor,
+            bars,
+            checked: Checked::default(),
+            leaving: false,
+            _folder_read: folder_read,
+        }
+    }
+
+    fn check(&mut self, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).value();
+        self.checked = self.batch.check(&text);
+        let theme = cx.theme();
+        let mut start = 0;
+        let mut bars = Vec::new();
+        for (ix, line) in text.split('\n').enumerate() {
+            let Checked { changed, problems } = &self.checked;
+            let problem = problems.binary_search_by_key(&ix, |(at, _)| *at).is_ok();
+            if problem || changed.binary_search(&ix).is_ok() {
+                let color = if problem { theme.danger } else { theme.primary };
+                let range = start..start + line.len();
+                bars.push(GutterDecoration::new(range).with_color(color));
+            }
+            start += line.len() + 1;
+        }
+        self.bars.set(bars, cx);
+        cx.notify();
+    }
+
+    /// Asks for the renames, or goes to the first line in the way of them.
+    fn confirm(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        match self.checked.problems.first() {
+            Some((line, _)) => {
+                let at = Position::new(*line as u32, 0);
+                self.editor
+                    .update(cx, |e, cx| e.set_cursor_position(at, window, cx));
+            }
+            None => {
+                let text = self.editor.read(cx).value();
+                cx.emit(Closed(self.batch.renames(&text)));
+            }
+        }
+    }
+
+    fn cancel(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        let edited = !(self.checked.changed.is_empty() && self.checked.problems.is_empty());
+        if edited && !self.leaving {
+            self.leaving = true;
+            cx.notify();
+        } else {
+            cx.emit(Closed(Vec::new()));
+        }
+    }
+
+    /// What the status line says, and whether it's a problem.
+    fn status(&self, cx: &App) -> (String, bool) {
+        if self.leaving {
+            return ("Esc again drops the new names".into(), false);
+        }
+        if let Some((line, problem)) = self.checked.problems.first() {
+            return (format!("line {}: {problem}", line + 1), true);
+        }
+        let line = self.editor.read(cx).cursor_position().line as usize;
+        if !self.checked.changed.contains(&line) {
+            return (String::new(), false);
+        }
+        let name = self.batch.paths()[line].file_name().unwrap_or_default();
+        (format!("was {}", name.to_string_lossy()), false)
+    }
+}
+
+impl EventEmitter<Closed> for RenameList {}
+
+impl Focusable for RenameList {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
+    }
+}
+
+impl Render for RenameList {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = self.batch.paths().len();
+        let title = format!("Rename {items} items in {}", self.folder);
+        let count = format!("{} of {items} change", self.checked.changed.len());
+        let (status, problem) = self.status(cx);
+        let keys = if cfg!(target_os = "macos") {
+            "⏎ rename · Esc cancel"
+        } else {
+            "Enter rename · Esc cancel"
+        };
+        let bar = |id: &'static str| {
+            h_flex()
+                .id(id)
+                .test_support()
+                .flex_none()
+                .h(ink::scaled(32.))
+                .px(ink::scaled(14.))
+                .gap_4()
+                .text_size(ink::scaled(12.))
+        };
+        let left = |id: &'static str, text: String| {
+            div()
+                .id(id)
+                .aria_label(text.clone())
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(text)
+        };
+        v_flex()
+            .id("rename-list")
+            .key_context(CONTEXT)
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            // The drawer would take the keyboard from behind the list.
+            .on_action(|_: &ToggleJobs, _, _| {})
+            .size_full()
+            .rounded_t(ink::scaled(6.))
+            .bg(rgb(ink::PANE))
+            .child(
+                bar("rename-bar")
+                    .child(left("rename-title", title).font_weight(FontWeight::MEDIUM))
+                    .child(div().flex_none().text_color(rgb(ink::QUIET)).child(keys)),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    Editor::new(&self.editor)
+                        .bordered(false)
+                        .h_full()
+                        .aria_label("New names"),
+                ),
+            )
+            .child(
+                bar("rename-footer")
+                    .text_color(rgb(ink::QUIET))
+                    .child(
+                        left("rename-status", status)
+                            .when(problem, |this| this.text_color(cx.theme().danger)),
+                    )
+                    .child(
+                        div()
+                            .id("rename-count")
+                            .aria_label(count.clone())
+                            .test_support()
+                            .flex_none()
+                            .child(count),
+                    ),
+            )
+            .test_support()
+    }
+}

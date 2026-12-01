@@ -421,6 +421,30 @@ pub const FIXED: &[FixedKeys] = &[
         "Top or bottom",
         Fixed::Actions(&[&viewer::Top, &viewer::Bottom]),
     ),
+    ("Rename list", "Rename the items", Fixed::Keys(&["enter"])),
+    (
+        "Rename list",
+        "Leave without renaming",
+        Fixed::Keys(&["escape"]),
+    ),
+    (
+        "Rename list",
+        "Add a cursor above or below",
+        Fixed::Keys(if cfg!(target_os = "macos") {
+            &["cmd-alt-up", "cmd-alt-down"]
+        } else {
+            &["ctrl-alt-up", "ctrl-alt-down"]
+        }),
+    ),
+    (
+        "Rename list",
+        "Find, or find and replace",
+        Fixed::Keys(if cfg!(target_os = "macos") {
+            &["cmd-f", "cmd-shift-f"]
+        } else {
+            &["ctrl-f", "ctrl-h"]
+        }),
+    ),
     (
         "Jobs drawer",
         "Previous or next job",

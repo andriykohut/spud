@@ -21,6 +21,7 @@ mod layout;
 mod opener;
 mod palette;
 mod pane;
+mod rename_list;
 mod settings;
 mod settings_screen;
 mod theme;
@@ -58,6 +59,7 @@ fn main() {
             workspace::bind_keys(cx);
             jobs::bind_keys(cx);
             viewer::bind_keys(cx);
+            rename_list::bind_keys(cx);
             settings_screen::bind_keys(cx);
             // After every default key, which the settings file's keys build on.
             keys::follow(cx);

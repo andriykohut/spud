@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    ops,
+    bulk, ops,
     recycle::{self, NotBinned},
     transfer::{self, Clash, Placed, Progress, Report, Transfer},
 };
@@ -20,8 +20,8 @@ use crate::{
 pub enum Done {
     /// Sent these items to the Recycle Bin.
     Binned(Vec<PathBuf>),
-    /// Renamed `from` to `to`.
-    Renamed { from: PathBuf, to: PathBuf },
+    /// Renamed these items of one folder, as their old and new paths.
+    Renamed(Vec<(PathBuf, PathBuf)>),
     /// Created these folders, each inside the one before.
     MadeFolders(Vec<PathBuf>),
     /// Copied or moved the items in `placed`, after creating the folders in
@@ -39,7 +39,7 @@ impl Done {
     pub fn folders(&self) -> Vec<PathBuf> {
         let paths: Vec<&PathBuf> = match self {
             Done::Binned(paths) => paths.iter().collect(),
-            Done::Renamed { from, .. } => vec![from],
+            Done::Renamed(renamed) => renamed.iter().map(|(from, _)| from).collect(),
             Done::MadeFolders(made) => made.first().into_iter().collect(),
             Done::Transferred { placed, made, .. } => placed
                 .iter()
@@ -69,20 +69,21 @@ pub fn undo(done: &Done, progress: &Progress) -> Report {
     let mut report = Report::default();
     match done {
         Done::Binned(paths) => restore(paths, &mut report),
-        Done::Renamed { from, to } => {
-            let name = from.file_name().unwrap_or_default().to_string_lossy();
-            match ops::rename(to, &name) {
-                Ok(_) => {}
+        Done::Renamed(renamed) => {
+            let back: Vec<_> = renamed
+                .iter()
+                .map(|(from, to)| (to.clone(), from.clone()))
+                .collect();
+            for (path, e) in bulk::rename(&back).failed {
                 // Gone, or something has its old name.
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
-                    ) =>
-                {
-                    report.left.push(to.clone())
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+                ) {
+                    report.left.push(path);
+                } else {
+                    report.failed.push((path, e.to_string()));
                 }
-                Err(e) => report.failed.push((to.clone(), e.to_string())),
             }
         }
         Done::MadeFolders(made) => report.left.extend(remove_empty(made)),
