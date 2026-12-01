@@ -966,6 +966,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tones = ink::tones(cx);
         let recent = &self.recent;
         let palette = self
             .palette
@@ -1021,7 +1022,7 @@ impl Render for Workspace {
                         .child(
                             div()
                                 .text_size(px(11.))
-                                .text_color(rgb(ink::FAINT))
+                                .text_color(rgb(tones.faint))
                                 .child("SPUD.FM"),
                         )
                         // Its close button (drawn on Linux only) would remove the

@@ -363,6 +363,7 @@ impl Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tones = ink::tones(cx);
         let theme = cx.theme();
         let name = file_name(self.path());
         let body = match &self.shown {
@@ -486,7 +487,12 @@ impl Render for Viewer {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(name.clone()),
                             )
-                            .child(div().flex_none().text_color(rgb(ink::QUIET)).child(details)),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(tones.quiet))
+                                    .child(details),
+                            ),
                     )
                     .child(div().flex_1())
                     .child(ink::legend(cx).flex_none().child(ink::hints(&hints, cx))),

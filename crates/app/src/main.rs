@@ -54,7 +54,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             icon::show_in_dock();
             Store::init(spud_core::settings::dir(), cx);
-            theme::follow_text_size(cx);
+            theme::follow_settings(cx);
             pane::bind_keys(cx);
             workspace::bind_keys(cx);
             jobs::bind_keys(cx);

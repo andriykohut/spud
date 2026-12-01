@@ -105,6 +105,7 @@ impl Picker {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> impl IntoElement + use<> {
+        let tones = ink::tones(cx);
         let settings = Store::get(cx);
         self.shown = ranked(settings.bookmarks(), &self.query);
         let none = settings.bookmarks().is_empty();
@@ -130,14 +131,14 @@ impl Picker {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(ink::QUIET))
+                            .text_color(rgb(tones.quiet))
                             .child(path.clone()),
                     )
                     .when(missing, |row| {
                         row.child(
                             div()
                                 .flex_none()
-                                .text_color(rgb(ink::FAINT))
+                                .text_color(rgb(tones.faint))
                                 .child("missing"),
                         )
                     })
@@ -202,7 +203,7 @@ impl Picker {
                                     .aria_label(make_one.clone())
                                     // In line with the rows' text.
                                     .px(ink::scaled(6.))
-                                    .text_color(rgb(ink::FAINT))
+                                    .text_color(rgb(tones.faint))
                                     .child(make_one.clone())
                                     .test_support()
                             })
@@ -246,6 +247,7 @@ impl Picker {
                         }),
                 )
                 .test_support(),
+            cx,
         )
     }
 }

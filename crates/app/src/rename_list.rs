@@ -171,6 +171,7 @@ impl Focusable for RenameList {
 
 impl Render for RenameList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tones = ink::tones(cx);
         let items = self.batch.paths().len();
         let title = format!("Rename {items} items in {}", self.folder);
         let count = format!("{} of {items} change", self.checked.changed.len());
@@ -224,7 +225,7 @@ impl Render for RenameList {
                     .id("rename-footer")
                     .test_support()
                     .text_size(ink::scaled(12.))
-                    .text_color(rgb(ink::QUIET))
+                    .text_color(rgb(tones.quiet))
                     .children((!status.is_empty()).then(|| {
                         ink::legend(cx).child(
                             left("rename-status", status)

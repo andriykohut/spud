@@ -442,6 +442,7 @@ impl Focusable for SettingsScreen {
 
 impl Render for SettingsScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tones = ink::tones(cx);
         let theme = cx.theme();
         let store = cx.global::<Store>();
         let shown = self.shown(cx);
@@ -492,11 +493,11 @@ impl Render for SettingsScreen {
                     .px(ink::scaled(14.))
                     .cursor_pointer()
                     .text_color(rgb(if current {
-                        ink::BRIGHT
+                        tones.bright
                     } else if searching && !has_matches {
-                        ink::FAINT
+                        tones.faint
                     } else {
-                        ink::QUIET
+                        tones.quiet
                     }))
                     .when(current, |row| {
                         row.child(
@@ -539,9 +540,9 @@ impl Render for SettingsScreen {
                 .pt(ink::scaled(6.))
                 .gap_2()
                 .text_size(ink::scaled(10.5))
-                .text_color(rgb(ink::FAINT))
+                .text_color(rgb(tones.faint))
                 .child(text)
-                .children(note.map(|note| div().text_color(rgb(ink::SEPARATOR)).child(note)))
+                .children(note.map(|note| div().text_color(rgb(tones.separator)).child(note)))
         };
         let mut last_heading: Option<&'static str> = None;
         for (ix, row) in shown.iter().copied().enumerate() {
@@ -573,9 +574,9 @@ impl Render for SettingsScreen {
                     .font_family(mono.clone())
                     .text_size(theme.mono_font_size)
                     .text_color(match () {
-                        _ if lit => rgb(ink::BRIGHT).into(),
+                        _ if lit => rgb(tones.bright).into(),
                         _ if set && !fixed => theme.muted_foreground,
-                        _ => rgb(ink::FAINT).into(),
+                        _ => rgb(tones.faint).into(),
                     })
                     .child(text)
             };
@@ -633,7 +634,7 @@ impl Render for SettingsScreen {
                                         .child(
                                             div()
                                                 .pl(ink::scaled(6.))
-                                                .text_color(rgb(ink::FAINT))
+                                                .text_color(rgb(tones.faint))
                                                 .child(format!("now {winner}'s")),
                                         ),
                                     None => value
@@ -673,9 +674,9 @@ impl Render for SettingsScreen {
                     .gap_2()
                     .when(selected, |row| {
                         row.child(div().absolute().inset_0().bg(rgb(if in_list {
-                            ink::CURSOR
+                            tones.cursor
                         } else {
-                            ink::CURSOR_INACTIVE
+                            tones.cursor_inactive
                         })))
                         .when(in_list, |row| {
                             row.child(
@@ -708,9 +709,9 @@ impl Render for SettingsScreen {
                             .flex_1()
                             .min_w_0()
                             .text_color(rgb(match () {
-                                _ if lit => ink::BRIGHT,
-                                _ if fixed => ink::QUIET,
-                                _ => ink::FILE,
+                                _ if lit => tones.bright,
+                                _ if fixed => tones.quiet,
+                                _ => tones.file,
                             }))
                             .child(label),
                     )
@@ -723,7 +724,7 @@ impl Render for SettingsScreen {
                 div()
                     .px(ink::scaled(22.))
                     .pt(ink::scaled(6.))
-                    .text_color(rgb(ink::FAINT))
+                    .text_color(rgb(tones.faint))
                     .child("No settings match"),
             );
         }
@@ -736,7 +737,7 @@ impl Render for SettingsScreen {
                     .aria_label(note)
                     .px(ink::scaled(22.))
                     .pt(ink::scaled(6.))
-                    .text_color(rgb(ink::FAINT))
+                    .text_color(rgb(tones.faint))
                     .child(note)
                     .test_support(),
             );
@@ -785,7 +786,7 @@ impl Render for SettingsScreen {
                         this.enter_list(&IntoList, window, cx);
                         cx.stop_propagation();
                     }))
-                    .child(ink::field(&self.search)),
+                    .child(ink::field(&self.search, cx)),
             )
             .children(warning.map(|warning| {
                 div()
@@ -835,7 +836,7 @@ impl Render for SettingsScreen {
                     .px(ink::scaled(14.))
                     .gap_2()
                     .text_size(ink::scaled(12.))
-                    .text_color(rgb(ink::QUIET))
+                    .text_color(rgb(tones.quiet))
                     .child(
                         div()
                             .id("settings-file")
@@ -843,12 +844,12 @@ impl Render for SettingsScreen {
                             .test_support()
                             .child(file),
                     )
-                    .child(div().text_color(rgb(ink::SEPARATOR)).child("·"))
+                    .child(div().text_color(rgb(tones.separator)).child("·"))
                     .child(
                         div()
                             .id("open-settings-file")
                             .cursor_pointer()
-                            .hover(|d| d.text_color(rgb(ink::FILE)))
+                            .hover(|d| d.text_color(rgb(tones.file)))
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(OpenSettingsFile.boxed_clone(), cx)
                             })

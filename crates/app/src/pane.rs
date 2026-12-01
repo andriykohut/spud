@@ -324,6 +324,7 @@ impl TableDelegate for Files {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let tones = ink::tones(cx);
         // What the header is called, and each way round as its accessible name says it.
         let (by, name, ways) = match col_ix {
             0 => (SortBy::Name, "Name", ["A to Z", "Z to A"]),
@@ -356,9 +357,9 @@ impl TableDelegate for Files {
             .text_size(ink::scaled(HEADER_TEXT))
             .when(sorted, |th| {
                 th.text_color(rgb(if self.active {
-                    ink::BRIGHT
+                    tones.bright
                 } else {
-                    ink::FOLDER_INACTIVE
+                    tones.folder_inactive
                 }))
             })
             .cursor_pointer()
@@ -383,12 +384,13 @@ impl TableDelegate for Files {
     fn render_empty(
         &mut self,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let tones = ink::tones(cx);
         h_flex()
             .size_full()
             .justify_center()
-            .text_color(rgb(ink::FAINT))
+            .text_color(rgb(tones.faint))
             .child("Empty folder")
     }
 
@@ -399,6 +401,7 @@ impl TableDelegate for Files {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let tones = ink::tones(cx);
         let e = &self.entries[row_ix];
         let theme = cx.theme();
         let lit = self.active && self.cursor == Some(row_ix);
@@ -419,9 +422,9 @@ impl TableDelegate for Files {
                 let faint = HighlightStyle {
                     color: Some(
                         rgb(match (lit, self.active) {
-                            (true, _) => ink::FILE,
-                            (_, true) => ink::FAINT,
-                            (_, false) => ink::SEPARATOR,
+                            (true, _) => tones.file,
+                            (_, true) => tones.faint,
+                            (_, false) => tones.separator,
                         })
                         .into(),
                     ),
@@ -436,9 +439,9 @@ impl TableDelegate for Files {
                 .font_family(theme.mono_font_family.clone())
                 .text_size(theme.mono_font_size)
                 .text_color(match (lit, self.active) {
-                    (true, _) => rgb(ink::BRIGHT).into(),
+                    (true, _) => rgb(tones.bright).into(),
                     (_, true) => theme.muted_foreground,
-                    (_, false) => rgb(ink::QUIET).into(),
+                    (_, false) => rgb(tones.quiet).into(),
                 })
                 .child(StyledText::new(text).with_highlights(fainter))
                 .into_any_element();
@@ -449,11 +452,11 @@ impl TableDelegate for Files {
         let dimmed = |tint: Hsla| if self.active { tint } else { tint.opacity(0.5) };
         let coloured = tint.filter(|_| self.colours);
         let icon_color = match (lit, e.hidden, tint) {
-            (true, ..) => rgb(ink::BRIGHT).into(),
-            (_, true, _) => rgb(ink::QUIET).into(),
+            (true, ..) => rgb(tones.bright).into(),
+            (_, true, _) => rgb(tones.quiet).into(),
             (_, _, Some(tint)) => dimmed(tint),
-            (_, _, None) if self.active => rgb(ink::FILE_INACTIVE).into(),
-            (_, _, None) => rgb(ink::QUIET).into(),
+            (_, _, None) if self.active => rgb(tones.file_inactive).into(),
+            (_, _, None) => rgb(tones.quiet).into(),
         };
         let icon = self.icons.then(|| {
             div()
@@ -483,13 +486,13 @@ impl TableDelegate for Files {
             theme.yellow
         } else {
             match (lit, self.active, e.is_dir) {
-                (true, ..) => rgb(ink::BRIGHT).into(),
-                _ if e.hidden => rgb(ink::QUIET).into(),
+                (true, ..) => rgb(tones.bright).into(),
+                _ if e.hidden => rgb(tones.quiet).into(),
                 _ if coloured.is_some() => coloured.map(dimmed).unwrap_or_default(),
                 (_, true, true) => theme.foreground,
-                (_, true, false) => rgb(ink::FILE).into(),
-                (_, false, true) => rgb(ink::FOLDER_INACTIVE).into(),
-                (_, false, false) => rgb(ink::FILE_INACTIVE).into(),
+                (_, true, false) => rgb(tones.file).into(),
+                (_, false, true) => rgb(tones.folder_inactive).into(),
+                (_, false, false) => rgb(tones.file_inactive).into(),
             }
         };
         // A name too long for its column ends in "…", a folder's in "…/". The
@@ -503,7 +506,7 @@ impl TableDelegate for Files {
                     ..Default::default()
                 },
                 _ => HighlightStyle {
-                    color: Some(rgb(ink::FAINT).into()),
+                    color: Some(rgb(tones.faint).into()),
                     ..Default::default()
                 },
             };
@@ -567,11 +570,12 @@ impl TableDelegate for Files {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
+        let tones = ink::tones(cx);
         let theme = cx.theme();
         let (fill, tick) = if self.active {
-            (ink::CURSOR, theme.blue)
+            (tones.cursor, theme.blue)
         } else {
-            (ink::CURSOR_INACTIVE, rgb(ink::TICK_INACTIVE).into())
+            (tones.cursor_inactive, rgb(tones.tick_inactive).into())
         };
         let marked = theme.yellow;
         let accent = theme.blue;
@@ -746,6 +750,7 @@ impl TableDelegate for Files {
 /// A kind's icon as an SVG, what the icon is called for those who can't see
 /// it, and the kind's colour if it has one.
 fn kind_look(kind: Kind, cx: &App) -> (&'static [u8], &'static str, Option<Hsla>) {
+    let tones = ink::tones(cx);
     macro_rules! icon {
         ($name:literal) => {
             include_bytes!(concat!("../icons/kinds/", $name, ".svg")).as_slice()
@@ -754,12 +759,12 @@ fn kind_look(kind: Kind, cx: &App) -> (&'static [u8], &'static str, Option<Hsla>
     let tint = |color: u32| Some(rgb(color).into());
     match kind {
         Kind::Folder => (icon!("folder"), "folder", Some(cx.theme().blue)),
-        Kind::Code => (icon!("file-code"), "code", tint(ink::CODE)),
+        Kind::Code => (icon!("file-code"), "code", tint(tones.code)),
         Kind::Document => (icon!("file-text"), "document", None),
-        Kind::Picture => (icon!("image"), "picture", tint(ink::PICTURE)),
-        Kind::Video => (icon!("film"), "video", tint(ink::MEDIA)),
-        Kind::Audio => (icon!("music"), "audio", tint(ink::MEDIA)),
-        Kind::Archive => (icon!("package"), "archive", tint(ink::ARCHIVE)),
+        Kind::Picture => (icon!("image"), "picture", tint(tones.picture)),
+        Kind::Video => (icon!("film"), "video", tint(tones.media)),
+        Kind::Audio => (icon!("music"), "audio", tint(tones.media)),
+        Kind::Archive => (icon!("package"), "archive", tint(tones.archive)),
         Kind::Other => (icon!("file"), "file", None),
     }
 }
@@ -2786,6 +2791,7 @@ impl Focusable for Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tones = ink::tones(cx);
         // The pane keeps its focused look while its own prompt, bar or path field has the keys.
         let active = self.focus_handle(cx).contains_focused(window, cx)
             || self.prompt_focus.is_focused(window)
@@ -2932,7 +2938,7 @@ impl Render for Pane {
         let here = if active {
             theme.foreground
         } else {
-            rgb(ink::FOLDER_INACTIVE).into()
+            rgb(tones.folder_inactive).into()
         };
 
         v_flex()
@@ -3077,7 +3083,7 @@ impl Render for Pane {
                     .gap_0()
                     .overflow_hidden()
                     .text_size(ink::scaled(PATH_TEXT))
-                    .text_color(rgb(ink::QUIET))
+                    .text_color(rgb(tones.quiet))
                     .map(|bar| match &self.go_to {
                         Some(go_to) => {
                             let nowhere = go_to.missing && go_to.suggestions.is_empty();
@@ -3123,7 +3129,7 @@ impl Render for Pane {
                                             .child(
                                                 div()
                                                     .mx(ink::scaled(6.))
-                                                    .text_color(rgb(ink::SEPARATOR))
+                                                    .text_color(rgb(tones.separator))
                                                     .child(MAIN_SEPARATOR.to_string()),
                                             )
                                     })
@@ -3220,7 +3226,7 @@ impl Render for Pane {
                             .px(ink::scaled(14.))
                             .gap_2()
                             .text_size(ink::scaled(12.))
-                            .text_color(rgb(ink::FILE))
+                            .text_color(rgb(tones.file))
                             .child(label)
                             .child(name_field(input, message, cx))
                             .when_some(on_clash, |bar, on_clash| {
@@ -3252,7 +3258,7 @@ impl Render for Pane {
                             // What doesn't fit ends in "…"; the position on the right stays whole.
                             .font_family(mono)
                             .text_size(theme.mono_font_size)
-                            .text_color(rgb(ink::QUIET))
+                            .text_color(rgb(tones.quiet))
                             .map(|status| match &hint {
                                 // While files are dragged over the pane, it says only where they'd go.
                                 Some(hint) => status.child(
@@ -3354,6 +3360,7 @@ impl Pane {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let tones = ink::tones(cx);
         // Whole pixels throughout: the layout rounds to them, and fractions would add up past
         // the row's end.
         let scaled = |pixels: f32| ink::scaled_px(pixels, window).round();
@@ -3423,12 +3430,12 @@ impl Pane {
             (cx.theme().foreground, cx.theme().blue)
         } else {
             (
-                rgb(ink::FOLDER_INACTIVE).into(),
-                rgb(ink::TICK_INACTIVE).into(),
+                rgb(tones.folder_inactive).into(),
+                rgb(tones.tick_inactive).into(),
             )
         };
         let surface = cx.theme().background;
-        let faint = rgb(ink::FAINT);
+        let faint = rgb(tones.faint);
         let closable = self.tabs.len() > 1;
         let more = |id: &'static str, mark: &'static str| {
             div()
@@ -3522,7 +3529,7 @@ impl Pane {
                     .overflow_x_scroll()
                     .track_scroll(&self.tab_scroll)
                     .text_size(ink::scaled(PATH_TEXT))
-                    .text_color(rgb(ink::QUIET))
+                    .text_color(rgb(tones.quiet))
                     .children(tabs),
             )
             .when(more_left, |row| {
@@ -3536,6 +3543,7 @@ impl Pane {
     /// The folders the typed path could be heading for, listed under the path
     /// bar; `None` while there are none.
     fn suggestion_list(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let tones = ink::tones(cx);
         let go_to = self.go_to.as_ref()?;
         if go_to.suggestions.is_empty() {
             return None;
@@ -3553,10 +3561,10 @@ impl Pane {
                 .py(ink::scaled(4.))
                 .rounded(ink::scaled(4.))
                 .border_1()
-                .border_color(rgb(ink::FRAME))
-                .bg(rgb(ink::FIELD))
+                .border_color(rgb(tones.frame))
+                .bg(rgb(tones.field))
                 .text_size(ink::scaled(12.))
-                .text_color(rgb(ink::FILE))
+                .text_color(rgb(tones.file))
                 .children(go_to.suggestions.iter().take(SUGGESTIONS).enumerate().map(
                     |(ix, name)| {
                         row()
@@ -3565,12 +3573,12 @@ impl Pane {
                             .test_support()
                             .cursor_pointer()
                             .when(go_to.picked == Some(ix), |row| {
-                                row.bg(rgb(ink::CURSOR)).text_color(rgb(ink::BRIGHT))
+                                row.bg(rgb(tones.cursor)).text_color(rgb(tones.bright))
                             })
                             .child(name.clone())
                             .child(
                                 div()
-                                    .text_color(rgb(ink::FAINT))
+                                    .text_color(rgb(tones.faint))
                                     .child(MAIN_SEPARATOR.to_string()),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -3584,7 +3592,7 @@ impl Pane {
                 .when(more > 0, |list| {
                     list.child(
                         row()
-                            .text_color(rgb(ink::FAINT))
+                            .text_color(rgb(tones.faint))
                             .child(format!("{more} more")),
                     )
                 }),
@@ -3733,7 +3741,7 @@ fn name_field(input: &Entity<InputState>, message: Option<Message>, cx: &App) ->
         .key_context(FIELD)
         .flex_1()
         .gap_2()
-        .child(div().flex_1().child(ink::field(input)))
+        .child(div().flex_1().child(ink::field(input, cx)))
         .children(message.map(|message| {
             let (id, color, text) = match message {
                 Message::Problem(text) => ("name-problem", theme.danger, text),
@@ -4146,7 +4154,7 @@ mod tests {
                 gpui_kit::init(cx);
                 crate::theme::init(cx);
                 Store::init(Some(config.clone()), cx);
-                crate::theme::follow_text_size(cx);
+                crate::theme::follow_settings(cx);
                 crate::settings_screen::bind_keys(cx);
                 bind_keys(cx);
                 crate::workspace::bind_keys(cx);
@@ -11706,6 +11714,62 @@ mod tests {
         fn icons(&mut self) -> Vec<String> {
             (0..8usize).map(|row| self.left(("icon", row))).collect()
         }
+    }
+
+    impl Ui<'_> {
+        /// The background spud is drawn on, in UI Kit's parts and in its own.
+        fn background(&self) -> [Hsla; 2] {
+            self.cx.update(|cx| {
+                let own: Hsla = rgb(ink::tones(cx).background).into();
+                [cx.theme().background, own]
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_screen_steps_through_the_colour_schemes(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "schemes");
+        ui.press("secondary-,")
+            .type_text("colour scheme")
+            .press("down");
+        for scheme in &spud_core::scheme::ALL {
+            assert_eq!(
+                ui.settings_rows(),
+                [format!("Colour scheme: {}", scheme.label)]
+            );
+            let wanted: Hsla = rgb(scheme.palette.background).into();
+            assert_eq!(ui.background(), [wanted; 2], "{}", scheme.label);
+            ui.press("right");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_colour_scheme_in_the_settings_file_is_drawn_from_the_start(cx: &mut TestAppContext) {
+        let text = "[look]\nscheme = \"gruvbox\"\ntext_size = 20\n";
+        let mut ui = Ui::open_in_set(cx, sample_dir("scheme-start"), text);
+        assert_eq!(ui.background(), [rgb(0x1d2021).into(); 2]);
+        let path = ui.left_bounds("pane-path").unwrap().size.height;
+        assert!(
+            (path - px(ink::LEGEND * 20. / 12.)).abs() < px(1.),
+            "{path:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_colour_scheme_put_in_the_settings_file_keeps_the_text_size(cx: &mut TestAppContext) {
+        let size = "[look]\ntext_size = 20\n";
+        let mut ui = Ui::open_in_set(cx, sample_dir("scheme-edit"), size);
+        ui.edit_settings(&format!("{size}scheme = \"paper\"\n"));
+        assert!(
+            ui.until(|ui| ui.background() == [rgb(0xf6f4ef).into(); 2]),
+            "{:?}",
+            ui.background()
+        );
+        let path = ui.left_bounds("pane-path").unwrap().size.height;
+        assert!(
+            (path - px(ink::LEGEND * 20. / 12.)).abs() < px(1.),
+            "{path:?}"
+        );
     }
 
     #[gpui_kit::test]

@@ -12,6 +12,7 @@ pub mod kind;
 mod marks;
 pub mod ops;
 pub mod recycle;
+pub mod scheme;
 pub mod settings;
 pub mod sort;
 pub mod state;

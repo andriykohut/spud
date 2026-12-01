@@ -213,7 +213,7 @@ impl Picker {
             }
             CommandItem::new()
                 .label(row.title.clone())
-                .child(move |_, _| row.element(i))
+                .child(move |_, cx| row.element(i, cx))
         });
         let [go, new_tab, eject] = if cfg!(target_os = "macos") {
             ["⏎ go", "⌘⏎ new tab", "⌘E eject"]
@@ -290,6 +290,7 @@ impl Picker {
                         }),
                 )
                 .test_support(),
+            cx,
         )
     }
 }
@@ -343,12 +344,13 @@ impl Row {
         .join(" ")
     }
 
-    fn element(&self, ix: usize) -> impl IntoElement + use<> {
+    fn element(&self, ix: usize, cx: &App) -> impl IntoElement + use<> {
+        let tones = ink::tones(cx);
         let quiet = |text: &str| {
             (!text.is_empty()).then(|| {
                 div()
                     .flex_none()
-                    .text_color(rgb(ink::QUIET))
+                    .text_color(rgb(tones.quiet))
                     .child(text.to_string())
             })
         };
@@ -356,7 +358,7 @@ impl Row {
             (!text.is_empty()).then(|| {
                 div()
                     .flex_none()
-                    .text_color(rgb(ink::FAINT))
+                    .text_color(rgb(tones.faint))
                     .child(text.to_string())
             })
         };
@@ -371,7 +373,7 @@ impl Row {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(rgb(ink::QUIET))
+                    .text_color(rgb(tones.quiet))
                     .child(self.place.clone()),
             )
             .children(quiet(&self.file_system))

@@ -728,6 +728,7 @@ impl Jobs {
         focused: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let tones = ink::tones(cx);
         let theme = cx.theme();
         let (fraction, status) = job.status();
         let (verb, what, to) = job.parts();
@@ -808,7 +809,7 @@ impl Jobs {
                 div()
                     .w(ink::scaled(120.))
                     .h(ink::scaled(2.))
-                    .bg(rgb(ink::CURSOR))
+                    .bg(rgb(tones.cursor))
                     .child(div().h_full().bg(fill).w(relative(fraction))),
             )
             .child(
@@ -849,7 +850,7 @@ impl Jobs {
                     .gap_3()
                     .font_family(mono)
                     .text_size(theme.mono_font_size)
-                    .text_color(rgb(ink::QUIET))
+                    .text_color(rgb(tones.quiet))
                     .child(div().flex_1())
                     .child(
                         div()
@@ -879,6 +880,7 @@ impl Jobs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<impl IntoElement + use<>> {
+        let tones = ink::tones(cx);
         let focused = self.focus.is_focused(window);
         let theme = cx.theme();
         let Some(job) = self.list.get(self.selected) else {
@@ -927,7 +929,7 @@ impl Jobs {
                     .pl(ink::scaled(CONFLICT_INDENT))
                     .pr(ink::scaled(14.))
                     .gap_3()
-                    .text_color(rgb(ink::FILE))
+                    .text_color(rgb(tones.file))
                     .when(focused && self.conflict == Some(i), |row| {
                         row.bg(theme.accent)
                     })
@@ -1196,6 +1198,7 @@ impl Focusable for Jobs {
 
 impl Render for Jobs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tones = ink::tones(cx);
         let focused = self.focus.is_focused(window);
         let rows: Vec<_> = self
             .list
@@ -1240,7 +1243,7 @@ impl Render for Jobs {
                     div()
                         .w(ink::scaled(140.))
                         .h(ink::scaled(2.))
-                        .bg(rgb(ink::CURSOR))
+                        .bg(rgb(tones.cursor))
                         .child(div().h_full().bg(theme.blue).w(relative(fraction)))
                 }))
                 .children(jobs_key)
@@ -1342,7 +1345,7 @@ impl Render for Jobs {
                                             .text_color(if focused {
                                                 theme.blue
                                             } else {
-                                                rgb(ink::QUIET).into()
+                                                rgb(tones.quiet).into()
                                             })
                                             .child("Jobs"),
                                     )

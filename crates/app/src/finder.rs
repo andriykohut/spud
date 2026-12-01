@@ -106,6 +106,7 @@ impl Finder {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> impl IntoElement + use<> {
+        let tones = ink::tones(cx);
         self.search.tick();
         self.shown = self.search.rows(ROWS);
         let theme = cx.theme();
@@ -204,7 +205,7 @@ impl Finder {
                                         .id("finder-count")
                                         .aria_label(count.clone())
                                         .flex_none()
-                                        .text_color(rgb(ink::QUIET))
+                                        .text_color(rgb(tones.quiet))
                                         .child(count.clone())
                                         .test_support(),
                                 )
@@ -238,6 +239,7 @@ impl Finder {
                         }),
                 )
                 .test_support(),
+            cx,
         )
     }
 }

@@ -21,7 +21,7 @@ use std::{
 use ignore::gitignore::GitignoreBuilder;
 use toml_edit::{DocumentMut, Item};
 
-use crate::find::Skip;
+use crate::{find::Skip, scheme};
 
 /// A group of settings, shown as one page of the settings screen and
 /// written as one table of the file.
@@ -157,6 +157,18 @@ pub const TEXT_SIZE: Setting = Setting {
     words: "font zoom scale bigger smaller larger",
 };
 
+/// The colours spud is drawn in.
+pub const SCHEME: Setting = Setting {
+    key: "scheme",
+    page: Page::Look,
+    label: "Colour scheme",
+    kind: Kind::Choice {
+        options: &scheme::OPTIONS,
+        default: 0,
+    },
+    words: "color theme palette dark light mode",
+};
+
 /// Whether the file list draws an icon for each item's kind before its name.
 pub const ICONS: Setting = Setting {
     key: "icons",
@@ -191,13 +203,14 @@ pub const SKIP: &str = "skip";
 pub const DEFAULT_SKIP: [&str; 4] = [".git", ".hg", ".svn", "node_modules"];
 
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 9] = [
+pub const ALL: [&Setting; 10] = [
     &REOPEN,
     &SHOW_HIDDEN,
     &FOLDERS_ON_TOP,
     &DEFAULT_SORT,
     &TABS,
     &TEXT_SIZE,
+    &SCHEME,
     &ICONS,
     &COLOUR_BY_KIND,
     &USE_GITIGNORE,

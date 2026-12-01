@@ -213,6 +213,7 @@ impl Palette {
                     }),
             )
             .test_support(),
+            cx,
         )
     }
 }
