@@ -19,7 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::{
         ActiveTheme as _, FocusableExt as _, Sizable as _, h_flex,
-        input::{Input, InputEvent, InputState, MoveDown, MoveUp, Position},
+        input::{InputEvent, InputState, MoveDown, MoveUp, Position},
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_flex,
     },
@@ -3598,7 +3598,7 @@ fn name_field(input: &Entity<InputState>, message: Option<Message>, cx: &App) ->
         .key_context(FIELD)
         .flex_1()
         .gap_2()
-        .child(div().flex_1().child(Input::new(input).small()))
+        .child(div().flex_1().child(ink::field(input, cx)))
         .children(message.map(|message| {
             let (id, color, text) = match message {
                 Message::Problem(text) => ("name-problem", theme.danger, text),

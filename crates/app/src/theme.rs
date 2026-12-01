@@ -13,7 +13,10 @@
 use std::borrow::Cow;
 
 use gpui_kit::{
-    component::{ActiveTheme as _, Theme, ThemeRegistry},
+    component::{
+        ActiveTheme as _, Sizable as _, Theme, ThemeRegistry,
+        input::{Input, InputState},
+    },
     *,
 };
 use spud_core::settings::TEXT_SIZE;
@@ -58,6 +61,17 @@ pub(crate) const QUIET: u32 = 0x5b616b;
 pub(crate) const FAINT: u32 = 0x4d525b;
 /// The separators between a path's parts.
 pub(crate) const SEPARATOR: u32 = 0x33373e;
+
+/// A one-line text field in Ink's look: an inset in the window background's
+/// tone, with neither a border nor a focus ring, its text the size of the
+/// text around it.
+pub(crate) fn field(input: &Entity<InputState>, cx: &App) -> Input {
+    Input::new(input)
+        .small()
+        .bordered(false)
+        .bg(cx.theme().background)
+        .text_size(rems(1.))
+}
 
 /// Registers the bundled fonts and makes Ink the app's theme.
 ///

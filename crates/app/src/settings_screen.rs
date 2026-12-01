@@ -13,8 +13,8 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Sizable as _, h_flex,
-        input::{Input, InputEvent, InputState, MoveDown},
+        ActiveTheme as _, h_flex,
+        input::{InputEvent, InputState, MoveDown},
         kbd::Kbd,
         v_flex,
     },
@@ -777,7 +777,7 @@ impl Render for SettingsScreen {
                         this.enter_list(&IntoList, window, cx);
                         cx.stop_propagation();
                     }))
-                    .child(Input::new(&self.search).small()),
+                    .child(ink::field(&self.search, cx)),
             )
             .children(warning.map(|warning| {
                 div()
