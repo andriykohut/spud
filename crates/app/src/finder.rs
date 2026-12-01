@@ -17,7 +17,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use spud_core::find::{Row, Search, Skip, grouped};
+use spud_core::find::{LiveSearch, Row, Skip, grouped};
 
 use crate::{
     pane::{Pane, tab_name},
@@ -46,7 +46,7 @@ pub struct Finder {
     query: String,
     /// Whether it skips nothing, after Ctrl+I.
     all: bool,
-    search: Search,
+    search: LiveSearch,
     /// The rows as last drawn, so a picked row maps back to its item.
     shown: Vec<Row>,
     _wake: Task<()>,
@@ -107,8 +107,8 @@ impl Finder {
         cx: &mut Context<Workspace>,
     ) -> impl IntoElement + use<> {
         let tones = ink::tones(cx);
-        self.search.tick();
-        self.shown = self.search.rows(ROWS);
+        let results = self.search.results();
+        self.shown = results.rows;
         let theme = cx.theme();
         let accent = theme.blue;
         let items = self.shown.iter().enumerate().map(|(i, row)| {
@@ -135,11 +135,11 @@ impl Finder {
             })
         });
         let count: SharedString = Count {
-            found: self.search.found(),
-            matched: self.search.matched(),
+            found: results.found,
+            matched: results.matched,
             typed: !self.query.is_empty(),
-            walking: self.search.walking(),
-            busy: self.search.busy(),
+            walking: results.walking,
+            busy: results.busy,
             all: self.all,
         }
         .line()
@@ -282,11 +282,16 @@ impl Count {
 /// Starts searching `root`, skipping what `skip` says. The task redraws
 /// the workspace as the search's news comes, no more often than [`SETTLE`]
 /// allows; drawing the finder takes the news in.
-fn start(root: &std::path::Path, skip: &Skip, cx: &mut Context<Workspace>) -> (Search, Task<()>) {
+fn start(
+    root: &std::path::Path,
+    skip: &Skip,
+    cx: &mut Context<Workspace>,
+) -> (LiveSearch, Task<()>) {
     let (news, mut heard) = mpsc::unbounded::<()>();
-    let search = Search::start(
+    let search = LiveSearch::start(
         root,
         skip,
+        ROWS,
         Arc::new(move || {
             news.unbounded_send(()).ok();
         }),

@@ -1,8 +1,8 @@
 //! Finding files and folders by name anywhere under a folder, as fzf does.
 //! A walk on background threads hands every path below the folder to a
 //! matcher that ranks them against what's typed on threads of its own, so
-//! the best matches show while the walk is still going and typing never
-//! waits on it.
+//! the best matches show while the walk is still going. A [`LiveSearch`]
+//! drives them from another thread still, so typing never waits on either.
 //!
 //! What a search leaves out is a [`Skip`]: what `.gitignore` files skip, a
 //! list of gitignore-style lines, and hidden items.
@@ -10,10 +10,11 @@
 use std::{
     path::{MAIN_SEPARATOR, Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 use ignore::{
@@ -25,6 +26,10 @@ use nucleo::{
     pattern::{CaseMatching, Normalization},
 };
 use unicode_normalization::{UnicodeNormalization as _, is_nfc};
+
+/// How long a [`LiveSearch`] waits between looks at what's been found and
+/// matched; a typed query is taken up at once.
+const PACE: Duration = Duration::from_millis(16);
 
 /// What a search leaves out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,7 +185,9 @@ impl Search {
     }
 
     /// Takes in what the walk and the matcher have done since the last
-    /// tick, without waiting for them; `true` when the matches changed.
+    /// tick; `true` when the matches changed. After a changed query it waits
+    /// for the matcher to give up the old one, which takes longer the more
+    /// items there are.
     pub fn tick(&mut self) -> bool {
         // Read before the matcher takes in the items: the walk pushes its last one before
         // it ends, so once ended, this tick has them all.
@@ -243,6 +250,139 @@ impl Search {
                 }
             })
             .collect()
+    }
+}
+
+/// What a [`LiveSearch`] has found so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Results {
+    /// The best matches, best first: see [`Search::rows`].
+    pub rows: Vec<Row>,
+    /// How many items the walk has found.
+    pub found: u32,
+    /// How many of them match.
+    pub matched: u32,
+    /// Whether the walk is still going.
+    pub walking: bool,
+    /// Whether the walk is still going, or what was typed last isn't matched
+    /// against everything found yet.
+    pub busy: bool,
+}
+
+/// A [`Search`] run on a thread of its own, for a caller that mustn't wait:
+/// [`Search::tick`] can wait a while for the matcher among many items. Runs
+/// from [`LiveSearch::start`] until it's dropped.
+pub struct LiveSearch {
+    shared: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    /// Told when a query is typed and when to stop.
+    asked: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// What was typed since the search last took it up.
+    query: Option<String>,
+    stop: bool,
+    results: Results,
+}
+
+impl Shared {
+    // Nothing panics while holding it, so it's never poisoned.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+}
+
+impl LiveSearch {
+    /// Starts a [`Search`] of `root` keeping the best `most` rows. `notify`
+    /// is called from the search's thread whenever there are new
+    /// [`LiveSearch::results`], and can still be called briefly after the
+    /// search is dropped.
+    pub fn start(
+        root: &Path,
+        skip: &Skip,
+        most: u32,
+        notify: Arc<dyn Fn() + Send + Sync>,
+    ) -> LiveSearch {
+        let shared = Arc::new(Shared::default());
+        {
+            let results = &mut shared.lock().results;
+            (results.walking, results.busy) = (true, true);
+        }
+        thread::spawn({
+            let (root, skip, shared) = (root.to_path_buf(), skip.clone(), shared.clone());
+            move || {
+                // Looked at every `PACE` while busy, so it needn't tell its own news.
+                let mut search = Search::start(&root, &skip, Arc::new(|| {}));
+                loop {
+                    let mut state = shared.lock();
+                    if search.busy() {
+                        state = shared
+                            .asked
+                            .wait_timeout_while(state, PACE, |s| s.query.is_none() && !s.stop)
+                            .unwrap()
+                            .0;
+                    } else {
+                        state = shared
+                            .asked
+                            .wait_while(state, |s| s.query.is_none() && !s.stop)
+                            .unwrap();
+                    }
+                    if state.stop {
+                        return;
+                    }
+                    let query = state.query.take();
+                    drop(state);
+                    if let Some(query) = query {
+                        search.set_query(&query);
+                    }
+                    search.tick();
+                    let mut results = Results {
+                        rows: search.rows(most),
+                        found: search.found(),
+                        matched: search.matched(),
+                        walking: search.walking(),
+                        busy: search.busy(),
+                    };
+                    let mut state = shared.lock();
+                    results.busy |= state.query.is_some();
+                    let news = state.results != results;
+                    state.results = results;
+                    drop(state);
+                    if news {
+                        notify();
+                    }
+                }
+            }
+        });
+        LiveSearch { shared }
+    }
+
+    /// Matches against `query` from now on: see [`Search::set_query`].
+    pub fn set_query(&self, query: &str) {
+        let mut state = self.shared.lock();
+        state.query = Some(query.to_string());
+        state.results.busy = true;
+        drop(state);
+        self.shared.asked.notify_one();
+    }
+
+    /// What's found so far. Until they're no longer busy, the rows may be
+    /// those of what was typed before.
+    pub fn results(&self) -> Results {
+        self.shared.lock().results.clone()
+    }
+}
+
+impl Drop for LiveSearch {
+    fn drop(&mut self) {
+        self.shared.lock().stop = true;
+        self.shared.asked.notify_one();
     }
 }
 
@@ -588,6 +728,83 @@ mod tests {
         settled(&mut search);
         assert_eq!(search.matched(), 1);
         assert_eq!(search.rows(10)[0].shown, sep("z/needle.txt"));
+    }
+
+    #[test]
+    fn typing_never_waits_for_the_matcher() {
+        let root = tree("no-wait", &["a.txt", "b.txt"]);
+        let held = Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new()));
+        let hold = held.clone();
+        // Whichever thread tells the news is stuck in it.
+        let notify = Arc::new(move || {
+            let (held, freed) = &*hold;
+            let held = held.lock().unwrap();
+            drop(freed.wait_while(held, |held| *held).unwrap());
+        });
+        let search = LiveSearch::start(&root, &usual(), 10, notify);
+        let (typed, done) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for query in ["a", "ab", "a"] {
+                search.results();
+                // Time for the matcher to finish and get stuck.
+                thread::sleep(Duration::from_millis(50));
+                search.set_query(query);
+                search.results();
+            }
+            typed.send(()).unwrap();
+        });
+        let typing = done.recv_timeout(Duration::from_secs(5));
+        *held.0.lock().unwrap() = false;
+        held.1.notify_all();
+        assert!(typing.is_ok(), "typing waited for the matcher");
+    }
+
+    #[test]
+    fn rows_no_longer_busy_are_those_of_what_was_typed_last() {
+        let root = tree("live", &["one.txt", "two.txt"]);
+        let (tell, news) = std::sync::mpsc::channel();
+        let notify = Arc::new(move || {
+            tell.send(()).ok();
+        });
+        let search = LiveSearch::start(&root, &usual(), 10, notify);
+        for round in 0..60 {
+            let [first, last] = [["two", "one"], ["one", "two"]][round % 2];
+            search.set_query(first);
+            // The search has it, or is at work on it, when the next one is typed.
+            let typed = Instant::now();
+            while typed.elapsed() < Duration::from_micros(round as u64 * 5) {}
+            search.set_query(last);
+            let results = loop {
+                let results = search.results();
+                if !results.busy {
+                    break results;
+                }
+                news.recv_timeout(Duration::from_secs(5))
+                    .expect("no news of the rows");
+            };
+            let rows: Vec<_> = results.rows.iter().map(|row| row.shown.clone()).collect();
+            assert_eq!(rows, [format!("{last}.txt")]);
+            assert_eq!((results.matched, results.found), (1, 2));
+            assert!(!results.walking);
+        }
+    }
+
+    #[test]
+    fn a_dropped_live_search_ends_its_thread() {
+        let root = tree("live-drop", &["a"]);
+        let notify = quiet();
+        let search = LiveSearch::start(&root, &usual(), 10, notify.clone());
+        let start = Instant::now();
+        while search.results().busy {
+            assert!(start.elapsed() < Duration::from_secs(5), "never settled");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(search);
+        // The thread holds the other one for as long as it runs.
+        while Arc::strong_count(&notify) > 1 {
+            assert!(start.elapsed() < Duration::from_secs(5), "still running");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[cfg(windows)]
