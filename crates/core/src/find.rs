@@ -101,7 +101,9 @@ impl Search {
     /// lock [`Search::tick`] may wait on, and it can still be called briefly
     /// after the search is dropped. A folder that can't be read, `root`
     /// included, is skipped without a word. Symlinked folders are listed but
-    /// not followed, and the walk stays on `root`'s drive.
+    /// not followed, and the walk stays on `root`'s drive; on a Mac it leaves
+    /// out `/System/Volumes/Data`, whose folders `/` shows, unless it starts
+    /// inside it.
     pub fn start(root: &Path, skip: &Skip, notify: Arc<dyn Fn() + Send + Sync>) -> Search {
         let mut config = Config::DEFAULT;
         config.set_match_paths();
@@ -442,9 +444,13 @@ fn walker(root: &Path, skip: &Skip) -> WalkBuilder {
             .map(|lines| lines.matched(path, is_dir))
             .find(|found| !found.is_none())
             .is_some_and(|found| found.is_ignore());
+        // A Mac's data volume is mounted there under the same device number as `/`, where
+        // firmlinks already show its folders (`/Users`, `/Applications`).
+        let shown_at_root = cfg!(target_os = "macos") && path == Path::new("/System/Volumes/Data");
         !(hidden && hidden_entry(entry))
             && !patterns.matched(path, is_dir).is_ignore()
             && !skipped_above
+            && !shown_at_root
     });
     walker
 }
@@ -1086,6 +1092,31 @@ mod tests {
         settled(&mut search);
         assert_eq!(search.found(), 0);
         assert!(search.rows(10).is_empty());
+    }
+
+    /// Lists the Mac's data volume no deeper than `levels` below the
+    /// searched folder, as it holds everyone's files.
+    #[cfg(target_os = "macos")]
+    fn down_to(levels: usize) -> Skip {
+        Skip {
+            patterns: vec!["/*".repeat(levels + 1)],
+            ..Skip::nothing()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_data_volume_isnt_walked_again_where_its_also_mounted() {
+        let volumes = Path::new("/System/Volumes");
+        let found = find(volumes, &down_to(2), "data/users");
+        assert_eq!(found, Vec::<String>::new());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_data_volume_is_searched_from_inside() {
+        let data = Path::new("/System/Volumes/Data");
+        assert_eq!(find(data, &down_to(1), "^Users/$"), ["Users/"]);
     }
 
     #[test]
