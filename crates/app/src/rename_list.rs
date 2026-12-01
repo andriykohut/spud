@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use crate::{jobs::ToggleJobs, theme as ink};
+use crate::theme as ink;
 use gpui_kit::{
     component::{
         ActiveTheme as _, h_flex,
@@ -205,8 +205,6 @@ impl Render for RenameList {
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
-            // The drawer would take the keyboard from behind the list.
-            .on_action(|_: &ToggleJobs, _, _| {})
             .size_full()
             .rounded_t(ink::scaled(6.))
             .bg(rgb(ink::PANE))

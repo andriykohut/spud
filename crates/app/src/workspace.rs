@@ -924,6 +924,10 @@ impl Workspace {
     }
 
     fn toggle_jobs(&mut self, _: &ToggleJobs, window: &mut Window, cx: &mut Context<Self>) {
+        // The drawer isn't drawn behind these, so it would take the keyboard unseen.
+        if self.settings.is_some() || self.viewer.is_some() || self.rename_list.is_some() {
+            return;
+        }
         self.jobs.update(cx, |jobs, cx| jobs.toggle(window, cx));
     }
 

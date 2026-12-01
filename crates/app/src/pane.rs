@@ -6689,6 +6689,26 @@ mod tests {
         assert!(ui.binned().is_empty());
     }
 
+    #[gpui_kit::test]
+    fn the_jobs_key_leaves_the_viewer_the_keyboard(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "view-jobs");
+        ui.press("down space").press("secondary-j").press("right");
+        assert!(
+            ui.viewer_title().starts_with("b.txt"),
+            "{}",
+            ui.viewer_title()
+        );
+        ui.press("escape");
+        assert!(!ui.shows("viewer"));
+    }
+
+    #[gpui_kit::test]
+    fn the_jobs_key_leaves_the_settings_screen_the_keyboard(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "set-jobs");
+        ui.press("secondary-,").press("secondary-j").press("escape");
+        assert!(!ui.shows("settings"));
+    }
+
     /// A pane whose `a.txt` says "new", with an `a.txt` saying "old file" in the right pane.
     fn clash<'a>(cx: &'a mut TestAppContext, name: &str) -> Ui<'a> {
         let ui = Ui::open(cx, name);
