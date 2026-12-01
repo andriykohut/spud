@@ -76,7 +76,9 @@ pub(crate) fn init(cx: &mut App) {
         .load_themes_from_str(include_str!("ink.json"))
         .expect("ink.json");
     let ink = registry.themes()["Ink"].clone();
-    Theme::global_mut(cx).apply_config(&ink);
+    // `update` also hands the colours to the parts of UI Kit that keep their own copy, such
+    // as a Markdown preview's code blocks and tables.
+    Theme::update(cx, |theme| theme.apply_config(&ink));
 }
 
 /// Sizes the text, and with it everything spud and UI Kit draw, as the Text
@@ -112,8 +114,9 @@ fn size_text(cx: &mut App) {
     }
     // The monospaced font keeps its size relative to the text, as Ink sets them.
     let mono = size * (theme.mono_font_size / theme.font_size);
-    let theme = Theme::global_mut(cx);
-    theme.font_size = size;
-    theme.mono_font_size = mono;
-    cx.refresh_windows();
+    // As in `init`: UI Kit's own copy sizes the code in a Markdown preview.
+    Theme::update(cx, |theme| {
+        theme.font_size = size;
+        theme.mono_font_size = mono;
+    });
 }
