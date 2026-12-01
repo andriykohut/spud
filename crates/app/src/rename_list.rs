@@ -224,6 +224,7 @@ impl Render for RenameList {
                 ink::on_bottom_line()
                     .id("rename-footer")
                     .test_support()
+                    .font_family(cx.theme().mono_font_family.clone())
                     .text_size(ink::scaled(12.))
                     .text_color(rgb(tones.quiet))
                     .children((!status.is_empty()).then(|| {

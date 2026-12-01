@@ -418,7 +418,13 @@ impl Render for Viewer {
                                 .text_color(theme.muted_foreground)
                                 .child(*key),
                         )
-                        .child(value.clone())
+                        .child(
+                            div()
+                                .when(*key != "Name", |value| {
+                                    value.font_family(theme.mono_font_family.clone())
+                                })
+                                .child(value.clone()),
+                        )
                 }))
                 .children(card.note.clone().map(|note| {
                     div()
@@ -490,6 +496,7 @@ impl Render for Viewer {
                             .child(
                                 div()
                                     .flex_none()
+                                    .font_family(theme.mono_font_family.clone())
                                     .text_color(rgb(tones.quiet))
                                     .child(details),
                             ),

@@ -26,12 +26,13 @@ use crate::{
     bookmarks::{self, Picker},
     clipboard, drives,
     finder::{self, Finder},
+    fonts,
     jobs::{self, JobDone, Jobs, ToggleJobs},
     palette::{self, Palette},
     pane::{self, Changed, Moved, Pane},
     rename_list::{self, RenameList},
     settings::Store,
-    settings_screen::{Closed, OpenSettings, OpenSettingsFile, SettingsScreen, ShowKeys},
+    settings_screen::{Closed, OpenSettings, OpenSettingsFile, PickFont, SettingsScreen, ShowKeys},
     viewer::{CloseViewer, Viewer},
 };
 
@@ -141,6 +142,7 @@ pub struct Workspace {
     /// Mounts the picked drive, then goes to it.
     _mounting: Task<()>,
     pub finder: Option<Finder>,
+    pub fonts: Option<fonts::Picker>,
     /// Names of the commands run from the palette, most recent first.
     recent: Vec<&'static str>,
     /// What spud last put on the clipboard, until it's moved or the
@@ -230,6 +232,7 @@ impl Workspace {
             ejects: Vec::new(),
             _mounting: Task::ready(()),
             finder: None,
+            fonts: None,
             recent: Vec::new(),
             put: None,
             viewer: None,
@@ -388,7 +391,36 @@ impl Workspace {
             cx.notify();
         })
         .detach();
+        cx.subscribe_in(
+            &screen,
+            window,
+            |this, _, &PickFont(setting), window, cx| {
+                if let Some(origin) = window.focused(cx) {
+                    this.fonts = Some(fonts::Picker::open(setting, origin, window, cx));
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         self.settings = Some((screen, came_from));
+        cx.notify();
+    }
+
+    /// Closes the font picker, drawing spud in the settings' fonts, and goes
+    /// back to the settings screen unless that's closed too.
+    pub fn close_fonts(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = self.fonts.take() else {
+            return;
+        };
+        ink::try_font(None, cx);
+        if self.settings.is_some() {
+            cx.defer(move |cx| {
+                let (window, origin) = (picker.window, picker.origin);
+                window
+                    .update(cx, |_, window, cx| origin.focus(window, cx))
+                    .ok();
+            });
+        }
         cx.notify();
     }
 
@@ -976,15 +1008,18 @@ impl Render for Workspace {
         let ejecting = self.ejecting();
         let drives = (self.drives.as_mut()).map(|drives| drives.render(&ejecting, window, cx));
         let finder = self.finder.as_mut().map(|finder| finder.render(window, cx));
+        let fonts = self.fonts.as_mut().map(|fonts| fonts.render(window, cx));
         // Linux keeps the system frame where it couldn't get client decorations
         // (X11 without a compositor, or a compositor that insists on its own).
         let own_bar = !cfg!(target_os = "linux")
             || matches!(window.window_decorations(), Decorations::Client { .. });
         let workspace = cx.weak_entity();
         let theme = cx.theme();
-        // The settings screen opens over the others.
+        // The settings screen opens over the others, and gives way to the font picker so that
+        // what's under it shows the highlighted font.
         let margin = crate::layout::margin(window);
         let over_panes = (self.settings.as_ref())
+            .filter(|_| self.fonts.is_none())
             .map(|(screen, _)| AnyView::from(screen.clone()))
             .or_else(|| Some(self.viewer.as_ref()?.0.clone().into()))
             .or_else(|| Some(self.rename_list.as_ref()?.0.clone().into()));
@@ -1075,5 +1110,6 @@ impl Render for Workspace {
             .children(picker)
             .children(drives)
             .children(finder)
+            .children(fonts)
     }
 }

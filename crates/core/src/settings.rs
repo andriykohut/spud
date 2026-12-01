@@ -79,6 +79,8 @@ pub enum Kind {
     },
     /// A whole number from `min` to `max`.
     Number { min: i64, max: i64, default: i64 },
+    /// A font, by its family's name.
+    Font { default: &'static str },
 }
 
 /// One setting.
@@ -144,6 +146,31 @@ pub const TABS: Setting = Setting {
     words: "tab tabs strip several folders",
 };
 
+/// The font spud comes with, which both font settings start at.
+pub const BUNDLED_FONT: &str = "JetBrains Mono NL";
+
+/// What names, labels and menus are drawn in.
+pub const FONT: Setting = Setting {
+    key: "font",
+    page: Page::Look,
+    label: "Font",
+    kind: Kind::Font {
+        default: BUNDLED_FONT,
+    },
+    words: "typeface family text names labels menus",
+};
+
+/// What sizes, dates, the status line, key hints and code are drawn in.
+pub const MONO_FONT: Setting = Setting {
+    key: "mono_font",
+    page: Page::Look,
+    label: "Monospaced font",
+    kind: Kind::Font {
+        default: BUNDLED_FONT,
+    },
+    words: "typeface family fixed width code figures sizes dates",
+};
+
 /// The size of spud's text in pixels; everything spud draws scales with it.
 pub const TEXT_SIZE: Setting = Setting {
     key: "text_size",
@@ -203,12 +230,14 @@ pub const SKIP: &str = "skip";
 pub const DEFAULT_SKIP: [&str; 4] = [".git", ".hg", ".svn", "node_modules"];
 
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 10] = [
+pub const ALL: [&Setting; 12] = [
     &REOPEN,
     &SHOW_HIDDEN,
     &FOLDERS_ON_TOP,
     &DEFAULT_SORT,
     &TABS,
+    &FONT,
+    &MONO_FONT,
     &TEXT_SIZE,
     &SCHEME,
     &ICONS,
@@ -216,12 +245,14 @@ pub const ALL: [&Setting; 10] = [
     &USE_GITIGNORE,
 ];
 
-/// A setting's value: a switch's state, the index of a choice's option or a number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A setting's value: a switch's state, the index of a choice's option, a
+/// number or a font's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Switch(bool),
     Choice(usize),
     Number(i64),
+    Font(String),
 }
 
 impl Setting {
@@ -235,22 +266,26 @@ impl Setting {
             Kind::Switch { default } => Value::Switch(default),
             Kind::Choice { default, .. } => Value::Choice(default),
             Kind::Number { default, .. } => Value::Number(default),
+            Kind::Font { default } => Value::Font(default.into()),
         }
     }
 
-    /// How the screen shows `value`: `on`, `off`, the option's label or the number.
+    /// How the screen shows `value`: `on`, `off`, the option's label, the
+    /// number or the font's name.
     pub fn show(&self, value: Value) -> String {
         match (&self.kind, value) {
             (_, Value::Switch(on)) => if on { "on" } else { "off" }.into(),
             (Kind::Choice { options, .. }, Value::Choice(ix)) => options[ix].1.into(),
             (_, Value::Number(n)) => n.to_string(),
+            (_, Value::Font(name)) => name,
             (_, Value::Choice(_)) => String::new(),
         }
     }
 
     /// The value after Space or a step: a switch flipped, a choice's next
     /// option (the previous one when `back`), wrapping around, or a number
-    /// one up (down when `back`), stopping at its ends.
+    /// one up (down when `back`), stopping at its ends. A font stays: it's
+    /// picked from a list.
     pub fn next(&self, value: Value, back: bool) -> Value {
         match (&self.kind, value) {
             (_, Value::Switch(on)) => Value::Switch(!on),
@@ -261,12 +296,14 @@ impl Setting {
             (Kind::Number { min, max, .. }, Value::Number(n)) => {
                 Value::Number(if back { n - 1 } else { n + 1 }.clamp(*min, *max))
             }
+            (Kind::Font { .. }, font) => font,
             _ => self.default_value(),
         }
     }
 
-    /// The value `item` gives the setting, or what values it takes.
-    fn read(&self, item: &Item) -> Result<Value, String> {
+    /// The value `item` gives the setting, or what values it takes; a font
+    /// is one that `installed` says is there.
+    fn read(&self, item: &Item, installed: &dyn Fn(&str) -> bool) -> Result<Value, String> {
         match &self.kind {
             Kind::Switch { .. } => item
                 .as_bool()
@@ -285,6 +322,11 @@ impl Setting {
                 .filter(|n| (min..=max).contains(&n))
                 .map(Value::Number)
                 .ok_or_else(|| format!("`{}` is a whole number from {min} to {max}", self.name())),
+            Kind::Font { .. } => match item.as_str() {
+                Some(name) if installed(name) => Ok(Value::Font(name.into())),
+                Some(name) => Err(format!("`{}`: \"{name}\" isn't installed", self.name())),
+                None => Err(format!("`{}` is a font's name", self.name())),
+            },
         }
     }
 
@@ -294,6 +336,7 @@ impl Setting {
             (Kind::Choice { options, .. }, Value::Choice(ix)) => toml_edit::value(options[ix].0),
             (_, Value::Switch(on)) => toml_edit::value(on),
             (_, Value::Number(n)) => toml_edit::value(n),
+            (_, Value::Font(name)) => toml_edit::value(name),
             (_, Value::Choice(_)) => toml_edit::value(false),
         }
     }
@@ -412,7 +455,7 @@ impl Settings {
     pub fn get(&self, setting: &Setting) -> Value {
         self.values
             .get(&setting.name())
-            .copied()
+            .cloned()
             .unwrap_or_else(|| setting.default_value())
     }
 
@@ -434,6 +477,14 @@ impl Settings {
         match self.get(setting) {
             Value::Number(n) => n,
             _ => 0,
+        }
+    }
+
+    /// A font's name; empty for a setting that isn't a font.
+    pub fn font(&self, setting: &Setting) -> String {
+        match self.get(setting) {
+            Value::Font(name) => name,
+            _ => String::new(),
         }
     }
 
@@ -484,12 +535,17 @@ impl Settings {
     /// that isn't a setting, is a problem: that setting keeps its value in
     /// `previous` and the rest still apply. A bookmark that isn't a full
     /// folder path is a problem too, and isn't listed; so is a `find.skip`
-    /// line that isn't a pattern, and the other lines still apply.
+    /// line that isn't a pattern, and the other lines still apply. A font's
+    /// name is one the setting takes when `installed` says so.
     ///
     /// # Errors
     ///
     /// When `text` isn't TOML, with where; then nothing in it applies.
-    pub fn load(text: &str, previous: &Settings) -> Result<(Settings, Vec<Problem>), Problem> {
+    pub fn load(
+        text: &str,
+        previous: &Settings,
+        installed: &dyn Fn(&str) -> bool,
+    ) -> Result<(Settings, Vec<Problem>), Problem> {
         let doc = toml_edit::Document::parse(text).map_err(|e| problem(text, e))?;
         let mut settings = Settings::default();
         let mut problems = Vec::new();
@@ -590,7 +646,7 @@ impl Settings {
                     });
                     continue;
                 };
-                match setting.read(item) {
+                match setting.read(item, installed) {
                     Ok(value) => settings.set(setting, value),
                     Err(message) => {
                         problems.push(Problem { line, message });
@@ -874,7 +930,7 @@ mod tests {
     use super::*;
 
     fn load(text: &str) -> (Settings, Vec<Problem>) {
-        Settings::load(text, &Settings::default()).unwrap()
+        Settings::load(text, &Settings::default(), &|_| true).unwrap()
     }
 
     #[test]
@@ -931,7 +987,8 @@ mod tests {
     #[test]
     fn a_skip_that_isnt_a_list_keeps_the_previous_one_with_its_line() {
         let (previous, _) = load("[find]\nskip = [\"dist\"]\n");
-        let (settings, problems) = Settings::load("[find]\nskip = \"dist\"\n", &previous).unwrap();
+        let (settings, problems) =
+            Settings::load("[find]\nskip = \"dist\"\n", &previous, &|_| true).unwrap();
         assert_eq!(
             problems,
             [Problem {
@@ -1001,7 +1058,7 @@ mod tests {
         let (previous, _) = load("[keys]\nrename = \"Ctrl+R\"\n");
         let text = "# mine\n[keys]\nrename = [\"F2\", \"Ctrl+Foo\"]\n";
 
-        let (settings, problems) = Settings::load(text, &previous).unwrap();
+        let (settings, problems) = Settings::load(text, &previous, &|_| true).unwrap();
 
         assert_eq!(settings.keys()[0].keys, ["ctrl-r"]);
         assert_eq!(
@@ -1138,7 +1195,7 @@ mod tests {
         let wanted = "`look.text_size` is a whole number from 10 to 20";
 
         for text in ["[look]\ntext_size = 40\n", "[look]\ntext_size = 15.5\n"] {
-            let (settings, problems) = Settings::load(text, &previous).unwrap();
+            let (settings, problems) = Settings::load(text, &previous, &|_| true).unwrap();
 
             assert_eq!(settings.number(&TEXT_SIZE), 15, "{text}");
             assert_eq!(
@@ -1149,6 +1206,54 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn a_file_names_fonts() {
+        let (settings, problems) = load("[look]\nfont = \"Inter\"\nmono_font = \"Menlo\"\n");
+
+        assert_eq!(problems, []);
+        assert_eq!(settings.font(&FONT), "Inter");
+        assert_eq!(settings.font(&MONO_FONT), "Menlo");
+    }
+
+    #[test]
+    fn a_font_that_isnt_installed_keeps_the_last_good_one() {
+        let installed = |name: &str| name == "Inter";
+        let (previous, _) = load("[look]\nfont = \"Inter\"\n");
+
+        for (text, message) in [
+            ("font = \"Intre\"", "`look.font`: \"Intre\" isn't installed"),
+            ("font = 5", "`look.font` is a font's name"),
+        ] {
+            let text = format!("[look]\n{text}\n");
+            for (previous, kept) in [
+                (&previous, "Inter"),
+                (&Settings::default(), "JetBrains Mono NL"),
+            ] {
+                let (settings, problems) = Settings::load(&text, previous, &installed).unwrap();
+
+                assert_eq!(settings.font(&FONT), kept, "{text}");
+                assert_eq!(
+                    problems,
+                    [Problem {
+                        line: 2,
+                        message: message.into()
+                    }]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_font_is_written_by_its_name_and_the_bundled_one_takes_the_line_out() {
+        let written = write("", &MONO_FONT, Value::Font("PT Mono".into())).unwrap();
+        assert!(
+            written.ends_with("\n[look]\nmono_font = \"PT Mono\"\n"),
+            "{written}"
+        );
+        let written = write(&written, &MONO_FONT, Value::Font(BUNDLED_FONT.into())).unwrap();
+        assert!(!written.contains("mono_font"), "{written}");
     }
 
     #[test]
@@ -1175,8 +1280,12 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_toml_says_where() {
-        let problem =
-            Settings::load("[files]\nfolders_on_top true\n", &Settings::default()).unwrap_err();
+        let problem = Settings::load(
+            "[files]\nfolders_on_top true\n",
+            &Settings::default(),
+            &|_| true,
+        )
+        .unwrap_err();
 
         assert_eq!(problem.line, 2);
     }
@@ -1210,6 +1319,7 @@ mod tests {
         let (settings, problems) = Settings::load(
             "[files]\nfolders_on_top = \"yes\"\ndefault_sort = \"sideways\"\n",
             &previous,
+            &|_| true,
         )
         .unwrap();
 

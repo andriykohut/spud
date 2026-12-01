@@ -205,6 +205,7 @@ impl Finder {
                                         .id("finder-count")
                                         .aria_label(count.clone())
                                         .flex_none()
+                                        .font_family(cx.theme().mono_font_family.clone())
                                         .text_color(rgb(tones.quiet))
                                         .child(count.clone())
                                         .test_support(),

@@ -25,7 +25,7 @@ use gpui_kit::{
 };
 use spud_core::{
     scheme::{self, Tones},
-    settings::{SCHEME, TEXT_SIZE},
+    settings::{FONT, MONO_FONT, SCHEME, Setting, TEXT_SIZE},
 };
 
 use crate::settings::Store;
@@ -58,6 +58,12 @@ impl Global for Shown {}
 pub(crate) fn tones(cx: &App) -> Tones {
     cx.global::<Shown>().0
 }
+
+/// A font setting, and the font spud is drawn in instead of the one it has.
+#[derive(Default)]
+struct Tried(Option<(&'static Setting, SharedString)>);
+
+impl Global for Tried {}
 
 /// Puts a frame around `surface`, a pane-sized one or a popup, lit in the
 /// accent when `focused`, and keeps what the surface holds inside the frame's
@@ -132,6 +138,7 @@ pub(crate) fn hints(line: &str, cx: &App) -> Div {
     h_flex()
         .flex_wrap()
         .gap_x(scaled(12.))
+        .font_family(theme.mono_font_family.clone())
         .text_color(theme.muted_foreground)
         .children(line.split(" \u{b7} ").map(|hint| {
             let (key, does) = hint.split_once(' ').unwrap_or((hint, ""));
@@ -147,6 +154,7 @@ pub(crate) fn hints(line: &str, cx: &App) -> Div {
 pub(crate) fn key_hint(key: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .flex_none()
+        .font_family(cx.theme().mono_font_family.clone())
         .font_weight(FontWeight::MEDIUM)
         .text_color(cx.theme().blue)
         .child(key.into())
@@ -175,14 +183,25 @@ fn dim(cx: &App) -> Hsla {
 /// Gives a popup's box spud's look: a frame in the accent with `title` on its
 /// top line. Called before the box is given its content, as [`framed`] is.
 pub(crate) fn popup(popup: Stateful<Div>, title: &'static str, cx: &App) -> Stateful<Div> {
+    popup_over(popup, title, cx.theme().background.blend(dim(cx)), cx)
+}
+
+/// [`popup`] with `behind` as the colour behind it, where that isn't the
+/// dimmed window.
+pub(crate) fn popup_over(
+    popup: Stateful<Div>,
+    title: &'static str,
+    behind: Hsla,
+    cx: &App,
+) -> Stateful<Div> {
     let theme = cx.theme();
-    // The legend's upper half stands out of the frame, over the dimmed window.
+    // The legend's upper half stands out of the frame.
     let half = || div().absolute().left_0().right_0().h(scaled(LEGEND / 2.));
     let legend = legend(cx)
         .relative()
         .bg(transparent_black())
         .text_color(theme.blue)
-        .child(half().top_0().bg(theme.background.blend(dim(cx))))
+        .child(half().top_0().bg(behind))
         .child(half().bottom_0().bg(theme.background))
         .child(div().relative().child(title));
     framed(popup, true, cx).child(on_top_line().child(legend))
@@ -228,12 +247,13 @@ pub(crate) fn init(cx: &mut App) {
             Cow::Borrowed(include_bytes!("../fonts/JetBrainsMonoNL-Bold.ttf").as_slice()),
         ])
         .expect("bundled fonts");
+    cx.set_global(Tried::default());
     draw_in(scheme::DEFAULT, cx);
 }
 
-/// Draws spud in the scheme, and at the text size, that the settings say, now
-/// and whenever they change; binds the keys that step the text size, which
-/// work everywhere.
+/// Draws spud in the scheme and the fonts, and at the text size, that the
+/// settings say, now and whenever they change; binds the keys that step the
+/// text size, which work everywhere.
 pub(crate) fn follow_settings(cx: &mut App) {
     follow(cx);
     cx.observe_global::<Store>(follow).detach();
@@ -256,8 +276,23 @@ fn follow(cx: &mut App) {
     if tones(cx) != Tones::of(scheme) {
         draw_in(scheme, cx);
     }
-    // Last: a scheme's theme comes with the default text size.
-    size_text(cx);
+    // Last: a scheme's theme comes with the default fonts and text size.
+    set_text(cx);
+}
+
+/// Draws spud in `font` in place of the one its setting has, until told
+/// otherwise; with `None`, in the settings' own.
+pub(crate) fn try_font(font: Option<(&'static Setting, SharedString)>, cx: &mut App) {
+    cx.set_global(Tried(font));
+    set_text(cx);
+}
+
+/// The font to draw in for `setting`.
+fn font_of(setting: &Setting, cx: &App) -> SharedString {
+    match &cx.global::<Tried>().0 {
+        Some((tried, font)) if tried.key == setting.key => font.clone(),
+        _ => Store::get(cx).font(setting).into(),
+    }
 }
 
 /// Draws spud in the scheme called `name`.
@@ -271,7 +306,7 @@ fn draw_in(name: &'static str, cx: &mut App) {
         theme.replace(&format!("{{{tone}}}"), &format!("#{colour:06x}"))
     });
     // Not the app's registry: UI Kit applies the theme over again when that changes, which would
-    // put back its text size.
+    // put back its text size and fonts.
     let mut registry = ThemeRegistry::default();
     registry.load_themes_from_str(&theme).expect("theme.json");
     let theme = registry.themes()[name].clone();
@@ -286,17 +321,20 @@ fn step_text(smaller: bool, cx: &mut App) {
     Store::set(&TEXT_SIZE, TEXT_SIZE.next(size, smaller), cx);
 }
 
-fn size_text(cx: &mut App) {
+fn set_text(cx: &mut App) {
     let size = px(Store::get(cx).number(&TEXT_SIZE) as f32);
+    let (font, mono) = (font_of(&FONT, cx), font_of(&MONO_FONT, cx));
     let theme = cx.theme();
-    if theme.font_size == size {
+    if theme.font_size == size && theme.font_family == font && theme.mono_font_family == mono {
         return;
     }
     // The monospaced font keeps its size relative to the text, as the theme sets them.
-    let mono = size * (theme.mono_font_size / theme.font_size);
-    // As in `draw_in`: UI Kit's own copy sizes the code in a Markdown preview.
+    let mono_size = size * (theme.mono_font_size / theme.font_size);
+    // As in `draw_in`: UI Kit's own copy sets the code in a Markdown preview.
     Theme::update(cx, |theme| {
         theme.font_size = size;
-        theme.mono_font_size = mono;
+        theme.mono_font_size = mono_size;
+        theme.font_family = font;
+        theme.mono_font_family = mono;
     });
 }

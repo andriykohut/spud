@@ -14,6 +14,7 @@ mod bookmarks;
 mod clipboard;
 mod drives;
 mod finder;
+mod fonts;
 mod icon;
 mod jobs;
 mod keys;

@@ -20,7 +20,7 @@ use gpui_kit::{
     },
     *,
 };
-use spud_core::settings::{self as core, Page, Setting};
+use spud_core::settings::{self as core, Kind, Page, Setting};
 
 use crate::{
     keys::{self, Listed},
@@ -79,6 +79,11 @@ pub fn bind_keys(cx: &mut App) {
 pub struct Closed;
 
 impl EventEmitter<Closed> for SettingsScreen {}
+
+/// Asks whoever opened the screen to open the font picker for a setting.
+pub struct PickFont(pub &'static Setting);
+
+impl EventEmitter<PickFont> for SettingsScreen {}
 
 pub struct SettingsScreen {
     search: Entity<InputState>,
@@ -288,11 +293,22 @@ impl SettingsScreen {
         cx.notify();
     }
 
-    /// Enter or Space: changes the selected setting, or waits for the
+    /// Steps the selected setting, backwards with `back`, or asks for its
+    /// font to be picked.
+    fn step(&mut self, back: bool, cx: &mut Context<Self>) {
+        match self.selected(cx) {
+            Some(Row::Setting(setting)) if matches!(setting.kind, Kind::Font { .. }) => {
+                cx.emit(PickFont(setting));
+            }
+            _ => self.change(|s, v| s.next(v, back), cx),
+        }
+    }
+
+    /// Enter or Space: steps the selected setting, or waits for the
     /// selected command's new key, or one more with `adding`.
     fn flip(&mut self, adding: bool, cx: &mut Context<Self>) {
         match self.selected(cx) {
-            Some(Row::Setting(_)) if !adding => self.change(|s, v| s.next(v, false), cx),
+            Some(Row::Setting(_)) if !adding => self.step(false, cx),
             Some(Row::Command(command)) => {
                 let screen = cx.entity().downgrade();
                 let keys = cx.intercept_keystrokes(move |ev, window, cx| {
@@ -583,12 +599,13 @@ impl Render for SettingsScreen {
             let (label, value, changed, aria) = match row {
                 Row::Setting(setting) => {
                     let value = store.settings.get(setting);
+                    let changed = value != setting.default_value();
                     let shown = setting.show(value);
                     let aria = format!("{}: {shown}", setting.label);
                     (
                         setting.label,
                         value_text(shown, true).into_any_element(),
-                        value != setting.default_value(),
+                        changed,
                         aria,
                     )
                 }
@@ -695,8 +712,7 @@ impl Render for SettingsScreen {
                         this.waiting = None;
                         this.selected = ix;
                         this.list.focus(window, cx);
-                        let back = ev.modifiers().shift;
-                        this.change(|s, v| s.next(v, back), cx);
+                        this.step(ev.modifiers().shift, cx);
                     }))
                     .child(
                         div()

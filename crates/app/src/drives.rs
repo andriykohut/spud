@@ -11,7 +11,7 @@ use std::{cmp::Reverse, collections::HashMap, path::PathBuf, time::Duration};
 
 use gpui_kit::{
     component::{
-        IndexPath,
+        ActiveTheme as _, IndexPath,
         command::{Command, CommandItem, CommandState},
         h_flex,
     },
@@ -377,7 +377,10 @@ impl Row {
                     .child(self.place.clone()),
             )
             .children(quiet(&self.file_system))
-            .children(quiet(&self.space))
+            .children(
+                quiet(&self.space)
+                    .map(|space| space.font_family(cx.theme().mono_font_family.clone())),
+            )
             .children(faint(self.state))
             .children(faint(self.tag))
             .test_support()

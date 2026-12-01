@@ -80,7 +80,7 @@ impl Store {
             while changes.next().await.is_some() {
                 cx.background_executor().timer(SETTLE).await;
                 while changes.try_recv().is_ok() {}
-                cx.update(|cx| cx.update_global::<Store, _>(|store, _| store.read()));
+                cx.update(|cx| cx.update_global::<Store, _>(|store, cx| store.read(cx)));
             }
         });
         let mut store = Store {
@@ -91,7 +91,7 @@ impl Store {
             _watches: watches,
             _reload: reload,
         };
-        store.read();
+        store.read(cx);
         cx.set_global(store);
     }
 
@@ -101,7 +101,7 @@ impl Store {
     }
 
     /// Reads the file again; a missing file means every setting at its default.
-    fn read(&mut self) {
+    fn read(&mut self, cx: &App) {
         let Some(file) = &self.file else {
             return;
         };
@@ -113,7 +113,8 @@ impl Store {
                 return;
             }
         };
-        match Settings::load(&text, &self.settings) {
+        let installed = |font: &str| crate::fonts::installed(font, cx.text_system());
+        match Settings::load(&text, &self.settings, &installed) {
             Ok((settings, mut problems)) => {
                 for unknown in settings
                     .keys()
@@ -138,7 +139,7 @@ impl Store {
     /// is broken, in which case it applies unsaved.
     pub fn set(setting: &Setting, value: Value, cx: &mut App) {
         cx.update_global::<Store, _>(|store, _| {
-            store.settings.set(setting, value);
+            store.settings.set(setting, value.clone());
             store.save(|text| core::write(text, setting, value));
         });
     }
