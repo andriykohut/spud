@@ -198,14 +198,16 @@ impl Workspace {
         // A settings file that was already wrong at launch is told of too.
         cx.defer_in(window, Self::tell_settings_problem);
         cx.subscribe(&jobs, Self::on_job_done).detach();
-        let closing = jobs.clone();
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let close = closing.update(cx, |jobs, cx| jobs.allow_close(window, cx));
-            if close {
-                this.update(cx, |this, cx| this.save(window, cx)).ok();
-            }
-            close
+            this.update(cx, |this, cx| {
+                let close = this.allow_close(window, cx);
+                if close {
+                    this.save(window, cx);
+                }
+                close
+            })
+            .unwrap_or(true)
         });
         // shortcut: text copied inside spud, in a name field, leaves cut rows dimmed until
         // the window is next activated or something is pasted; poll the clipboard if it matters.
@@ -923,6 +925,23 @@ impl Workspace {
         other.focus_handle(cx).focus(window, cx);
     }
 
+    /// Whether the window can close now. While jobs run it can't: the jobs
+    /// strip asks first, and whatever is open over it closes.
+    fn allow_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.jobs.read(cx).active() > 0 {
+            if let Some((_, came_from)) = self.settings.take() {
+                came_from.focus(window, cx);
+            }
+            self.close_viewer(&CloseViewer, window, cx);
+            if let Some((_, pane)) = self.rename_list.take() {
+                pane.focus_handle(cx).focus(window, cx);
+            }
+            cx.notify();
+        }
+        self.jobs
+            .update(cx, |jobs, cx| jobs.allow_close(window, cx))
+    }
+
     fn toggle_jobs(&mut self, _: &ToggleJobs, window: &mut Window, cx: &mut Context<Self>) {
         // The drawer isn't drawn behind these, so it would take the keyboard unseen.
         if self.settings.is_some() || self.viewer.is_some() || self.rename_list.is_some() {
@@ -960,7 +979,7 @@ impl Render for Workspace {
         // (X11 without a compositor, or a compositor that insists on its own).
         let own_bar = !cfg!(target_os = "linux")
             || matches!(window.window_decorations(), Decorations::Client { .. });
-        let jobs = self.jobs.clone();
+        let workspace = cx.weak_entity();
         let theme = cx.theme();
         // The settings screen opens over the others.
         let over_panes = (self.settings.as_ref())
@@ -1008,7 +1027,9 @@ impl Render for Workspace {
                         // window outright; this asks first while jobs run, as the
                         // system's close does.
                         .on_close_window(move |_, window, cx| {
-                            if jobs.update(cx, |jobs, cx| jobs.allow_close(window, cx)) {
+                            let close =
+                                workspace.update(cx, |this, cx| this.allow_close(window, cx));
+                            if close.unwrap_or(true) {
                                 window.remove_window();
                             }
                         }),

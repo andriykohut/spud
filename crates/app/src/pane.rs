@@ -5926,6 +5926,27 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn closing_the_window_during_a_job_closes_what_hides_the_question(cx: &mut TestAppContext) {
+        for (screen, keys) in [
+            ("viewer", "space"),
+            ("settings", "secondary-,"),
+            ("rename-list", "insert insert f2"),
+        ] {
+            let mut ui = Ui::open(cx, &format!("job-close-{screen}"));
+            ui.press_now("down alt-c enter").press_now(keys);
+            assert!(ui.shows(screen));
+            assert!(!ui.close_window(), "{screen}");
+            assert!(ui.shows("quit-prompt"), "{screen}");
+            assert!(!ui.shows(screen));
+            ui.press_now("escape");
+            assert!(!ui.shows("quit-prompt"), "{screen}");
+            // The copy unmarks its item once it's done.
+            let targets = ui.wait().press("secondary-a").targets();
+            assert_eq!(targets.len(), 6, "{screen}: the pane has the keys");
+        }
+    }
+
+    #[gpui_kit::test]
     fn quitting_during_a_job_cancels_it_and_closes(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "job-close-quit");
         ui.press_now("down alt-c enter");

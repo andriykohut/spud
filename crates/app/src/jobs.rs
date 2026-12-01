@@ -339,7 +339,8 @@ impl Jobs {
         }
     }
 
-    fn active(&self) -> usize {
+    /// How many jobs haven't finished.
+    pub fn active(&self) -> usize {
         let active = |j: &&Job| !matches!(j.state, State::Finished(_));
         self.list.iter().filter(active).count()
     }
