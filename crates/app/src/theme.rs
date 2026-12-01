@@ -1,6 +1,8 @@
-//! Ink, spud's look: a borderless dark theme where surfaces differ by tone,
-//! with one accent colour (the theme's `blue`) and one colour that means
-//! "marked" (the theme's `yellow`).
+//! Ink, spud's look: a dark theme of thin frames on one background, with one
+//! accent colour (the theme's `blue`) and one colour that means "marked" (the
+//! theme's `yellow`). A frame runs around each pane-sized surface and each
+//! popup, lit in the accent where the focus is, and carries on its line what
+//! names the surface: a pane's path and counts, a popup's title.
 //!
 //! The colours UI Kit has a slot for live in `ink.json`, in UI Kit's theme
 //! format; the ones it has no slot for are the constants here. Views take
@@ -15,6 +17,8 @@ use std::borrow::Cow;
 use gpui_kit::{
     component::{
         ActiveTheme as _, Sizable as _, Theme, ThemeRegistry,
+        command::Command,
+        h_flex,
         input::{Input, InputState},
     },
     *,
@@ -39,12 +43,16 @@ pub(crate) fn scaled_px(pixels: f32, window: &Window) -> Pixels {
     window.rem_size() * (pixels / BASE)
 }
 
-/// The surface of the pane that has the focus.
-pub(crate) const PANE: u32 = 0x101114;
-/// The surface of the pane without the focus.
-pub(crate) const PANE_INACTIVE: u32 = 0x0c0d0f;
-/// The cursor row's fill in the focused pane.
-pub(crate) const CURSOR: u32 = 0x1b1e25;
+/// The line of the frame around a surface without the focus; the one with it
+/// takes the accent.
+pub(crate) const FRAME: u32 = 0x262a32;
+/// How tall a legend on a frame's line is, at the default text size.
+pub(crate) const LEGEND: f32 = 16.;
+/// The fill of a text field: a step up from the background it is set in.
+pub(crate) const FIELD: u32 = 0x101114;
+/// The cursor row's fill in the focused pane: the accent, thinned out over the
+/// background. `ink.json` gives UI Kit's lists the same.
+pub(crate) const CURSOR: u32 = 0x1d2131;
 /// The cursor row's fill, and its tick, in the pane without the focus.
 pub(crate) const CURSOR_INACTIVE: u32 = 0x131519;
 pub(crate) const TICK_INACTIVE: u32 = 0x3a3f4a;
@@ -69,14 +77,145 @@ pub(crate) const PICTURE: u32 = 0xc3a6f2;
 pub(crate) const MEDIA: u32 = 0x7fcbd4;
 pub(crate) const ARCHIVE: u32 = 0xe59aa8;
 
-/// A one-line text field in Ink's look: an inset in the window background's
-/// tone, with neither a border nor a focus ring, its text the size of the
-/// text around it.
-pub(crate) fn field(input: &Entity<InputState>, cx: &App) -> Input {
+/// Puts a frame around `surface`, a pane-sized one or a popup, lit in the
+/// accent when `focused`, and keeps what the surface holds inside the frame's
+/// line and clear of the legends on it.
+///
+/// The frame's top and bottom lines run half of [`LEGEND`] inside the
+/// surface's box, so that the legends on them are within it. The frame is
+/// the surface's first child rather than its border: GPUI paints an element's
+/// border over its children, and a [`legend`] has to cover the line it sits
+/// on. So this is called before the surface is given its other children.
+pub(crate) fn framed<E: Styled + ParentElement>(surface: E, focused: bool, cx: &App) -> E {
+    let theme = cx.theme();
+    let line = if focused {
+        theme.blue.opacity(0.6)
+    } else {
+        rgb(FRAME).into()
+    };
+    surface
+        .px(px(1.))
+        .pt(scaled(LEGEND))
+        .pb(scaled(LEGEND - 1.))
+        .child(
+            div()
+                .absolute()
+                .top(scaled(LEGEND / 2.))
+                .bottom(scaled(LEGEND / 2.))
+                .left_0()
+                .right_0()
+                .rounded(scaled(7.))
+                .border_1()
+                .border_color(line)
+                .bg(theme.background),
+        )
+}
+
+/// A row for [`legend`]s along the top line of the frame its parent has
+/// (see [`framed`]): what goes in it sits on the line, and the line shows
+/// in the room they leave.
+pub(crate) fn on_top_line() -> Div {
+    on_line().top_0()
+}
+
+/// [`on_top_line`] for a frame's bottom line.
+pub(crate) fn on_bottom_line() -> Div {
+    on_line().bottom_0()
+}
+
+fn on_line() -> Div {
+    h_flex()
+        .absolute()
+        .left(scaled(8.))
+        .right(scaled(8.))
+        .h(scaled(LEGEND))
+}
+
+/// A box for what's written on a frame's line, as a fieldset's legend is: it
+/// hides the line behind it, and gives way when the row it is in runs short.
+pub(crate) fn legend(cx: &App) -> Div {
+    h_flex()
+        .h_full()
+        .min_w_0()
+        .gap_3()
+        .px(scaled(6.))
+        .bg(cx.theme().background)
+}
+
+/// Key hints written as `key what it does · key what it does`, drawn with
+/// each key in the accent; they wrap where the room is too narrow for them,
+/// which a frame's line has to switch off.
+pub(crate) fn hints(line: &str, cx: &App) -> Div {
+    let theme = cx.theme();
+    h_flex()
+        .flex_wrap()
+        .gap_x(scaled(12.))
+        .text_color(theme.muted_foreground)
+        .children(line.split(" \u{b7} ").map(|hint| {
+            let (key, does) = hint.split_once(' ').unwrap_or((hint, ""));
+            h_flex()
+                .flex_none()
+                .gap(scaled(5.))
+                .child(key_hint(key.to_string(), cx))
+                .child(does.to_string())
+        }))
+}
+
+/// A key as the hints show it.
+pub(crate) fn key_hint(key: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(cx.theme().blue)
+        .child(key.into())
+}
+
+/// The layer a popup opens on, over the whole window: it dims what's under
+/// it and holds `popup` in the middle, a little below the panes' top.
+pub(crate) fn popup_layer(popup: impl IntoElement) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .justify_center()
+        .items_start()
+        .pt(scaled(76.))
+        .px(scaled(8.))
+        .bg(black().opacity(0.5))
+        .child(popup)
+}
+
+/// Gives a popup's box Ink's look: a frame in the accent with `title` on its
+/// top line. Called before the box is given its content, as [`framed`] is.
+pub(crate) fn popup(popup: Stateful<Div>, title: &'static str, cx: &App) -> Stateful<Div> {
+    framed(popup, true, cx)
+        .child(on_top_line().child(legend(cx).text_color(cx.theme().blue).child(title)))
+}
+
+/// A popup's list in Ink's look: UI Kit's without its own border, as the
+/// popup's frame is around it, and at most nine whole rows tall.
+pub(crate) fn popup_list(list: Command, window: &mut Window, cx: &mut App) -> Command {
+    // A row as UI Kit draws one, measured as it measures them: a row's height depends on how
+    // the text size rounds to the screen's pixels.
+    let row = div()
+        .py_1p5()
+        .text_sm()
+        .child("x")
+        .into_any_element()
+        .layout_as_root(AvailableSpace::min_size(), window, cx);
+    // The list's own padding is a quarter of a rem above and below.
+    list.bordered(false)
+        .max_h(row.height * 9. + window.rem_size() * 0.5)
+}
+
+/// A one-line text field in Ink's look: an inset a tone lighter than the
+/// background, with neither a border nor a focus ring, its text the size of
+/// the text around it.
+pub(crate) fn field(input: &Entity<InputState>) -> Input {
     Input::new(input)
         .small()
         .bordered(false)
-        .bg(cx.theme().background)
+        .bg(rgb(FIELD))
         .text_size(rems(1.))
 }
 

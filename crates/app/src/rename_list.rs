@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use crate::theme as ink;
 use gpui_kit::{
     component::{
-        ActiveTheme as _, h_flex,
+        ActiveTheme as _,
         input::{
             Editor, EditorState, Enter, Escape, GutterDecoration, GutterDecorationCollection,
             InputEvent, Position,
@@ -180,22 +180,11 @@ impl Render for RenameList {
         } else {
             "Enter rename · Esc cancel"
         };
-        let bar = |id: &'static str| {
-            h_flex()
-                .id(id)
-                .test_support()
-                .flex_none()
-                .h(ink::scaled(32.))
-                .px(ink::scaled(14.))
-                .gap_4()
-                .text_size(ink::scaled(12.))
-        };
         let left = |id: &'static str, text: String| {
             div()
                 .id(id)
                 .aria_label(text.clone())
                 .test_support()
-                .flex_1()
                 .min_w_0()
                 .truncate()
                 .child(text)
@@ -206,35 +195,52 @@ impl Render for RenameList {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .size_full()
-            .rounded_t(ink::scaled(6.))
-            .bg(rgb(ink::PANE))
+            .map(|list| ink::framed(list, true, cx))
             .child(
-                bar("rename-bar")
-                    .child(left("rename-title", title).font_weight(FontWeight::MEDIUM))
-                    .child(div().flex_none().text_color(rgb(ink::QUIET)).child(keys)),
+                // What's being renamed is the legend on the frame's top line, with the keys
+                // at its other end; how it stands is on the bottom line.
+                ink::on_top_line()
+                    .id("rename-bar")
+                    .test_support()
+                    .text_size(ink::scaled(12.))
+                    .child(
+                        ink::legend(cx)
+                            .child(left("rename-title", title).font_weight(FontWeight::MEDIUM)),
+                    )
+                    .child(div().flex_1())
+                    .child(ink::legend(cx).flex_none().child(ink::hints(keys, cx))),
             )
             .child(
                 div().flex_1().min_h_0().child(
                     Editor::new(&self.editor)
                         .bordered(false)
+                        .bg(cx.theme().background)
                         .h_full()
                         .aria_label("New names"),
                 ),
             )
             .child(
-                bar("rename-footer")
+                ink::on_bottom_line()
+                    .id("rename-footer")
+                    .test_support()
+                    .text_size(ink::scaled(12.))
                     .text_color(rgb(ink::QUIET))
+                    .children((!status.is_empty()).then(|| {
+                        ink::legend(cx).child(
+                            left("rename-status", status)
+                                .when(problem, |this| this.text_color(cx.theme().danger)),
+                        )
+                    }))
+                    .child(div().flex_1())
                     .child(
-                        left("rename-status", status)
-                            .when(problem, |this| this.text_color(cx.theme().danger)),
-                    )
-                    .child(
-                        div()
-                            .id("rename-count")
-                            .aria_label(count.clone())
-                            .test_support()
-                            .flex_none()
-                            .child(count),
+                        ink::legend(cx).flex_none().child(
+                            div()
+                                .id("rename-count")
+                                .aria_label(count.clone())
+                                .test_support()
+                                .flex_none()
+                                .child(count),
+                        ),
                     ),
             )
             .test_support()

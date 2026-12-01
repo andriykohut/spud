@@ -67,6 +67,9 @@ const CONFLICT_ROW: f32 = 22.;
 const CONFLICT_ROWS: usize = 8;
 /// Conflict rows start under the job's name, past its verb column.
 const CONFLICT_INDENT: f32 = 65.;
+/// The keys that settle the conflict under the cursor, for the drawer's top line.
+const CONFLICT_KEYS: &str =
+    "o overwrite \u{b7} u overwrite older \u{b7} k keep both \u{b7} s skip \u{b7} Shift+key all";
 /// Width of the size and date of one side of a conflict.
 const CONFLICT_SIDE: f32 = 190.;
 
@@ -223,12 +226,7 @@ impl Jobs {
         let binding =
             window.highest_precedence_binding_for_action_in(action, self.hints_at.as_ref()?)?;
         let key = Kbd::format(binding.keystrokes().first()?.as_keystroke());
-        let cap = div()
-            .px(ink::scaled(5.))
-            .rounded(ink::scaled(3.))
-            .bg(cx.theme().muted)
-            .text_color(rgb(ink::FOLDER_INACTIVE))
-            .child(key.clone());
+        let cap = ink::key_hint(key.clone(), cx);
         Some((key, cap))
     }
 
@@ -852,11 +850,19 @@ impl Jobs {
                     .font_family(mono)
                     .text_size(theme.mono_font_size)
                     .text_color(rgb(ink::QUIET))
-                    .child(div().flex_1().child(
-                        "o overwrite · u overwrite older · k keep both · s skip · Shift+key: all",
-                    ))
-                    .child(div().w(ink::scaled(CONFLICT_SIDE)).child("new"))
-                    .child(div().w(ink::scaled(CONFLICT_SIDE)).child("existing"));
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .w(ink::scaled(CONFLICT_SIDE))
+                            .text_right()
+                            .child("new"),
+                    )
+                    .child(
+                        div()
+                            .w(ink::scaled(CONFLICT_SIDE))
+                            .text_right()
+                            .child("existing"),
+                    );
                 let shown = conflicts.min(CONFLICT_ROWS) as f32;
                 this.child(header).child(
                     uniform_list("conflicts", conflicts, cx.processor(Self::conflict_rows))
@@ -893,11 +899,12 @@ impl Jobs {
                 let side = |(size, date): (String, String)| {
                     h_flex()
                         .w(ink::scaled(CONFLICT_SIDE))
+                        .justify_end()
                         .gap_2()
                         .font_family(theme.mono_font_family.clone())
                         .text_size(theme.mono_font_size)
                         .text_color(theme.muted_foreground)
-                        .child(div().w(ink::scaled(64.)).flex().justify_end().child(size))
+                        .child(size)
                         .child(date)
                 };
                 let no_bin = c
@@ -1196,6 +1203,10 @@ impl Render for Jobs {
             .enumerate()
             .map(|(ix, job)| self.render_row(ix, job, focused, cx))
             .collect();
+        let conflicts = self
+            .list
+            .get(self.selected)
+            .is_some_and(|job| !job.conflicts().is_empty());
         let theme = cx.theme();
         let jobs_key = self.key_cap(&ToggleJobs, window, cx).map(|(_, cap)| cap);
         let left = match self.quit {
@@ -1286,54 +1297,74 @@ impl Render for Jobs {
             .children(hints);
         v_flex()
             .when(self.open, |this| {
+                // As wide as the panes above it.
                 this.child(
-                    v_flex()
-                        .id("jobs-drawer")
-                        .track_focus(&self.focus)
-                        .key_context(CONTEXT)
-                        .on_action(cx.listener(Self::close))
-                        .on_action(cx.listener(Self::previous))
-                        .on_action(cx.listener(Self::next))
-                        .on_action(cx.listener(Self::pause))
-                        .on_action(cx.listener(Self::cancel))
-                        .on_action(cx.listener(|this, _: &Overwrite, _, cx| {
-                            this.resolve(Clash::Overwrite, false, cx)
-                        }))
-                        .on_action(cx.listener(|this, _: &OverwriteOlder, _, cx| {
-                            this.resolve(Clash::OverwriteOlder, false, cx)
-                        }))
-                        .on_action(cx.listener(|this, _: &KeepBoth, _, cx| {
-                            this.resolve(Clash::KeepBoth, false, cx)
-                        }))
-                        .on_action(
-                            cx.listener(|this, _: &Skip, _, cx| {
+                    div().px(crate::layout::margin(window)).child(
+                        v_flex()
+                            .id("jobs-drawer")
+                            .track_focus(&self.focus)
+                            .key_context(CONTEXT)
+                            .on_action(cx.listener(Self::close))
+                            .on_action(cx.listener(Self::previous))
+                            .on_action(cx.listener(Self::next))
+                            .on_action(cx.listener(Self::pause))
+                            .on_action(cx.listener(Self::cancel))
+                            .on_action(cx.listener(|this, _: &Overwrite, _, cx| {
+                                this.resolve(Clash::Overwrite, false, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &OverwriteOlder, _, cx| {
+                                this.resolve(Clash::OverwriteOlder, false, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &KeepBoth, _, cx| {
+                                this.resolve(Clash::KeepBoth, false, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &Skip, _, cx| {
                                 this.resolve(Clash::Skip, false, cx)
-                            }),
-                        )
-                        .on_action(cx.listener(|this, _: &OverwriteAll, _, cx| {
-                            this.resolve(Clash::Overwrite, true, cx)
-                        }))
-                        .on_action(cx.listener(|this, _: &OverwriteOlderAll, _, cx| {
-                            this.resolve(Clash::OverwriteOlder, true, cx)
-                        }))
-                        .on_action(cx.listener(|this, _: &KeepBothAll, _, cx| {
-                            this.resolve(Clash::KeepBoth, true, cx)
-                        }))
-                        .on_action(cx.listener(|this, _: &SkipAll, _, cx| {
-                            this.resolve(Clash::Skip, true, cx)
-                        }))
-                        .py_1()
-                        .when(rows.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .px(ink::scaled(14.))
-                                    .py_1()
-                                    .text_color(theme.muted_foreground)
-                                    .child("No jobs"),
+                            }))
+                            .on_action(cx.listener(|this, _: &OverwriteAll, _, cx| {
+                                this.resolve(Clash::Overwrite, true, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &OverwriteOlderAll, _, cx| {
+                                this.resolve(Clash::OverwriteOlder, true, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &KeepBothAll, _, cx| {
+                                this.resolve(Clash::KeepBoth, true, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &SkipAll, _, cx| {
+                                this.resolve(Clash::Skip, true, cx)
+                            }))
+                            .map(|drawer| ink::framed(drawer, focused, cx))
+                            .child(
+                                ink::on_top_line()
+                                    .child(
+                                        ink::legend(cx)
+                                            .flex_none()
+                                            .text_color(if focused {
+                                                theme.blue
+                                            } else {
+                                                rgb(ink::QUIET).into()
+                                            })
+                                            .child("Jobs"),
+                                    )
+                                    .child(div().flex_1())
+                                    .children(conflicts.then(|| {
+                                        ink::legend(cx)
+                                            .overflow_hidden()
+                                            .child(ink::hints(CONFLICT_KEYS, cx).flex_nowrap())
+                                    })),
                             )
-                        })
-                        .children(rows)
-                        .test_support(),
+                            .when(rows.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .px(ink::scaled(14.))
+                                        .py_1()
+                                        .text_color(theme.muted_foreground)
+                                        .child("No jobs"),
+                                )
+                            })
+                            .children(rows)
+                            .test_support(),
+                    ),
                 )
             })
             .child(footer)

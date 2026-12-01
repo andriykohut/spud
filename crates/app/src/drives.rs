@@ -11,10 +11,11 @@ use std::{cmp::Reverse, collections::HashMap, path::PathBuf, time::Duration};
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, IndexPath,
+        IndexPath,
         command::{Command, CommandItem, CommandState},
         h_flex,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 use spud_core::{
@@ -229,77 +230,67 @@ impl Picker {
             (this.clone(), this.clone(), this.clone(), this.clone(), this);
         let origin = self.pane.focus_handle(cx);
         let placeholder = format!("Go to a drive in the {} pane", self.side);
-        let theme = cx.theme();
-        div()
-            .absolute()
-            .top(ink::scaled(48.))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .id("drive-picker")
-                    .aria_label(placeholder.clone())
-                    .key_context(CONTEXT)
-                    .on_action(move |_: &GoInNewTab, window, cx| {
-                        on_new_tab
-                            .update(cx, |this, cx| this.go_to_drive(None, true, window, cx))
-                            .ok();
-                    })
-                    .on_action(move |_: &Eject, _, cx| {
-                        on_eject.update(cx, |this, cx| this.eject_drive(cx)).ok();
-                    })
-                    .occlude()
-                    .w(ink::scaled(640.))
-                    // Narrower than its longest line in a small window; the lines wrap.
-                    .min_w_0()
-                    .bg(theme.popover)
-                    .shadow_lg()
-                    .child(
-                        Command::new(&self.state)
-                            .filterable(false)
-                            .placeholder(placeholder)
-                            .items(items)
-                            .footer(move |_, _, _| {
-                                div()
-                                    .id("drive-keys")
-                                    .aria_label(hint.clone())
-                                    .px(ink::scaled(12.))
-                                    .py(ink::scaled(4.))
-                                    .text_color(rgb(ink::FAINT))
-                                    .child(hint.clone())
-                                    .test_support()
-                            })
-                            .on_query(move |query, _, cx| {
-                                let query = query.to_string();
-                                on_query
-                                    .update(cx, |this, cx| {
-                                        if let Some(picker) = &mut this.drives {
-                                            picker.query = query;
-                                            cx.notify();
-                                        }
-                                    })
-                                    .ok();
-                            })
-                            .on_confirm(move |picked, window, cx| {
-                                on_confirm
-                                    .update(cx, |this, cx| {
-                                        this.go_to_drive(Some(picked.row), false, window, cx)
-                                    })
-                                    .ok();
-                            })
-                            .on_cancel(move |window, cx| {
-                                origin.focus(window, cx);
-                                let this = on_cancel.clone();
-                                // The picker is mid-update here; it goes once that's over.
-                                window.defer(cx, move |_, cx| {
-                                    this.update(cx, |this, cx| this.close_drives(cx)).ok();
-                                });
-                            }),
-                    )
-                    .test_support(),
-            )
+        ink::popup_layer(
+            div()
+                .id("drive-picker")
+                .aria_label(placeholder.clone())
+                .key_context(CONTEXT)
+                .on_action(move |_: &GoInNewTab, window, cx| {
+                    on_new_tab
+                        .update(cx, |this, cx| this.go_to_drive(None, true, window, cx))
+                        .ok();
+                })
+                .on_action(move |_: &Eject, _, cx| {
+                    on_eject.update(cx, |this, cx| this.eject_drive(cx)).ok();
+                })
+                .occlude()
+                .w(ink::scaled(640.))
+                // Narrower than its longest line in a small window; the lines wrap.
+                .min_w_0()
+                .map(|picker| ink::popup(picker, "Drives", cx))
+                .child(
+                    ink::popup_list(Command::new(&self.state), window, cx)
+                        .filterable(false)
+                        .placeholder(placeholder)
+                        .items(items)
+                        .footer(move |_, _, cx| {
+                            div()
+                                .id("drive-keys")
+                                .aria_label(hint.clone())
+                                .px(ink::scaled(12.))
+                                .pt(ink::scaled(6.))
+                                .child(ink::hints(&hint, cx))
+                                .test_support()
+                        })
+                        .on_query(move |query, _, cx| {
+                            let query = query.to_string();
+                            on_query
+                                .update(cx, |this, cx| {
+                                    if let Some(picker) = &mut this.drives {
+                                        picker.query = query;
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                        })
+                        .on_confirm(move |picked, window, cx| {
+                            on_confirm
+                                .update(cx, |this, cx| {
+                                    this.go_to_drive(Some(picked.row), false, window, cx)
+                                })
+                                .ok();
+                        })
+                        .on_cancel(move |window, cx| {
+                            origin.focus(window, cx);
+                            let this = on_cancel.clone();
+                            // The picker is mid-update here; it goes once that's over.
+                            window.defer(cx, move |_, cx| {
+                                this.update(cx, |this, cx| this.close_drives(cx)).ok();
+                            });
+                        }),
+                )
+                .test_support(),
+        )
     }
 }
 

@@ -4,6 +4,8 @@
 
 use gpui_kit::{Font, Hsla, Pixels, SharedString, TextRun, Window, component::window_paddings};
 
+use crate::theme::scaled_px;
+
 /// How wide `text` is drawn in `font` at `size`.
 pub(crate) fn text_width(window: &Window, text: &str, font: Font, size: Pixels) -> Pixels {
     let run = TextRun {
@@ -25,4 +27,11 @@ pub(crate) fn text_width(window: &Window, text: &str, font: Font, size: Pixels) 
 pub(crate) fn content_width(window: &Window) -> Pixels {
     let frame = window_paddings(window);
     window.viewport_size().width - frame.left - frame.right
+}
+
+/// The margin the workspace leaves at the window's sides and between its
+/// panes. It is a whole number of pixels at any text size, so that what a
+/// pane lays out in whole pixels starts on one.
+pub(crate) fn margin(window: &Window) -> Pixels {
+    scaled_px(8., window).round()
 }

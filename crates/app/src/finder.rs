@@ -12,8 +12,9 @@ use gpui_kit::{
     component::{
         ActiveTheme as _,
         command::{Command, CommandItem, CommandState},
-        v_flex,
+        h_flex,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 use spud_core::find::{Row, Search, Skip, grouped};
@@ -100,7 +101,11 @@ impl Finder {
 
     /// The finder: the best matches for what's typed, then a line counting
     /// them and one naming its keys.
-    pub fn render(&mut self, cx: &mut Context<Workspace>) -> impl IntoElement + use<> {
+    pub fn render(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> impl IntoElement + use<> {
         self.search.tick();
         self.shown = self.search.rows(ROWS);
         let theme = cx.theme();
@@ -148,83 +153,92 @@ impl Finder {
             (this.clone(), this.clone(), this.clone(), this.clone(), this);
         let origin = self.pane.focus_handle(cx);
         let placeholder = format!("Find in {}", tab_name(&self.root));
-        div()
-            .absolute()
-            .top(ink::scaled(48.))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .id("finder")
-                    .aria_label(placeholder.clone())
-                    .key_context(CONTEXT)
-                    .on_action(move |_: &ShowInPane, window, cx| {
-                        on_show
-                            .update(cx, |this, cx| this.pick_found(None, true, window, cx))
-                            .ok();
-                    })
-                    .on_action(move |_: &AllFiles, _, cx| {
-                        on_all
-                            .update(cx, |this, cx| {
-                                if let Some(finder) = &mut this.finder {
-                                    finder.flip_all(cx);
-                                }
-                            })
-                            .ok();
-                    })
-                    .occlude()
-                    .w(ink::scaled(720.))
-                    // Narrower than its longest line in a small window; the lines wrap.
-                    .min_w_0()
-                    .bg(theme.popover)
-                    .shadow_lg()
-                    .child(
-                        Command::new(&self.state)
-                            .filterable(false)
-                            .placeholder(placeholder)
-                            .items(items)
-                            // The count line says when nothing is found or matches.
-                            .empty(|_, _, _| div().id("finder-blank").test_support())
-                            .footer(move |_, _, _| {
-                                v_flex()
-                                    .px(ink::scaled(12.))
-                                    .py(ink::scaled(4.))
-                                    .text_color(rgb(ink::FAINT))
-                                    .child(line("finder-count", count.clone()))
-                                    .child(line("finder-keys", keys.into()))
-                            })
-                            .on_query(move |query, _, cx| {
-                                let query = query.to_string();
-                                on_query
-                                    .update(cx, |this, cx| {
-                                        if let Some(finder) = &mut this.finder {
-                                            finder.search.set_query(&query);
-                                            finder.query = query;
-                                            cx.notify();
-                                        }
-                                    })
-                                    .ok();
-                            })
-                            .on_confirm(move |picked, window, cx| {
-                                on_confirm
-                                    .update(cx, |this, cx| {
-                                        this.pick_found(Some(picked.row), false, window, cx)
-                                    })
-                                    .ok();
-                            })
-                            .on_cancel(move |window, cx| {
-                                origin.focus(window, cx);
-                                let this = on_cancel.clone();
-                                // The finder is mid-update here; it goes once that's over.
-                                window.defer(cx, move |_, cx| {
-                                    this.update(cx, |this, cx| this.close_finder(cx)).ok();
-                                });
-                            }),
-                    )
-                    .test_support(),
-            )
+        ink::popup_layer(
+            div()
+                .id("finder")
+                .aria_label(placeholder.clone())
+                .key_context(CONTEXT)
+                .on_action(move |_: &ShowInPane, window, cx| {
+                    on_show
+                        .update(cx, |this, cx| this.pick_found(None, true, window, cx))
+                        .ok();
+                })
+                .on_action(move |_: &AllFiles, _, cx| {
+                    on_all
+                        .update(cx, |this, cx| {
+                            if let Some(finder) = &mut this.finder {
+                                finder.flip_all(cx);
+                            }
+                        })
+                        .ok();
+                })
+                .occlude()
+                .w(ink::scaled(720.))
+                // Narrower than its longest line in a small window; the lines wrap.
+                .min_w_0()
+                .map(|finder| ink::popup(finder, "Find a file", cx))
+                .child(
+                    ink::popup_list(Command::new(&self.state), window, cx)
+                        .filterable(false)
+                        .placeholder(placeholder)
+                        .items(items)
+                        // The count line says when nothing is found or matches.
+                        .empty(|_, _, _| div().id("finder-blank").test_support())
+                        // The keys, and at the line's other end how much is found.
+                        .footer(move |_, _, cx| {
+                            h_flex()
+                                .flex_wrap()
+                                .px(ink::scaled(12.))
+                                .pt(ink::scaled(6.))
+                                .gap_x(ink::scaled(16.))
+                                .child(
+                                    div()
+                                        .id("finder-keys")
+                                        .aria_label(keys)
+                                        .child(ink::hints(keys, cx))
+                                        .test_support(),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .id("finder-count")
+                                        .aria_label(count.clone())
+                                        .flex_none()
+                                        .text_color(rgb(ink::QUIET))
+                                        .child(count.clone())
+                                        .test_support(),
+                                )
+                        })
+                        .on_query(move |query, _, cx| {
+                            let query = query.to_string();
+                            on_query
+                                .update(cx, |this, cx| {
+                                    if let Some(finder) = &mut this.finder {
+                                        finder.search.set_query(&query);
+                                        finder.query = query;
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                        })
+                        .on_confirm(move |picked, window, cx| {
+                            on_confirm
+                                .update(cx, |this, cx| {
+                                    this.pick_found(Some(picked.row), false, window, cx)
+                                })
+                                .ok();
+                        })
+                        .on_cancel(move |window, cx| {
+                            origin.focus(window, cx);
+                            let this = on_cancel.clone();
+                            // The finder is mid-update here; it goes once that's over.
+                            window.defer(cx, move |_, cx| {
+                                this.update(cx, |this, cx| this.close_finder(cx)).ok();
+                            });
+                        }),
+                )
+                .test_support(),
+        )
     }
 }
 
@@ -284,15 +298,6 @@ fn start(root: &std::path::Path, skip: &Skip, cx: &mut Context<Workspace>) -> (S
         }
     });
     (search, wake)
-}
-
-/// A line of the finder's footer, findable by `id`.
-fn line(id: &'static str, text: SharedString) -> impl IntoElement {
-    div()
-        .id(id)
-        .aria_label(text.clone())
-        .child(text)
-        .test_support()
 }
 
 /// The byte ranges in `text` of the chars at `lit`, ascending, with

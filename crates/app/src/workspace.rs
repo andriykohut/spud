@@ -971,10 +971,10 @@ impl Render for Workspace {
             .palette
             .as_mut()
             .map(|palette| palette.render(recent, window, cx));
-        let picker = self.picker.as_mut().map(|picker| picker.render(cx));
+        let picker = self.picker.as_mut().map(|picker| picker.render(window, cx));
         let ejecting = self.ejecting();
         let drives = (self.drives.as_mut()).map(|drives| drives.render(&ejecting, window, cx));
-        let finder = self.finder.as_mut().map(|finder| finder.render(cx));
+        let finder = self.finder.as_mut().map(|finder| finder.render(window, cx));
         // Linux keeps the system frame where it couldn't get client decorations
         // (X11 without a compositor, or a compositor that insists on its own).
         let own_bar = !cfg!(target_os = "linux")
@@ -982,6 +982,7 @@ impl Render for Workspace {
         let workspace = cx.weak_entity();
         let theme = cx.theme();
         // The settings screen opens over the others.
+        let margin = crate::layout::margin(window);
         let over_panes = (self.settings.as_ref())
             .map(|(screen, _)| AnyView::from(screen.clone()))
             .or_else(|| Some(self.viewer.as_ref()?.0.clone().into()))
@@ -1036,14 +1037,22 @@ impl Render for Workspace {
                 )
             })
             .map(|this| match over_panes {
-                Some(view) => this.child(div().flex_1().min_h_0().px(ink::scaled(6.)).child(view)),
+                Some(view) => this.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .px(margin)
+                        .pt(ink::scaled(2.))
+                        .child(view),
+                ),
                 None => this
                     .child(
                         h_flex()
                             .flex_1()
                             .min_h_0()
-                            .px(ink::scaled(6.))
-                            .gap(px(1.))
+                            .px(margin)
+                            .pt(ink::scaled(2.))
+                            .gap(margin)
                             .child(
                                 div()
                                     .flex_1()

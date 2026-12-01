@@ -41,7 +41,7 @@ use spud_core::{
     undo::Done,
 };
 
-use crate::layout::{content_width, text_width};
+use crate::layout::{content_width, margin, text_width};
 use crate::theme as ink;
 use crate::{
     jobs::{Jobs, Last},
@@ -117,6 +117,9 @@ const PATH_BAR: &str = "PathBar";
 const SUGGESTIONS: usize = 8;
 /// The size of the path bar's text, at the default text size.
 const PATH_TEXT: f32 = 12.;
+/// How tall the field a path is typed into is on the frame's top line, at the default text
+/// size.
+const GO_TO_FIELD: f32 = 22.;
 /// The sizes of the column headers' labels and of their sort arrows, at the default text size.
 const HEADER_TEXT: f32 = 10.5;
 const ARROW_TEXT: f32 = 7.;
@@ -814,7 +817,7 @@ fn drop_catcher(pane: WeakEntity<Pane>) -> impl IntoElement {
         },
     )
     .absolute()
-    .size_full()
+    .inset_0()
 }
 
 /// What row `row` does as files dragged over the pane, as a drag of `T`,
@@ -2783,7 +2786,12 @@ impl Focusable for Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.focus_handle(cx).contains_focused(window, cx);
+        // The pane keeps its focused look while its own prompt, bar or path field has the keys.
+        let active = self.focus_handle(cx).contains_focused(window, cx)
+            || self.prompt_focus.is_focused(window)
+            || (self.bar.iter().map(|(_, input)| input))
+                .chain(self.go_to.iter().map(|go_to| &go_to.input))
+                .any(|input| input.focus_handle(cx).contains_focused(window, cx));
         let table = self.table.read(cx);
         let files = table.delegate();
         let count = files.entries.len();
@@ -2827,8 +2835,9 @@ impl Render for Pane {
         let (icons, colours) = (settings.switch(&ICONS), settings.switch(&COLOUR_BY_KIND));
         let scaled = |pixels: f32| ink::scaled_px(pixels, window);
         let scale = window.rem_size() / px(ink::BASE);
-        // Half the window's content, less the margin and the gap the workspace leaves.
-        let width = content_width(window) / 2. - scaled(6.) - px(1.);
+        // Half the window's content, less the margin and half the gap the workspace leaves,
+        // and the frame's line on each side.
+        let width = content_width(window) / 2. - margin(window) * 1.5 - px(2.);
         let (size_width, modified_width) = column_widths(window, cx);
         let name_min = scaled(NAME_MIN);
         let taken = [px(0.), size_width, size_width + modified_width];
@@ -2900,33 +2909,25 @@ impl Render for Pane {
             }
         }
         let last = parts.len() - 1;
-        // The status line's summary and free space, which take only the room the rest of it leaves.
-        let rest = h_flex()
-            .flex_1()
+        // The status's summary and free space, which take only the room the rest of it leaves.
+        let summary = div()
+            .id("pane-summary")
             .min_w_0()
-            .gap_3()
-            .overflow_hidden()
-            .child(
-                div()
-                    .id("pane-summary")
-                    .min_w_0()
-                    .truncate()
-                    .aria_label(summary.clone())
-                    .when(marked, |summary| summary.text_color(theme.yellow))
-                    .child(summary)
-                    .test_support(),
-            )
-            .child(div().flex_1())
-            .children(self.free.map(|free| {
-                let free = format!("{} free", format_size(free));
-                div()
-                    .id("pane-free")
-                    .min_w_0()
-                    .truncate()
-                    .aria_label(free.clone())
-                    .child(free)
-                    .test_support()
-            }));
+            .truncate()
+            .aria_label(summary.clone())
+            .when(marked, |summary| summary.text_color(theme.yellow))
+            .child(summary)
+            .test_support();
+        let free = self.free.map(|free| {
+            let free = format!("{} free", format_size(free));
+            div()
+                .id("pane-free")
+                .min_w_0()
+                .truncate()
+                .aria_label(free.clone())
+                .child(free)
+                .test_support()
+        });
         let mono = theme.mono_font_family.clone();
         let here = if active {
             theme.foreground
@@ -3064,21 +3065,16 @@ impl Render for Pane {
                 root
             })
             .size_full()
-            .rounded_t(ink::scaled(6.))
-            .bg(rgb(if active {
-                ink::PANE
-            } else {
-                ink::PANE_INACTIVE
-            }))
+            .map(|pane| ink::framed(pane, active, cx))
             .children(tab_row)
             .child(
-                h_flex()
+                // The path is the legend on the frame's top line, and a click anywhere on that
+                // line opens the field a path is typed into, which takes its whole length.
+                ink::legend(cx)
                     .id("pane-path")
                     .aria_label(self.dir.display().to_string())
                     .test_support()
-                    .flex_none()
-                    .h(ink::scaled(32.))
-                    .px(ink::scaled(14.))
+                    .gap_0()
                     .overflow_hidden()
                     .text_size(ink::scaled(PATH_TEXT))
                     .text_color(rgb(ink::QUIET))
@@ -3087,7 +3083,9 @@ impl Render for Pane {
                             let nowhere = go_to.missing && go_to.suggestions.is_empty();
                             let problem =
                                 nowhere.then(|| Message::Problem("no such folder".into()));
-                            bar.key_context(PATH_BAR)
+                            bar.flex_1()
+                                .text_color(theme.foreground)
+                                .key_context(PATH_BAR)
                                 // A one-line field does nothing with Up and Down, so they pick suggestions.
                                 .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                                     this.pick(-1, cx);
@@ -3099,11 +3097,8 @@ impl Render for Pane {
                                 }))
                                 .child(name_field(&go_to.input, problem, cx))
                         }
-                        None => bar
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_go_to(window, cx)),
-                            )
-                            .children(parts.into_iter().enumerate().map(|(ix, (part, path))| {
+                        None => {
+                            bar.children(parts.into_iter().enumerate().map(|(ix, (part, path))| {
                                 h_flex()
                                     .id(("path-part", ix))
                                     .test_support()
@@ -3132,7 +3127,19 @@ impl Render for Pane {
                                                     .child(MAIN_SEPARATOR.to_string()),
                                             )
                                     })
-                            })),
+                            }))
+                        }
+                    })
+                    .map(|path| {
+                        let line = ink::on_top_line().id("pane-path-line").child(path);
+                        if self.go_to.is_some() {
+                            line.top(ink::scaled((ink::LEGEND - GO_TO_FIELD) / 2.))
+                                .h(ink::scaled(GO_TO_FIELD))
+                        } else {
+                            line.on_click(
+                                cx.listener(|this, _, window, cx| this.open_go_to(window, cx)),
+                            )
+                        }
                     }),
             )
             .children(
@@ -3161,7 +3168,8 @@ impl Render for Pane {
             )
             .child(match &self.prompt {
                 Some(prompt) => {
-                    let text = prompt_text(prompt);
+                    let (question, keys) = prompt_text(prompt);
+                    let text = format!("{question}   {keys}");
                     div()
                         .child(
                             div()
@@ -3169,14 +3177,19 @@ impl Render for Pane {
                                 .aria_label(text.clone())
                                 .track_focus(&self.prompt_focus)
                                 .key_context(PROMPT)
-                                .h(ink::scaled(26.))
+                                .min_h(ink::scaled(26.))
                                 .px(ink::scaled(14.))
+                                .py(ink::scaled(4.))
                                 .flex()
                                 .items_center()
                                 .text_size(ink::scaled(12.))
                                 .bg(theme.danger.opacity(0.12))
                                 .text_color(theme.danger)
-                                .child(text)
+                                // The keys go under a question that leaves no room beside it.
+                                .flex_wrap()
+                                .gap_x(ink::scaled(20.))
+                                .child(div().max_w_full().child(question))
+                                .child(keys)
                                 .test_support(),
                         )
                         .into_any_element()
@@ -3222,20 +3235,20 @@ impl Render for Pane {
                                                 .text_color(theme.foreground)
                                                 .child(clash_name(on_clash)),
                                         )
-                                        .child(div().ml_2().child("Tab")),
+                                        .child(ink::key_hint("Tab", cx).ml_2()),
                                 )
                             })
                             .into_any_element()
                     }
                     None => {
-                        h_flex()
+                        // The status is legends on the frame's bottom line, with the line
+                        // showing between them: what the pane has to say and its summary on
+                        // the left, the free space and the cursor's position on the right.
+                        let legend = || ink::legend(cx);
+                        let told = self.busy.is_some() || self.finding() || self.note.is_some();
+                        ink::on_bottom_line()
                             .id("pane-status")
                             .test_support()
-                            .flex_none()
-                            .h(ink::scaled(26.))
-                            .px(ink::scaled(14.))
-                            .gap_3()
-                            .overflow_hidden()
                             // What doesn't fit ends in "…"; the position on the right stays whole.
                             .font_family(mono)
                             .text_size(theme.mono_font_size)
@@ -3243,47 +3256,66 @@ impl Render for Pane {
                             .map(|status| match &hint {
                                 // While files are dragged over the pane, it says only where they'd go.
                                 Some(hint) => status.child(
-                                    div()
-                                        .id("pane-drop")
-                                        .min_w_0()
-                                        .truncate()
-                                        .aria_label(hint.clone())
-                                        .text_color(theme.foreground)
-                                        .child(hint.clone())
-                                        .test_support(),
+                                    legend().child(
+                                        div()
+                                            .id("pane-drop")
+                                            .min_w_0()
+                                            .truncate()
+                                            .aria_label(hint.clone())
+                                            .text_color(theme.foreground)
+                                            .child(hint.clone())
+                                            .test_support(),
+                                    ),
                                 ),
                                 None => status
-                                    .children(self.busy.as_ref().map(|busy| {
-                                        div().min_w_0().truncate().child(busy.to_string())
+                                    .children(told.then(|| {
+                                        legend()
+                                            .overflow_hidden()
+                                            .children(self.busy.as_ref().map(|busy| {
+                                                div().min_w_0().truncate().child(busy.to_string())
+                                            }))
+                                            .children(self.finding().then(|| {
+                                                let find = format!("find: {}", self.find);
+                                                div()
+                                                    .id("pane-find")
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .aria_label(find.clone())
+                                                    .child(find)
+                                                    .test_support()
+                                            }))
+                                            .children(self.note.clone().map(|note| {
+                                                div()
+                                                    .id("pane-note")
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .aria_label(note.clone())
+                                                    .text_color(theme.foreground)
+                                                    .child(note)
+                                                    .test_support()
+                                            }))
                                     }))
-                                    .children(self.finding().then(|| {
-                                        let find = format!("find: {}", self.find);
-                                        div()
-                                            .id("pane-find")
-                                            .min_w_0()
-                                            .truncate()
-                                            .aria_label(find.clone())
-                                            .child(find)
-                                            .test_support()
-                                    }))
-                                    .children(self.note.clone().map(|note| {
-                                        div()
-                                            .id("pane-note")
-                                            .min_w_0()
-                                            .truncate()
-                                            .aria_label(note.clone())
-                                            .text_color(theme.foreground)
-                                            .child(note)
-                                            .test_support()
-                                    }))
-                                    .child(rest)
+                                    // The summary and the free space take only the room the
+                                    // rest leaves, so they go before what the pane says is cut.
                                     .child(
-                                        div()
-                                            .id("pane-position")
-                                            .flex_none()
-                                            .aria_label(position.clone())
-                                            .child(position)
-                                            .test_support(),
+                                        h_flex()
+                                            .h_full()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(legend().child(summary))
+                                            .child(div().flex_1())
+                                            .children(free.map(|free| legend().child(free))),
+                                    )
+                                    .child(
+                                        legend().flex_none().child(
+                                            div()
+                                                .id("pane-position")
+                                                .flex_none()
+                                                .aria_label(position.clone())
+                                                .child(position)
+                                                .test_support(),
+                                        ),
                                     ),
                             })
                             .into_any_element()
@@ -3297,8 +3329,11 @@ impl Render for Pane {
                     .id("drop-outline")
                     .test_support()
                     .absolute()
-                    .inset_0()
-                    .rounded_t(ink::scaled(6.))
+                    .top(ink::scaled(ink::LEGEND / 2.))
+                    .bottom(ink::scaled(ink::LEGEND / 2.))
+                    .left_0()
+                    .right_0()
+                    .rounded(ink::scaled(7.))
                     .border_1()
                     .border_color(accent)
             }))
@@ -3384,15 +3419,15 @@ impl Pane {
         let offset = self.tab_scroll.offset().x;
         let more_left = offset < px(-0.5);
         let more_right = -offset < self.tab_scroll.max_offset().x - px(0.5);
-        let (here, line, surface) = if active {
-            (cx.theme().foreground, cx.theme().blue, ink::PANE)
+        let (here, line) = if active {
+            (cx.theme().foreground, cx.theme().blue)
         } else {
             (
                 rgb(ink::FOLDER_INACTIVE).into(),
                 rgb(ink::TICK_INACTIVE).into(),
-                ink::PANE_INACTIVE,
             )
         };
+        let surface = cx.theme().background;
         let faint = rgb(ink::FAINT);
         let closable = self.tabs.len() > 1;
         let more = |id: &'static str, mark: &'static str| {
@@ -3405,7 +3440,7 @@ impl Pane {
                 .flex()
                 .items_center()
                 .px(ink::scaled(4.))
-                .bg(rgb(surface))
+                .bg(surface)
                 .text_color(faint)
                 .child(mark)
         };
@@ -3512,12 +3547,14 @@ impl Pane {
                 .id("suggestions")
                 .occlude()
                 .absolute()
-                .top(ink::scaled(32.))
+                .top(ink::scaled((ink::LEGEND + GO_TO_FIELD) / 2. + 2.))
                 .left(ink::scaled(8.))
                 .right(ink::scaled(8.))
                 .py(ink::scaled(4.))
                 .rounded(ink::scaled(4.))
-                .bg(cx.theme().muted)
+                .border_1()
+                .border_color(rgb(ink::FRAME))
+                .bg(rgb(ink::FIELD))
                 .text_size(ink::scaled(12.))
                 .text_color(rgb(ink::FILE))
                 .children(go_to.suggestions.iter().take(SUGGESTIONS).enumerate().map(
@@ -3696,7 +3733,7 @@ fn name_field(input: &Entity<InputState>, message: Option<Message>, cx: &App) ->
         .key_context(FIELD)
         .flex_1()
         .gap_2()
-        .child(div().flex_1().child(ink::field(input, cx)))
+        .child(div().flex_1().child(ink::field(input)))
         .children(message.map(|message| {
             let (id, color, text) = match message {
                 Message::Problem(text) => ("name-problem", theme.danger, text),
@@ -3807,15 +3844,18 @@ fn gone(e: &io::Error) -> bool {
         || cfg!(windows) && matches!(e.raw_os_error(), Some(15 | 21))
 }
 
-fn prompt_text(prompt: &Prompt) -> String {
+fn prompt_text(prompt: &Prompt) -> (String, &'static str) {
     match prompt {
-        Prompt::DeletePermanently(paths) => format!(
-            "Permanently delete {}? It won't go to the {BIN}.   Enter delete · Esc cancel",
-            what(paths)
+        Prompt::DeletePermanently(paths) => (
+            format!(
+                "Permanently delete {}? It won't go to the {BIN}.",
+                what(paths)
+            ),
+            "Enter delete · Esc cancel",
         ),
-        Prompt::NoBin { paths, .. } => format!(
-            "{} can't go to the {BIN}. Delete for good?   Enter delete · Esc keep",
-            what(paths)
+        Prompt::NoBin { paths, .. } => (
+            format!("{} can't go to the {BIN}. Delete for good?", what(paths)),
+            "Enter delete · Esc keep",
         ),
     }
 }
@@ -6391,7 +6431,10 @@ mod tests {
     fn clicking_the_path_bar_after_the_path_opens_the_field(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "goto-bar-click");
         let bar = ui.left_bounds("pane-path").unwrap();
-        ui.click_at(point(bar.right() - px(4.), bar.center().y));
+        // The far end of the line the path is on, which the status's line below reaches too.
+        let end = ui.left_bounds("pane-status").unwrap().right();
+        assert!(bar.right() < end - px(20.), "{bar:?} reaches {end:?}");
+        ui.click_at(point(end - px(10.), bar.center().y));
         // Not `dir`, which Enter on the first row would open without the field.
         let to = ui.other.display().to_string();
         ui.type_text(&to).press("enter");
@@ -8648,7 +8691,8 @@ mod tests {
         assert_eq!(unscaled(&mut ui), Vec::<String>::new(), "copy bar");
         ui.press("escape secondary-l").type_text("d");
         assert_eq!(unscaled(&mut ui), Vec::<String>::new(), "path field");
-        ui.press("escape shift-delete");
+        // Wide enough for the question to take one line at both sizes.
+        ui.press("escape shift-delete").resize(2400.);
         assert_eq!(unscaled(&mut ui), Vec::<String>::new(), "prompt");
     }
 
@@ -8657,7 +8701,7 @@ mod tests {
         let mut ui = Ui::open_in_set(cx, sample_dir("zoom-start"), "[look]\ntext_size = 20\n");
         let bar = ui.left_bounds("pane-path").unwrap();
         assert!(
-            (bar.size.height - px(32. * 20. / 12.)).abs() < px(1.),
+            (bar.size.height - px(ink::LEGEND * 20. / 12.)).abs() < px(1.),
             "{bar:?}"
         );
     }
@@ -9699,8 +9743,8 @@ mod tests {
     fn typing_in_the_search_stops_waiting(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "set-key-search");
         ui.press("f1 down enter");
-        let title = ui.label_bounds("settings-title");
-        ui.click_at(point(title.left() + px(40.), title.bottom() + px(12.)));
+        let search = ui.label_bounds("settings-search");
+        ui.click_at(search.center());
         ui.type_text("ren");
         assert_eq!(ui.key_rows(), ["Rename: F2"]);
         assert_eq!(ui.settings_file(), "");
@@ -11661,6 +11705,27 @@ mod tests {
         /// for a row without one.
         fn icons(&mut self) -> Vec<String> {
             (0..8usize).map(|row| self.left(("icon", row))).collect()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_command_list_ends_on_a_whole_row_at_any_text_size(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "palette-rows");
+        ui.press("secondary-- secondary--");
+        for size in 10..=20 {
+            ui.press("secondary-shift-p");
+            // The list ends where the room the frame keeps under it starts.
+            let scale = size as f32 / ink::BASE;
+            let end = ui.label_bounds("palette").bottom() - px((ink::LEGEND - 1.) * scale);
+            let cut: Vec<_> = (0..12usize)
+                .filter_map(|row| ui.bounds_of(("command", row)))
+                .filter(|row| row.top() < end - px(1.) && row.bottom() > end + px(1.))
+                .collect();
+            assert!(
+                cut.is_empty(),
+                "text size {size}: the list ends at {end:?}, across {cut:?}"
+            );
+            ui.press("escape escape secondary-=");
         }
     }
 

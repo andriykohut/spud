@@ -24,6 +24,7 @@ use spud_core::settings::{self as core, Page, Setting};
 
 use crate::{
     keys::{self, Listed},
+    layout::{content_width, margin},
     palette,
     settings::Store,
     theme as ink,
@@ -50,6 +51,8 @@ actions!(
 );
 
 /// The search field and the list of settings, each with its own keys.
+/// How wide the column the screen keeps to is, at the default text size.
+const COLUMN: f32 = 820.;
 const SEARCH: &str = "SettingsSearch";
 const LIST: &str = "SettingsList";
 
@@ -745,28 +748,33 @@ impl Render for SettingsScreen {
             self.scrolled_to = selected_child;
         }
 
+        // The screen's parts keep to a column in the middle of a wide window.
+        let room = content_width(window) - margin(window) * 2. - ink::scaled_px(COLUMN, window);
+        let side = (room / 2.).max(ink::scaled_px(8., window));
         v_flex()
             .id("settings")
             .test_support()
             .size_full()
-            .rounded_t(ink::scaled(6.))
-            .bg(rgb(ink::PANE))
+            .map(|screen| ink::framed(screen, true, cx))
+            .px(side)
             .text_size(ink::scaled(12.))
             .on_action(cx.listener(Self::close))
             .child(
-                h_flex()
+                ink::on_top_line()
                     .id("settings-title")
                     .test_support()
-                    .flex_none()
-                    .h(ink::scaled(32.))
-                    .px(ink::scaled(14.))
-                    .text_size(ink::scaled(11.))
-                    .text_color(rgb(ink::FAINT))
-                    .child(div().flex_1().child("SETTINGS"))
-                    .child("Esc"),
+                    .child(ink::legend(cx).text_color(theme.blue).child("Settings"))
+                    .child(div().flex_1())
+                    .child(
+                        ink::legend(cx)
+                            .flex_none()
+                            .child(ink::hints("Esc close", cx)),
+                    ),
             )
             .child(
                 div()
+                    .id("settings-search")
+                    .test_support()
                     .flex_none()
                     .px(ink::scaled(8.))
                     .pb(ink::scaled(6.))
@@ -777,7 +785,7 @@ impl Render for SettingsScreen {
                         this.enter_list(&IntoList, window, cx);
                         cx.stop_propagation();
                     }))
-                    .child(ink::field(&self.search, cx)),
+                    .child(ink::field(&self.search)),
             )
             .children(warning.map(|warning| {
                 div()
@@ -852,7 +860,7 @@ impl Render for SettingsScreen {
                             .id("settings-hint")
                             .aria_label(hint.clone())
                             .test_support()
-                            .child(hint)
+                            .child(ink::hints(&hint, cx))
                     })),
             )
     }

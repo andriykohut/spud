@@ -10,7 +10,6 @@ use std::{cmp::Reverse, collections::HashSet, path::PathBuf};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::{
-        ActiveTheme as _,
         command::{Command, CommandItem, CommandState},
         h_flex, input,
     },
@@ -101,7 +100,11 @@ impl Picker {
     /// The picker, listing the bookmarks matching what's typed, best first,
     /// with a line under them naming its keys; with no bookmarks, a line
     /// saying how to make one instead.
-    pub fn render(&mut self, cx: &mut Context<Workspace>) -> impl IntoElement + use<> {
+    pub fn render(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> impl IntoElement + use<> {
         let settings = Store::get(cx);
         self.shown = ranked(settings.bookmarks(), &self.query);
         let none = settings.bookmarks().is_empty();
@@ -161,99 +164,89 @@ impl Picker {
         let state = self.state.clone();
         let origin = self.pane.focus_handle(cx);
         let placeholder = format!("Go to a bookmark in the {} pane", self.side);
-        let theme = cx.theme();
-        div()
-            .absolute()
-            .top(ink::scaled(48.))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .id("bookmark-picker")
-                    .aria_label(placeholder.clone())
-                    .key_context(CONTEXT)
-                    .on_action(move |_: &GoInNewTab, window, cx| {
-                        on_new_tab
-                            .update(cx, |this, cx| this.go_to_bookmark(None, true, window, cx))
-                            .ok();
-                    })
-                    // Delete at the end of the typed text would change nothing, so it
-                    // takes the bookmark off instead; elsewhere it deletes as usual.
-                    .capture_action(move |_: &input::Delete, window, cx| {
-                        let before = state.read(cx).query(cx);
-                        let (state, this) = (state.clone(), on_delete.clone());
-                        window.defer(cx, move |_, cx| {
-                            if state.read(cx).query(cx) == before {
-                                this.update(cx, |this, cx| this.remove_bookmark(cx)).ok();
-                            }
-                        });
-                    })
-                    .occlude()
-                    .w(ink::scaled(560.))
-                    // Narrower than its longest line in a small window; the lines wrap.
-                    .min_w_0()
-                    .bg(theme.popover)
-                    .shadow_lg()
-                    .child(
-                        Command::new(&self.state)
-                            .filterable(false)
-                            .placeholder(placeholder)
-                            .items(items)
-                            .when(none, |command| {
-                                command.empty(move |_, _, _| {
-                                    div()
-                                        .id("bookmarks-none")
-                                        .aria_label(make_one.clone())
-                                        // In line with the rows' text.
-                                        .px(ink::scaled(6.))
-                                        .text_color(rgb(ink::FAINT))
-                                        .child(make_one.clone())
-                                        .test_support()
+        ink::popup_layer(
+            div()
+                .id("bookmark-picker")
+                .aria_label(placeholder.clone())
+                .key_context(CONTEXT)
+                .on_action(move |_: &GoInNewTab, window, cx| {
+                    on_new_tab
+                        .update(cx, |this, cx| this.go_to_bookmark(None, true, window, cx))
+                        .ok();
+                })
+                // Delete at the end of the typed text would change nothing, so it
+                // takes the bookmark off instead; elsewhere it deletes as usual.
+                .capture_action(move |_: &input::Delete, window, cx| {
+                    let before = state.read(cx).query(cx);
+                    let (state, this) = (state.clone(), on_delete.clone());
+                    window.defer(cx, move |_, cx| {
+                        if state.read(cx).query(cx) == before {
+                            this.update(cx, |this, cx| this.remove_bookmark(cx)).ok();
+                        }
+                    });
+                })
+                .occlude()
+                .w(ink::scaled(560.))
+                // Narrower than its longest line in a small window; the lines wrap.
+                .min_w_0()
+                .map(|picker| ink::popup(picker, "Bookmarks", cx))
+                .child(
+                    ink::popup_list(Command::new(&self.state), window, cx)
+                        .filterable(false)
+                        .placeholder(placeholder)
+                        .items(items)
+                        .when(none, |command| {
+                            command.empty(move |_, _, _| {
+                                div()
+                                    .id("bookmarks-none")
+                                    .aria_label(make_one.clone())
+                                    // In line with the rows' text.
+                                    .px(ink::scaled(6.))
+                                    .text_color(rgb(ink::FAINT))
+                                    .child(make_one.clone())
+                                    .test_support()
+                            })
+                        })
+                        .when(!none, |command| {
+                            command.footer(move |_, _, cx| {
+                                div()
+                                    .id("bookmark-keys")
+                                    .aria_label(hint.clone())
+                                    .px(ink::scaled(12.))
+                                    .pt(ink::scaled(6.))
+                                    .child(ink::hints(&hint, cx))
+                                    .test_support()
+                            })
+                        })
+                        .on_query(move |query, _, cx| {
+                            let query = query.to_string();
+                            on_query
+                                .update(cx, |this, cx| {
+                                    if let Some(picker) = &mut this.picker {
+                                        picker.query = query;
+                                        cx.notify();
+                                    }
                                 })
-                            })
-                            .when(!none, |command| {
-                                command.footer(move |_, _, _| {
-                                    div()
-                                        .id("bookmark-keys")
-                                        .aria_label(hint.clone())
-                                        .px(ink::scaled(12.))
-                                        .py(ink::scaled(4.))
-                                        .text_color(rgb(ink::FAINT))
-                                        .child(hint.clone())
-                                        .test_support()
+                                .ok();
+                        })
+                        .on_confirm(move |picked, window, cx| {
+                            on_confirm
+                                .update(cx, |this, cx| {
+                                    this.go_to_bookmark(Some(picked.row), false, window, cx)
                                 })
-                            })
-                            .on_query(move |query, _, cx| {
-                                let query = query.to_string();
-                                on_query
-                                    .update(cx, |this, cx| {
-                                        if let Some(picker) = &mut this.picker {
-                                            picker.query = query;
-                                            cx.notify();
-                                        }
-                                    })
-                                    .ok();
-                            })
-                            .on_confirm(move |picked, window, cx| {
-                                on_confirm
-                                    .update(cx, |this, cx| {
-                                        this.go_to_bookmark(Some(picked.row), false, window, cx)
-                                    })
-                                    .ok();
-                            })
-                            .on_cancel(move |window, cx| {
-                                origin.focus(window, cx);
-                                let this = on_cancel.clone();
-                                // The picker is mid-update here; it goes once that's over.
-                                window.defer(cx, move |_, cx| {
-                                    this.update(cx, |this, cx| this.close_picker(cx)).ok();
-                                });
-                            }),
-                    )
-                    .test_support(),
-            )
+                                .ok();
+                        })
+                        .on_cancel(move |window, cx| {
+                            origin.focus(window, cx);
+                            let this = on_cancel.clone();
+                            // The picker is mid-update here; it goes once that's over.
+                            window.defer(cx, move |_, cx| {
+                                this.update(cx, |this, cx| this.close_picker(cx)).ok();
+                            });
+                        }),
+                )
+                .test_support(),
+        )
     }
 }
 

@@ -20,6 +20,7 @@ use gpui_kit::{
         text::{TextView, TextViewState},
         v_flex,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 use spud_core::{format_size, format_time};
@@ -374,6 +375,7 @@ impl Render for Viewer {
             } => Editor::new(editor)
                 .readonly(true)
                 .bordered(false)
+                .bg(theme.background)
                 .h_full()
                 .aria_label(format!("Text of {name}"))
                 .into_any_element(),
@@ -430,10 +432,16 @@ impl Render for Viewer {
         };
         let title = self.title();
         // The title starts with the name; the rest says what's shown of it.
-        let details = title
-            .strip_prefix(name.as_str())
-            .unwrap_or_default()
-            .to_string();
+        let details = title.strip_prefix(name.as_str()).unwrap_or_default();
+        // What Tab does, which a Markdown file's details end in, goes with the other keys.
+        let (details, hints) = match details.rsplit_once(" \u{b7} Tab ") {
+            Some((details, to)) => (
+                details,
+                format!("Tab {to} \u{b7} ←→ items \u{b7} Esc close"),
+            ),
+            None => (details, "←→ items \u{b7} Esc close".to_string()),
+        };
+        let details = details.to_string();
         v_flex()
             .id("viewer")
             .key_context(CONTEXT)
@@ -456,24 +464,20 @@ impl Render for Viewer {
             .on_action(cx.listener(|this, _: &Top, w, cx| this.scroll(Scroll::Top, w, cx)))
             .on_action(cx.listener(|this, _: &Bottom, w, cx| this.scroll(Scroll::Bottom, w, cx)))
             .size_full()
-            .rounded_t(ink::scaled(6.))
-            .bg(rgb(ink::PANE))
+            .map(|viewer| ink::framed(viewer, true, cx))
             .child(
-                h_flex()
+                // The file's name and what's shown of it are the legend on the frame's top
+                // line, and the keys the one at its other end.
+                ink::on_top_line()
                     .id("viewer-bar")
                     .test_support()
-                    .flex_none()
-                    .h(ink::scaled(32.))
-                    .px(ink::scaled(14.))
-                    .gap_4()
                     .text_size(ink::scaled(12.))
                     .child(
-                        h_flex()
+                        ink::legend(cx)
                             .id("viewer-title")
                             .aria_label(title.clone())
                             .test_support()
-                            .flex_1()
-                            .min_w_0()
+                            .gap_0()
                             .overflow_hidden()
                             .child(
                                 div()
@@ -484,12 +488,8 @@ impl Render for Viewer {
                             )
                             .child(div().flex_none().text_color(rgb(ink::QUIET)).child(details)),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(ink::QUIET))
-                            .child("← → items · Esc close"),
-                    ),
+                    .child(div().flex_1())
+                    .child(ink::legend(cx).flex_none().child(ink::hints(&hints, cx))),
             )
             .child(div().flex_1().min_h_0().child(body))
             .test_support()

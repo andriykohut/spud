@@ -8,7 +8,6 @@ use std::cmp::Reverse;
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _,
         command::{Command, CommandItem, CommandState},
         h_flex,
         kbd::Kbd,
@@ -152,74 +151,69 @@ impl Palette {
     pub fn render(
         &mut self,
         recent: &[&str],
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<workspace::Workspace>,
     ) -> impl IntoElement + use<> {
         self.shown = ranked(&self.entries, &self.query, recent);
+        let list = theme::popup_list(Command::new(&self.state), window, cx);
         let items = self.shown.iter().enumerate().map(|(i, &(name, action))| {
             let stroke = window
                 .highest_precedence_binding_for_action_in(action, &self.origin)
                 .and_then(|b| b.keystrokes().first().map(|k| k.as_keystroke().clone()));
             let key = stroke.as_ref().map(Kbd::format).unwrap_or_default();
-            CommandItem::new().label(name).child(move |_, _| {
+            CommandItem::new().label(name).child(move |_, cx| {
                 h_flex()
                     .id(("command", i))
                     .aria_label(format!("{name} {key}"))
                     .w_full()
                     .justify_between()
                     .child(name)
-                    .children(stroke.clone().map(Kbd::new))
+                    .children(
+                        (stroke.as_ref()).map(|stroke| theme::key_hint(Kbd::format(stroke), cx)),
+                    )
                     .test_support()
             })
         });
         let this = cx.entity().downgrade();
         let (on_query, on_confirm, on_cancel) = (this.clone(), this.clone(), this);
         let origin = self.origin.clone();
-        let theme = cx.theme();
-        div()
-            .absolute()
-            .top(theme::scaled(48.))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .occlude()
-                    .w(theme::scaled(560.))
-                    .bg(theme.popover)
-                    .shadow_lg()
-                    .child(
-                        Command::new(&self.state)
-                            .filterable(false)
-                            .placeholder("Run a command")
-                            .items(items)
-                            .on_query(move |query, _, cx| {
-                                let query = query.to_string();
-                                on_query
-                                    .update(cx, |this, cx| {
-                                        if let Some(palette) = &mut this.palette {
-                                            palette.query = query;
-                                            cx.notify();
-                                        }
-                                    })
-                                    .ok();
-                            })
-                            .on_confirm(move |picked, window, cx| {
-                                on_confirm
-                                    .update(cx, |this, cx| this.run_command(picked.row, window, cx))
-                                    .ok();
-                            })
-                            .on_cancel(move |window, cx| {
-                                origin.focus(window, cx);
-                                let this = on_cancel.clone();
-                                // The palette is mid-update here; it goes once that's over.
-                                window.defer(cx, move |_, cx| {
-                                    this.update(cx, |this, cx| this.close_palette(cx)).ok();
-                                });
-                            }),
-                    ),
+        theme::popup_layer(
+            theme::popup(
+                div().id("palette").occlude().w(theme::scaled(560.)),
+                "Commands",
+                cx,
             )
+            .child(
+                list.filterable(false)
+                    .placeholder("Run a command")
+                    .items(items)
+                    .on_query(move |query, _, cx| {
+                        let query = query.to_string();
+                        on_query
+                            .update(cx, |this, cx| {
+                                if let Some(palette) = &mut this.palette {
+                                    palette.query = query;
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                    })
+                    .on_confirm(move |picked, window, cx| {
+                        on_confirm
+                            .update(cx, |this, cx| this.run_command(picked.row, window, cx))
+                            .ok();
+                    })
+                    .on_cancel(move |window, cx| {
+                        origin.focus(window, cx);
+                        let this = on_cancel.clone();
+                        // The palette is mid-update here; it goes once that's over.
+                        window.defer(cx, move |_, cx| {
+                            this.update(cx, |this, cx| this.close_palette(cx)).ok();
+                        });
+                    }),
+            )
+            .test_support(),
+        )
     }
 }
 
