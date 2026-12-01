@@ -61,6 +61,13 @@ pub(crate) const QUIET: u32 = 0x5b616b;
 pub(crate) const FAINT: u32 = 0x4d525b;
 /// The separators between a path's parts.
 pub(crate) const SEPARATOR: u32 = 0x33373e;
+/// The colours of the kinds of files that have one: an icon is tinted with its
+/// kind's, and so is a name when names are coloured by kind. Folders take the
+/// accent; documents and files of no known kind stay in the text's tones.
+pub(crate) const CODE: u32 = 0x9ec9a3;
+pub(crate) const PICTURE: u32 = 0xc3a6f2;
+pub(crate) const MEDIA: u32 = 0x7fcbd4;
+pub(crate) const ARCHIVE: u32 = 0xe59aa8;
 
 /// A one-line text field in Ink's look: an inset in the window background's
 /// tone, with neither a border nor a focus ring, its text the size of the

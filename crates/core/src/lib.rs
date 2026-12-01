@@ -8,6 +8,7 @@ pub mod find;
 pub mod goto;
 pub mod history;
 pub mod keys;
+pub mod kind;
 mod marks;
 pub mod ops;
 pub mod recycle;

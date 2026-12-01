@@ -23,3 +23,7 @@ for s in 16 20 24 32 40; do rsvg-convert -w $s app-icon-small.svg -o "$T/s$s.png
 for s in 48 64 96 256; do rsvg-convert -w $s app-icon.svg -o "$T/f$s.png"; done
 magick "$T"/s{16,20,24,32,40}.png "$T"/f{48,64,96,256}.png app-icon.ico
 ```
+
+# Kind icons
+
+`kinds/` holds the icons the file list draws before names: Lucide's, unchanged, under the licence beside them.

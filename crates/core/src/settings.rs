@@ -157,6 +157,24 @@ pub const TEXT_SIZE: Setting = Setting {
     words: "font zoom scale bigger smaller larger",
 };
 
+/// Whether the file list draws an icon for each item's kind before its name.
+pub const ICONS: Setting = Setting {
+    key: "icons",
+    page: Page::Look,
+    label: "Icons",
+    kind: Kind::Switch { default: true },
+    words: "icon glyph kind type folder file",
+};
+
+/// Whether the file list draws each name in the colour of its kind.
+pub const COLOUR_BY_KIND: Setting = Setting {
+    key: "colour_by_kind",
+    page: Page::Look,
+    label: "Colour names by kind",
+    kind: Kind::Switch { default: false },
+    words: "color colours colors kind type extension ls",
+};
+
 /// Whether the finder leaves out what `.gitignore` files skip.
 pub const USE_GITIGNORE: Setting = Setting {
     key: "use_gitignore",
@@ -173,13 +191,15 @@ pub const SKIP: &str = "skip";
 pub const DEFAULT_SKIP: [&str; 4] = [".git", ".hg", ".svn", "node_modules"];
 
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 7] = [
+pub const ALL: [&Setting; 9] = [
     &REOPEN,
     &SHOW_HIDDEN,
     &FOLDERS_ON_TOP,
     &DEFAULT_SORT,
     &TABS,
     &TEXT_SIZE,
+    &ICONS,
+    &COLOUR_BY_KIND,
     &USE_GITIGNORE,
 ];
 
@@ -852,6 +872,8 @@ mod tests {
         assert!(settings.switch(&FOLDERS_ON_TOP));
         assert_eq!(settings.choice(&DEFAULT_SORT), "name");
         assert_eq!(settings.number(&TEXT_SIZE), 12);
+        assert!(settings.switch(&ICONS));
+        assert!(!settings.switch(&COLOUR_BY_KIND));
     }
 
     fn lines(lines: &[&str]) -> Vec<String> {

@@ -18,7 +18,7 @@ use futures::StreamExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::{
-        ActiveTheme as _, FocusableExt as _, Sizable as _, h_flex,
+        ActiveTheme as _, FocusableExt as _, Icon, Sizable as _, h_flex,
         input::{InputEvent, InputState, MoveDown, MoveUp, Position},
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_flex,
@@ -32,9 +32,10 @@ use spud_core::{
     drives::space,
     find_prefix, format_modified, format_size, goto,
     history::{History, Step, Way},
+    kind::{Kind, extension_start},
     list_dir, ops,
     recycle::BIN,
-    settings::{FOLDERS_ON_TOP, SHOW_HIDDEN, TABS, Value, short_path},
+    settings::{COLOUR_BY_KIND, FOLDERS_ON_TOP, ICONS, SHOW_HIDDEN, TABS, Value, short_path},
     state::{Cursor, PaneState, PaneTabs},
     transfer::{self, Clash, Transfer},
     undo::Done,
@@ -259,6 +260,10 @@ struct Files {
     /// for names: what the pane knows and the rows are drawn from.
     cursor: Option<usize>,
     active: bool,
+    /// Whether each name has its kind's icon before it, and is drawn in its
+    /// kind's colour, as the settings say.
+    icons: bool,
+    colours: bool,
     name_width: Pixels,
     /// The widths of the Size and Modified columns, measured in the fonts the window draws.
     size_width: Pixels,
@@ -402,25 +407,74 @@ impl TableDelegate for Files {
                 1 => format_size(e.size),
                 _ => e.modified.map(format_modified).unwrap_or_default(),
             };
+            // A size's unit and a date's time of day step back from the figures before them.
+            let after = match col_ix {
+                1 => text.rfind(char::is_alphabetic),
+                _ => text.find(' '),
+            };
+            let fainter = after.map(|at| {
+                let faint = HighlightStyle {
+                    color: Some(
+                        rgb(match (lit, self.active) {
+                            (true, _) => ink::FILE,
+                            (_, true) => ink::FAINT,
+                            (_, false) => ink::SEPARATOR,
+                        })
+                        .into(),
+                    ),
+                    ..Default::default()
+                };
+                (at..text.len(), faint)
+            });
             return div()
                 .id((if col_ix == 1 { "size" } else { "modified" }, row_ix))
                 .aria_label(text.clone())
                 .test_support()
                 .font_family(theme.mono_font_family.clone())
                 .text_size(theme.mono_font_size)
-                .text_color(if lit {
-                    rgb(ink::BRIGHT).into()
-                } else {
-                    theme.muted_foreground
+                .text_color(match (lit, self.active) {
+                    (true, _) => rgb(ink::BRIGHT).into(),
+                    (_, true) => theme.muted_foreground,
+                    (_, false) => rgb(ink::QUIET).into(),
                 })
-                .child(text)
+                .child(StyledText::new(text).with_highlights(fainter))
                 .into_any_element();
         }
+        let kind = Kind::of(&e.name, e.is_dir);
+        let (icon, kind_name, tint) = kind_look(kind, cx);
+        // The kind's colour as this row draws it; a pane without the focus draws it dimmer.
+        let dimmed = |tint: Hsla| if self.active { tint } else { tint.opacity(0.5) };
+        let coloured = tint.filter(|_| self.colours);
+        let icon_color = match (lit, e.hidden, tint) {
+            (true, ..) => rgb(ink::BRIGHT).into(),
+            (_, true, _) => rgb(ink::QUIET).into(),
+            (_, _, Some(tint)) => dimmed(tint),
+            (_, _, None) if self.active => rgb(ink::FILE_INACTIVE).into(),
+            (_, _, None) => rgb(ink::QUIET).into(),
+        };
+        let icon = self.icons.then(|| {
+            div()
+                .id(("icon", row_ix))
+                .aria_label(kind_name)
+                .test_support()
+                .flex_none()
+                .mr(ink::scaled(7.))
+                .child(
+                    Icon::default()
+                        .data(icon)
+                        .size(ink::scaled(13.))
+                        .text_color(icon_color),
+                )
+        });
         if let Some((row, input)) = &self.rename
             && *row == row_ix
         {
             let problem = problem(input, cx, |name| ops::rename_problem(&e.path, name));
-            return name_field(input, problem.map(Message::Problem), cx).into_any_element();
+            return h_flex()
+                .w_full()
+                .children(icon)
+                .child(name_field(input, problem.map(Message::Problem), cx))
+                .into_any_element();
         }
         let color = if self.marks.is_marked(row_ix) {
             theme.yellow
@@ -428,6 +482,7 @@ impl TableDelegate for Files {
             match (lit, self.active, e.is_dir) {
                 (true, ..) => rgb(ink::BRIGHT).into(),
                 _ if e.hidden => rgb(ink::QUIET).into(),
+                _ if coloured.is_some() => coloured.map(dimmed).unwrap_or_default(),
                 (_, true, true) => theme.foreground,
                 (_, true, false) => rgb(ink::FILE).into(),
                 (_, false, true) => rgb(ink::FOLDER_INACTIVE).into(),
@@ -436,14 +491,29 @@ impl TableDelegate for Files {
         };
         // A name too long for its column ends in "…", a folder's in "…/". The
         // slash is part of the text: drawn after it, it would sit past the room
-        // a cut name leaves unused.
-        let slash = e.is_dir.then(|| {
-            let faint = HighlightStyle {
-                color: Some(rgb(ink::FAINT).into()),
+        // a cut name leaves unused. It draws fainter than the name, and so does
+        // a file's extension.
+        let slash = if e.is_dir {
+            let faint = match coloured {
+                Some(_) if !lit => HighlightStyle {
+                    fade_out: Some(0.55),
+                    ..Default::default()
+                },
+                _ => HighlightStyle {
+                    color: Some(rgb(ink::FAINT).into()),
+                    ..Default::default()
+                },
+            };
+            Some((e.name.len()..e.name.len() + 1, faint))
+        } else {
+            let faded = HighlightStyle {
+                fade_out: Some(0.45),
                 ..Default::default()
             };
-            (e.name.len()..e.name.len() + 1, faint)
-        });
+            extension_start(&e.name)
+                .filter(|_| !e.hidden)
+                .map(|at| (at..e.name.len(), faded))
+        };
         let text = if e.is_dir {
             format!("{}/", e.name)
         } else {
@@ -453,6 +523,7 @@ impl TableDelegate for Files {
             .w_full()
             .min_w_0()
             .text_color(color)
+            .children(icon)
             .child(
                 div()
                     .id(("name", row_ix))
@@ -666,6 +737,27 @@ impl TableDelegate for Files {
 
     fn loading(&self, _: &App) -> bool {
         self.loading
+    }
+}
+
+/// A kind's icon as an SVG, what the icon is called for those who can't see
+/// it, and the kind's colour if it has one.
+fn kind_look(kind: Kind, cx: &App) -> (&'static [u8], &'static str, Option<Hsla>) {
+    macro_rules! icon {
+        ($name:literal) => {
+            include_bytes!(concat!("../icons/kinds/", $name, ".svg")).as_slice()
+        };
+    }
+    let tint = |color: u32| Some(rgb(color).into());
+    match kind {
+        Kind::Folder => (icon!("folder"), "folder", Some(cx.theme().blue)),
+        Kind::Code => (icon!("file-code"), "code", tint(ink::CODE)),
+        Kind::Document => (icon!("file-text"), "document", None),
+        Kind::Picture => (icon!("image"), "picture", tint(ink::PICTURE)),
+        Kind::Video => (icon!("film"), "video", tint(ink::MEDIA)),
+        Kind::Audio => (icon!("music"), "audio", tint(ink::MEDIA)),
+        Kind::Archive => (icon!("package"), "archive", tint(ink::ARCHIVE)),
+        Kind::Other => (icon!("file"), "file", None),
     }
 }
 
@@ -1011,6 +1103,8 @@ impl Pane {
             cut: HashSet::new(),
             cursor: None,
             active: false,
+            icons: true,
+            colours: false,
             name_width: px(360.),
             size_width: px(84.),
             modified_width: px(124.),
@@ -2729,6 +2823,8 @@ impl Render for Pane {
                 format!("Copy {} to {name}", what(&to.going))
             }
         });
+        let settings = Store::get(cx);
+        let (icons, colours) = (settings.switch(&ICONS), settings.switch(&COLOUR_BY_KIND));
         let scaled = |pixels: f32| ink::scaled_px(pixels, window);
         let scale = window.rem_size() / px(ink::BASE);
         // Half the window's content, less the margin and the gap the workspace leaves.
@@ -2747,6 +2843,8 @@ impl Render for Pane {
             let files = table.delegate_mut();
             files.cursor = cursor;
             files.active = active;
+            files.icons = icons;
+            files.colours = colours;
             files.drop_row = drop_row;
             let shown = (
                 files.name_width,
@@ -11536,5 +11634,56 @@ mod tests {
         let mut ui = Ui::open_in(cx, project_dir("keys"));
         ui.press("secondary-p");
         assert_eq!(ui.label_of("finder-keys"), FINDER_KEYS);
+    }
+
+    /// A fresh folder holding one item of each kind the file list tells apart, which it
+    /// lists as: album, clip.mkv, code.rs, data.bin, pack.zip, photo.png, song.mp3, text.md.
+    fn kinds_dir(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("spud-pane-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("album")).unwrap();
+        for file in [
+            "clip.mkv",
+            "code.rs",
+            "data.bin",
+            "pack.zip",
+            "photo.png",
+            "song.mp3",
+            "text.md",
+        ] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        root
+    }
+
+    impl Ui<'_> {
+        /// What the icons before the left pane's first eight names say they are; empty
+        /// for a row without one.
+        fn icons(&mut self) -> Vec<String> {
+            (0..8usize).map(|row| self.left(("icon", row))).collect()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn each_name_has_the_icon_of_its_kind(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, kinds_dir("icons"));
+        assert_eq!(
+            ui.icons(),
+            [
+                "folder", "video", "code", "file", "archive", "picture", "audio", "document"
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_icons_go_once_the_settings_file_switches_them_off(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, kinds_dir("icons-off"));
+        ui.edit_settings("[look]\nicons = false\n");
+        assert!(
+            ui.until(|ui| ui.icons().iter().all(String::is_empty)),
+            "{:?}",
+            ui.icons()
+        );
+        assert_eq!(ui.listed().len(), 8);
     }
 }
