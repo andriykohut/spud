@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# A newer run for the same tag stops an older one, whose release job could otherwise upload its
+# packages over the newer run's.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -36,11 +42,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about@${{ steps.tools.outputs.cargo-about }}
-      # cargo-about reads each crate's licence files from cargo's download folder.
+      # cargo-about reads each crate's licence files from cargo's download folder. The syntax
+      # definitions compiled into spud aren't crates, so another program lists theirs.
       - name: Write the licence notices
         run: |
           cargo fetch --locked
           cargo about generate --locked -c packaging/about.toml packaging/about.hbs -o THIRD-PARTY-LICENSES.txt
+          cargo run --locked -q -p spud-syntax-licences >> THIRD-PARTY-LICENSES.txt
       - uses: actions/upload-artifact@v7
         with:
           name: notices

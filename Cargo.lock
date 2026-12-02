@@ -7238,6 +7238,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "spud-syntax-licences"
+version = "0.1.0"
+dependencies = [
+ "two-face",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
