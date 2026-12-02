@@ -3,6 +3,14 @@ name = "spud-fm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+description = "A dual-pane file manager for people who live on the keyboard"
+homepage = "https://github.com/andriykohut/spud"
+repository = "https://github.com/andriykohut/spud"
+
+[[bin]]
+name = "spud"
+path = "src/main.rs"
 
 [dependencies]
 spud-core.workspace = true

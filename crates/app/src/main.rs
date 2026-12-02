@@ -37,8 +37,14 @@ use settings::Store;
 use spud_core::state::Place;
 use workspace::Workspace;
 
+/// The ID desktops know spud by: Wayland's app ID and X11's `WM_CLASS` for
+/// its window, the name of its Linux desktop entry and icon, and its Mac
+/// bundle identifier. It must never change, since macOS keeps the folder
+/// access a user grants under it and desktops keep pinned launchers under it.
+const APP_ID: &str = "io.github.andriykohut.spud";
+
 fn main() {
-    // Usage: spud-fm [left-dir] [right-dir]; without them, spud reopens where it was left, or
+    // Usage: spud [left-dir] [right-dir]; without them, spud reopens where it was left, or
     // in the current directory.
     let args: Vec<PathBuf> = std::env::args_os()
         .skip(1)
@@ -95,6 +101,7 @@ fn main() {
                 )),
                 display_id: placed.as_ref().and_then(|(_, display)| *display),
                 icon: Some(icon::window_icon()),
+                app_id: Some(APP_ID.into()),
                 ..TitleBar::window_options()
             };
             let state_file = state_file.clone();

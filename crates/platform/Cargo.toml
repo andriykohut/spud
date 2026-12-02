@@ -3,6 +3,7 @@ name = "spud-platform"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 # `drag` needs a GTK window on Linux, so it is only used where it works with any native window.
 [target.'cfg(windows)'.dependencies]
