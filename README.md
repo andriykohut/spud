@@ -14,7 +14,7 @@
 spud aims for Total Commander's depth of features in a dense, quiet look, with every command on a key
 and every command one search away.
 
-It is early: there are no releases yet, so [build it from source](#build).
+It is early. [Download it](#download) for your system, or [build it from source](#build).
 
 ## What it does
 
@@ -91,6 +91,29 @@ rename = ["F2", "Mod+R"]
 [bookmarks]
 home = "~"
 ```
+
+## Download
+
+Take the file for your system from the [latest release](https://github.com/andriykohut/spud/releases/latest):
+
+- **macOS 11 or later:** `spud-<version>-macos-universal.dmg`, for Apple Silicon and Intel Macs. Open it and
+  drag spud to Applications.
+- **Windows 10 or later:** `spud-<version>-windows-x64-setup.exe` installs spud for you alone, without admin
+  rights, and adds it to the Start menu. `spud-<version>-windows-x64.zip` holds `spud.exe` to run without
+  installing.
+- **Linux on x86_64** (Ubuntu 22.04, Debian 12, Fedora 36 or later): `sudo apt install ./spud_<version>-1_amd64.deb`
+  or `sudo dnf install ./spud-<version>-1.x86_64.rpm`. On other distributions, unpack
+  `spud-<version>-linux-x86_64.tar.gz`, copy `spud` to `~/.local/bin` and the contents of its `share` folder
+  to `~/.local/share`.
+
+`SHA256SUMS` lists each file's checksum.
+
+spud isn't signed yet, so macOS and Windows warn before it first starts:
+
+- **macOS** says it can't check spud for malicious software. Open spud once, then go to System Settings →
+  Privacy & Security, click Open Anyway and confirm with your password. Or, in a terminal:
+  `xattr -dr com.apple.quarantine /Applications/spud.app`. Each new version needs this again.
+- **Windows** shows "Windows protected your PC". Click More info, then Run anyway.
 
 ## Build
 
