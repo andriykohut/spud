@@ -43,13 +43,15 @@ jobs:
           sudo mount --bind /srv/spud-notrash /srv/spud-notrash
 
       # The runner's TEMP is an 8.3 short path (C:\Users\RUNNER~1\...), while the Recycle Bin records
-      # long ones, so the tests that look for their files in the bin wouldn't find them.
+      # long ones, so the tests that look for their files in the bin wouldn't find them. The folder stays
+      # on C:: on the runner's D: Windows at times showed dialogs in the Recycle Bin tests, and copies
+      # finished before a test could pause one.
       - name: Use a temp folder with a long path
         if: runner.os == 'Windows'
         run: |
-          Write-Output "TEMP was $env:TEMP"
-          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force C:\spud-temp | Out-Null
+          "TMP=C:\spud-temp" >> $env:GITHUB_ENV
+          "TEMP=C:\spud-temp" >> $env:GITHUB_ENV
 
       - name: Format
         if: runner.os == 'Linux'
