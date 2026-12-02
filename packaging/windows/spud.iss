@@ -1,0 +1,41 @@
+; The Inno Setup script for spud's Windows installer, which installs for the current user only, with
+; no admin prompt. packaging/windows/package.ps1 compiles it with AppVersion (such as 0.1.0) and
+; StageDir (the folder holding spud.exe and the licence files) defined. It keeps to syntax that
+; Inno Setup 6.7 and 7 both accept, as the release workflow uses the copy on GitHub's runner image.
+
+#ifndef AppVersion
+  #error AppVersion must be defined, as /DAppVersion=0.1.0
+#endif
+#ifndef StageDir
+  #error StageDir must be defined: the folder holding spud.exe and the licence files
+#endif
+
+[Setup]
+; Windows knows the installed app by this ID, so an install of a newer version upgrades it in place.
+; It must never change.
+AppId={{D72B0E97-02EC-4F98-9BA0-D158F55B2F47}
+AppName=spud
+AppVersion={#AppVersion}
+AppPublisher=Andrii Kohut
+AppPublisherURL=https://github.com/andriykohut/spud
+PrivilegesRequired=lowest
+; With PrivilegesRequired=lowest, {autopf} is %LOCALAPPDATA%\Programs.
+DefaultDirName={autopf}\spud
+DisableProgramGroupPage=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+OutputBaseFilename=spud-{#AppVersion}-windows-x64-setup
+SetupIconFile=..\..\crates\app\icons\app-icon.ico
+UninstallDisplayIcon={app}\spud.exe
+WizardStyle=modern
+
+[Files]
+Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+; Started from the Start menu, spud opens in the user's own folder when it remembers nothing.
+Name: "{autoprograms}\spud"; Filename: "{app}\spud.exe"; WorkingDir: "{%USERPROFILE}"
+
+[Run]
+Filename: "{app}\spud.exe"; Description: "Launch spud"; Flags: nowait postinstall skipifsilent
