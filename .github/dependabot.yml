@@ -1,0 +1,12 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Every update in one pull request: some crates only build when bumped
+    # together, such as windows and windows-core.
+    groups:
+      cargo:
+        patterns:
+          - "*"
