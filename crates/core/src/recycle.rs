@@ -40,9 +40,12 @@ pub fn trashed() -> Vec<(PathBuf, PathBuf)> {
 #[cfg(windows)]
 mod os {
     use std::{
-        cell::{Cell, RefCell},
         os::windows::ffi::OsStrExt,
         path::{Path, PathBuf},
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     use windows::{
@@ -173,10 +176,10 @@ mod os {
         let performed = unsafe { op.PerformOperations() };
         let aborted = unsafe { op.GetAnyOperationsAborted() };
         let _ = unsafe { op.Unadvise(cookie) };
-        if sink.refused.get() {
+        if sink.refused.load(Ordering::Relaxed) {
             return Err(NotBinned::CantGo);
         }
-        if let Some(reason) = sink.failure.take() {
+        if let Some(reason) = sink.failure.lock().unwrap().take() {
             return Err(NotBinned::Failed(reason));
         }
         performed.map_err(failed)?;
@@ -191,8 +194,9 @@ mod os {
     #[implement(IFileOperationProgressSink)]
     #[derive(Default)]
     struct Sink {
-        refused: Cell<bool>,
-        failure: RefCell<Option<String>>,
+        // Atomic and locked because `#[implement]` needs the object to be Send + Sync.
+        refused: AtomicBool,
+        failure: Mutex<Option<String>>,
     }
 
     #[allow(non_snake_case)] // the method names are COM's
@@ -200,7 +204,7 @@ mod os {
         fn PreDeleteItem(&self, flags: u32, _: Ref<'_, IShellItem>) -> Result<()> {
             // Windows clears this flag for an item it's about to delete for good.
             if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
-                self.refused.set(true);
+                self.refused.store(true, Ordering::Relaxed);
                 // An error here also cancels the items after this one.
                 return Err(E_ABORT.into());
             }
@@ -220,7 +224,7 @@ mod os {
                 } else {
                     message
                 };
-                self.failure.borrow_mut().get_or_insert(reason);
+                self.failure.lock().unwrap().get_or_insert(reason);
             }
             Ok(())
         }

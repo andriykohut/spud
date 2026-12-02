@@ -22,9 +22,9 @@ image = { version = "0.25.10", default-features = false, features = ["png", "ico
 futures = "0.3.34"
 notify = "9.0.0"
 windows-sys = "0.61.2"
-# The `windows` 0.62 line pairs with windows-core 0.62; its #[implement] macro names windows_core.
-windows = "0.62.2"
-windows-core = "0.100.0"
+# `windows` and windows-core must stay on one version: the #[implement] macro in `windows` names windows_core.
+windows = "0.101.0"
+windows-core = "0.101.0"
 # Builds the Windows exe's icon into it; GPUI's own build script uses it for its manifest.
 embed-resource = "3.0.12"
 rustix = "1.1.6"
