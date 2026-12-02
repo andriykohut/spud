@@ -7,12 +7,26 @@ size. `app-icon-macos.svg` places the full drawing on Apple's icon grid, an 824p
 soft shadow, so it sits at the same size as other Dock icons. `app-icon.rc` is the resource script `build.rs`
 compiles to put the `.ico` into the Windows exe.
 
+`spud.icon` is the icon macOS 26 and later show, an Icon Composer document: the full drawing's tiles as flat
+layers, to which the system adds the glass, highlights and shadows of each icon style. Edit it in Icon
+Composer (a free download from Apple). `packaging/macos/package.sh` compiles it into the app's `Assets.car`
+with Xcode's `actool`, which also puts flat pictures of it there for macOS 11 to 15. To see a style without
+packaging,
+render it with Icon Composer's `ictool`, `T` being any temporary folder:
+
+```sh
+"/Applications/Icon Composer.app/Contents/Executables/ictool" spud.icon --export-image \
+  --output-file "$T/spud.png" --platform macOS --rendition Default --width 512 --height 512 --scale 1
+```
+
+`--rendition` takes `Default`, `Dark`, `TintedLight`, `TintedDark`, `ClearLight` or `ClearDark`.
+
 | File | Made from | Used for |
 | --- | --- | --- |
 | `app-icon.ico` | small drawing at 16, 20, 24, 32 and 40px; full drawing at 48, 64, 96 and 256px | the Windows exe, embedded by `build.rs` |
-| `app-icon-macos.png` | `app-icon-macos.svg` at 512px | the macOS Dock |
+| `app-icon-macos.png` | `app-icon-macos.svg` at 512px | the macOS Dock when spud runs outside an app bundle, as from `cargo run` |
 | `app-icon-x11.png` | small drawing at 128px | the window icon on X11 |
-| `app-icon.icns` | `app-icon-macos.svg` at 16 to 1024px | the Mac app bundle |
+| `app-icon.icns` | `app-icon-macos.svg` at 16 to 1024px | the Mac app bundle, for whatever reads only its `CFBundleIconFile` |
 | `hicolor/*/apps/io.github.andriykohut.spud.png` | small drawing at 16, 24 and 32px; full drawing at 48, 64, 128 and 256px | the Linux icon theme, which the packages install; its scalable icon is `app-icon.svg` itself |
 
 To remake them, run from this folder, with `T` set to any temporary folder. This needs librsvg's

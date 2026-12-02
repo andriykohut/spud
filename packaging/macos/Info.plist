@@ -10,6 +10,8 @@
 	<string>spud</string>
 	<key>CFBundleIconFile</key>
 	<string>spud</string>
+	<key>CFBundleIconName</key>
+	<string>spud</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.andriykohut.spud</string>
 	<key>CFBundleInfoDictionaryVersion</key>

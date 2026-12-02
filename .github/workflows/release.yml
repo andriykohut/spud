@@ -80,6 +80,15 @@ jobs:
             exit 1
           fi
           codesign --verify --strict --verbose=2 "$mnt/spud.app"
+          test -f "$mnt/spud.app/Contents/Resources/spud.icns"
+          # macOS 26 and later show the Icon Composer icon, stored as an image stack; older versions
+          # show the flat pictures actool makes of it, which it can fail to make with only a warning.
+          if ! assetutil --info "$mnt/spud.app/Contents/Resources/Assets.car" |
+            jq -e 'any(.[]; .AssetType == "IconImageStack" and .Name == "spud")
+              and any(.[]; .AssetType == "Icon Image" and .Name == "spud")' >/dev/null; then
+            echo "::error::Assets.car lacks spud's Icon Composer icon or its flat pictures for older macOS."
+            exit 1
+          fi
           test -L "$mnt/Applications"
           hdiutil detach "$mnt"
       - uses: actions/upload-artifact@v7
