@@ -1,0 +1,126 @@
+<p align="center">
+  <img src="crates/app/icons/app-icon-macos.png" width="112" alt="spud's icon">
+</p>
+
+<h1 align="center">spud</h1>
+
+<p align="center">
+  A dual-pane file manager for people who live on the keyboard.<br>
+  Windows, macOS and Linux.
+</p>
+
+![spud's two panes: a home folder on the left with four files marked, a project folder on the right](docs/screenshot.png)
+
+spud aims for Total Commander's depth of features in a dense, quiet look, with every command on a key
+and every command one search away.
+
+It is early: there are no releases yet, so [build it from source](#build).
+
+## What it does
+
+- **Two panes, with tabs.** Each tab keeps its own back and forward history, and spud reopens with the
+  window, tabs and folders as you left them.
+- **Copy and move in the background.** <kbd>Alt+C</kbd> and <kbd>Alt+M</kbd> copy or move the marked items to
+  the other pane as jobs you can pause, cancel and follow in the jobs drawer (<kbd>Ctrl+J</kbd>). When names
+  clash, a list lets you overwrite, overwrite if newer, keep both or skip, one by one or all at once.
+- **Delete to the Trash** (the Recycle Bin on Windows), or for good with <kbd>Shift+Del</kbd>. When a drive has
+  no Trash, spud asks before deleting anything for good.
+- **Undo** (<kbd>Ctrl+Z</kbd>) the last copy, move, rename, new folder or delete, including taking items back
+  out of the Trash. Anything changed since is left alone.
+- **Rename** in place with <kbd>F2</kbd>. With several items marked, <kbd>F2</kbd> opens their names as text,
+  a line each, to rename them all in one go.
+- **Quick preview** (<kbd>Space</kbd>): text and code with syntax colours, pictures, and Markdown rendered or as
+  source. <kbd>←</kbd> and <kbd>→</kbd> step through the folder.
+- **Find a file** (<kbd>Ctrl+P</kbd>): a fuzzy search, as in fzf, over everything under the current folder, with
+  the best matches showing while it's still looking.
+- **Commands** (<kbd>Ctrl+Shift+P</kbd>): every command, searchable, with its keys.
+- **Getting around:** type a path with completion (<kbd>Ctrl+L</kbd>), keep bookmarks (<kbd>Ctrl+D</kbd> to add,
+  <kbd>Ctrl+B</kbd> to go), or pick a drive (<kbd>Ctrl+Shift+D</kbd>).
+- **Other apps:** copy, cut and paste files to and from Explorer, Finder and Linux file managers, and drag
+  files out to other apps.
+- **Live folders:** a pane updates by itself when files change.
+- **Looks:** 11 colour schemes (Ink, Graphite, Jade, Tokyo Night, Catppuccin Mocha, Rosé Pine, Kanagawa,
+  Gruvbox, Everforest, Nord, and Paper for a light one), any installed font, and your own text size.
+
+## Keys
+
+<kbd>F1</kbd> or <kbd>?</kbd> lists every key, and the command palette shows each command's keys beside it.
+The main ones:
+
+| | Windows, Linux | macOS |
+| --- | --- | --- |
+| Other pane | <kbd>Tab</kbd> | <kbd>Tab</kbd> |
+| Open, parent folder | <kbd>Enter</kbd>, <kbd>Backspace</kbd> | <kbd>Enter</kbd> or <kbd>⌘↓</kbd>, <kbd>Backspace</kbd> or <kbd>⌘↑</kbd> |
+| Mark | <kbd>Insert</kbd>, <kbd>Shift+↑</kbd> / <kbd>Shift+↓</kbd>, <kbd>Ctrl+A</kbd> | <kbd>⇧Space</kbd>, <kbd>⇧↑</kbd> / <kbd>⇧↓</kbd>, <kbd>⌘A</kbd> |
+| Quick preview | <kbd>Space</kbd> | <kbd>Space</kbd> |
+| Copy, move to the other pane | <kbd>Alt+C</kbd>, <kbd>Alt+M</kbd> | <kbd>⌥C</kbd>, <kbd>⌥M</kbd> |
+| Rename | <kbd>F2</kbd> | <kbd>F2</kbd> |
+| New folder | <kbd>Ctrl+Shift+N</kbd> | <kbd>⌘⇧N</kbd> |
+| Delete to the Trash, for good | <kbd>Del</kbd>, <kbd>Shift+Del</kbd> | <kbd>⌘⌫</kbd>, <kbd>⌥⌘⌫</kbd> |
+| Undo | <kbd>Ctrl+Z</kbd> | <kbd>⌘Z</kbd> |
+| Copy, cut, paste files | <kbd>Ctrl+C</kbd>, <kbd>Ctrl+X</kbd>, <kbd>Ctrl+V</kbd> | <kbd>⌘C</kbd>, <kbd>⌘X</kbd>, <kbd>⌘V</kbd> |
+| Commands | <kbd>Ctrl+Shift+P</kbd> | <kbd>⌘⇧P</kbd> |
+| Find a file | <kbd>Ctrl+P</kbd> | <kbd>⌘P</kbd> |
+| Go to a folder | <kbd>Ctrl+L</kbd> | <kbd>⌘L</kbd> or <kbd>⌘⇧G</kbd> |
+| Bookmark this folder, go to a bookmark | <kbd>Ctrl+D</kbd>, <kbd>Ctrl+B</kbd> | <kbd>⌘D</kbd>, <kbd>⌘B</kbd> |
+| Drives | <kbd>Ctrl+Shift+D</kbd> | <kbd>⌘⇧D</kbd> or <kbd>⌘⇧C</kbd> |
+| Back, forward | <kbd>Alt+←</kbd>, <kbd>Alt+→</kbd> | <kbd>⌘[</kbd>, <kbd>⌘]</kbd> |
+| New tab, close tab | <kbd>Ctrl+T</kbd>, <kbd>Ctrl+W</kbd> | <kbd>⌘T</kbd>, <kbd>⌘W</kbd> |
+| Hidden files | <kbd>Ctrl+H</kbd> | <kbd>⌘⇧.</kbd> |
+| Jobs | <kbd>Ctrl+J</kbd> | <kbd>⌘J</kbd> |
+| Settings | <kbd>Ctrl+,</kbd> | <kbd>⌘,</kbd> |
+
+## Settings
+
+<kbd>Ctrl+,</kbd> (<kbd>⌘,</kbd>) opens the settings screen. Behind it is a plain TOML file that holds only what
+differs from the defaults, and spud picks up edits to it while running:
+
+- Linux and macOS: `~/.config/spud/settings.toml` (under `$XDG_CONFIG_HOME` when it's set)
+- Windows: `%APPDATA%\spud\settings.toml`
+
+Every command's keys can be changed there. `Mod` is <kbd>Ctrl</kbd>, or <kbd>⌘</kbd> on a Mac:
+
+```toml
+[look]
+scheme = "tokyo-night"
+text_size = 14
+
+[keys]
+rename = ["F2", "Mod+R"]
+
+[bookmarks]
+home = "~"
+```
+
+## Build
+
+spud is written in Rust on [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), the UI framework
+behind Zed. You need a recent stable Rust and:
+
+- **Windows:** the Visual Studio Build Tools with the C++ workload.
+- **macOS:** the Xcode Command Line Tools.
+- **Linux:** the libraries GPUI needs, the same as [Zed's](https://zed.dev/docs/development/linux).
+
+```sh
+git clone git@github.com:andriykohut/spud.git
+cd spud
+cargo run --release -p spud-fm
+```
+
+`cargo test` runs the tests. The app's tests drive the real UI, offscreen.
+
+The code is in three crates:
+
+- `crates/core`: file operations, search, settings and undo, with no UI.
+- `crates/platform`: what the OS offers that the UI toolkit doesn't, such as the file clipboard and dragging
+  files out on X11.
+- `crates/app`: the app itself.
+
+## Credits
+
+- [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) and
+  [GPUI Kit](https://github.com/longbridge/gpui-kit) for the UI.
+- [JetBrains Mono](https://www.jetbrains.com/lp/mono/), under the SIL Open Font License
+  ([`crates/app/fonts/OFL.txt`](crates/app/fonts/OFL.txt)).
+- [Lucide](https://lucide.dev) for the file icons, under the ISC License
+  ([`crates/app/icons/kinds/LICENSE`](crates/app/icons/kinds/LICENSE)).
