@@ -44,7 +44,7 @@ fn main() {
         .skip(1)
         .map(|d| std::path::absolute(&d).unwrap_or_else(|_| PathBuf::from(d)))
         .collect();
-    let cwd = std::env::current_dir().expect("current directory");
+    let cwd = spud_core::state::launch_folder(std::env::current_dir().expect("current directory"));
     let state_file = spud_core::settings::state_dir().map(|d| d.join("state.toml"));
 
     gpui_kit::application()

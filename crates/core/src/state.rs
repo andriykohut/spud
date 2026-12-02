@@ -174,6 +174,17 @@ pub struct Start {
     pub window: Option<Place>,
 }
 
+/// The folder spud counts as the one it was started in: `cwd`, or the home
+/// folder when `cwd` is the root `/`, which is where macOS starts an app
+/// opened from Finder, the Dock or Launchpad. A terminal started in `/` gets
+/// the home folder too. Returns `cwd` when the home folder is unknown.
+pub fn launch_folder(cwd: PathBuf) -> PathBuf {
+    if cwd == Path::new("/") {
+        return std::env::home_dir().unwrap_or(cwd);
+    }
+    cwd
+}
+
 /// How spud starts from the folders given on the command line, `args`, and
 /// what it `remembered` (`None` when it shouldn't reopen where it was left),
 /// with `tabs` on or off.
@@ -387,6 +398,20 @@ mod tests {
     fn a_state_file_that_cant_be_read_counts_as_none() {
         assert_eq!(State::read("[left\n"), None);
         assert_eq!(State::read("[left]\ndir = 3\n"), None);
+    }
+
+    #[test]
+    fn a_start_at_the_root_opens_the_home_folder() {
+        assert_eq!(
+            launch_folder(PathBuf::from("/")),
+            std::env::home_dir().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_start_anywhere_else_keeps_its_folder() {
+        let dir = std::env::temp_dir();
+        assert_eq!(launch_folder(dir.clone()), dir);
     }
 
     #[test]
