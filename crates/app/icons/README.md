@@ -12,9 +12,11 @@ compiles to put the `.ico` into the Windows exe.
 | `app-icon.ico` | small drawing at 16, 20, 24, 32 and 40px; full drawing at 48, 64, 96 and 256px | the Windows exe, embedded by `build.rs` |
 | `app-icon-macos.png` | `app-icon-macos.svg` at 512px | the macOS Dock |
 | `app-icon-x11.png` | small drawing at 128px | the window icon on X11 |
+| `app-icon.icns` | `app-icon-macos.svg` at 16 to 1024px | the Mac app bundle |
+| `hicolor/*/apps/io.github.andriykohut.spud.png` | small drawing at 16, 24 and 32px; full drawing at 48, 64, 128 and 256px | the Linux icon theme, which the packages install; its scalable icon is `app-icon.svg` itself |
 
 To remake them, run from this folder, with `T` set to any temporary folder. This needs librsvg's
-`rsvg-convert` and ImageMagick 7.
+`rsvg-convert`, ImageMagick 7, and macOS for `iconutil`.
 
 ```sh
 rsvg-convert -w 128 app-icon-small.svg -o app-icon-x11.png
@@ -22,6 +24,14 @@ rsvg-convert -w 512 app-icon-macos.svg -o app-icon-macos.png
 for s in 16 20 24 32 40; do rsvg-convert -w $s app-icon-small.svg -o "$T/s$s.png"; done
 for s in 48 64 96 256; do rsvg-convert -w $s app-icon.svg -o "$T/f$s.png"; done
 magick "$T"/s{16,20,24,32,40}.png "$T"/f{48,64,96,256}.png app-icon.ico
+mkdir "$T/spud.iconset"
+for s in 16 32 128 256 512; do
+  rsvg-convert -w $s app-icon-macos.svg -o "$T/spud.iconset/icon_${s}x$s.png"
+  rsvg-convert -w $((s * 2)) app-icon-macos.svg -o "$T/spud.iconset/icon_${s}x$s@2x.png"
+done
+iconutil -c icns "$T/spud.iconset" -o app-icon.icns
+for s in 16 24 32; do rsvg-convert -w $s app-icon-small.svg -o hicolor/${s}x$s/apps/io.github.andriykohut.spud.png; done
+for s in 48 64 128 256; do rsvg-convert -w $s app-icon.svg -o hicolor/${s}x$s/apps/io.github.andriykohut.spud.png; done
 ```
 
 # Kind icons
