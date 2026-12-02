@@ -14,11 +14,9 @@ case "$package" in
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -qq --install-recommends "$package"
-    apt-get install -y -qq xvfb xauth fonts-dejavu-core desktop-file-utils
     ;;
   *.rpm)
     dnf install -y -q --setopt=install_weak_deps=True "$package"
-    dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth dejavu-sans-fonts desktop-file-utils
     ;;
   *)
     echo "not a .deb or .rpm: $package" >&2
@@ -26,11 +24,17 @@ case "$package" in
     ;;
 esac
 
+# Before anything else is installed, which could bring a library the package forgot.
 missing=$(ldd /usr/bin/spud | grep "not found" || true)
 if [ -n "$missing" ]; then
   echo "$missing" >&2
   exit 1
 fi
+
+case "$package" in
+  *.deb) apt-get install -y -qq xvfb xauth fonts-dejavu-core desktop-file-utils ;;
+  *.rpm) dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth dejavu-sans-fonts desktop-file-utils ;;
+esac
 desktop-file-validate /usr/share/applications/io.github.andriykohut.spud.desktop
 
 mkdir -p "/tmp/a b"
