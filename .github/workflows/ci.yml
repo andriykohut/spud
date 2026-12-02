@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install GPUI's libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libvulkan1 xvfb
+      # The tests of deleting where there is no Trash need a mount that has none.
+      - name: Make a mount without a Trash
+        if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p /srv/spud-notrash/scratch
+          sudo chown "$USER": /srv/spud-notrash/scratch
+          sudo mount --bind /srv/spud-notrash /srv/spud-notrash
+
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        if: runner.os != 'Linux'
+        run: cargo test --workspace
+      # The X11 drag-out tests need an X server.
+      - name: Test
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum cargo test --workspace
