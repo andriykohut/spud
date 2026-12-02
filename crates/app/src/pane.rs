@@ -6828,6 +6828,19 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_tall_picture_fits_the_viewer(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "view-tall-picture");
+        image::RgbImage::new(60, 1000)
+            .save(ui.dir.join("a.png"))
+            .unwrap();
+        ui.pane.update(ui.cx, Pane::reload);
+        ui.wait().press("down space").wait();
+        let area = ui.bounds_of("viewer-picture").unwrap();
+        let picture = ui.bounds_of("viewer-image").unwrap();
+        assert!(picture.bottom() <= area.bottom(), "{picture:?} in {area:?}");
+    }
+
+    #[gpui_kit::test]
     fn a_long_text_file_shows_its_first_lines(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "view-long");
         fs::write(ui.dir.join("a.txt"), "x\n".repeat(60_000)).unwrap();

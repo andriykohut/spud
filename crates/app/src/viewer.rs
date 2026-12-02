@@ -388,14 +388,22 @@ impl Render for Viewer {
                 .child(TextView::new(view).scrollable(true).selectable(true))
                 .test_support()
                 .into_any_element(),
+            // A flex box: in a block one the picture's full height doesn't resolve, so
+            // its aspect ratio sets the height from the width and a tall picture is
+            // centred below the window's bottom edge.
             Shown::Picture => div()
                 .id("viewer-picture")
+                .flex()
                 .size_full()
                 .p_4()
                 .child(
                     img(self.path().to_path_buf())
+                        // GPUI keeps an animated picture's frame in element state, which
+                        // only an element with an id has: without one a GIF stays still.
+                        .id("viewer-image")
                         .size_full()
-                        .object_fit(ObjectFit::ScaleDown),
+                        .object_fit(ObjectFit::ScaleDown)
+                        .test_support(),
                 )
                 .test_support()
                 .into_any_element(),
