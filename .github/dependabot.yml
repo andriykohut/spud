@@ -10,3 +10,22 @@ updates:
       cargo:
         patterns:
           - "*"
+  # The packaging tools the release workflow installs, each pinned in a manifest of its own
+  # (packaging/tools/version.sh says why).
+  - package-ecosystem: "cargo"
+    directories:
+      - "/packaging/tools/*"
+    schedule:
+      interval: "weekly"
+    groups:
+      packaging-tools:
+        patterns:
+          - "*"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions:
+        patterns:
+          - "*"

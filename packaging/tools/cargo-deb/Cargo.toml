@@ -1,0 +1,13 @@
+# Never built. It holds the version of cargo-deb that the release workflow installs, so that
+# Dependabot proposes its updates (see packaging/tools/version.sh).
+[package]
+name = "cargo-deb-version"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Keeps cargo from taking this folder for a member of the root workspace.
+[workspace]
+
+[dependencies]
+cargo-deb = "=3.8.0"

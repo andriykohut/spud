@@ -1,0 +1,26 @@
+# cargo-about's settings for THIRD-PARTY-LICENSES.txt, which every package carries. cargo-about has
+# no per-target switch, so one file covers the crates built into spud on any of these targets.
+# spud's own crates are unpublished, and `private` leaves them out.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+# Only licences that GPL-3.0 code may include. A crate under any other licence fails the build.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "BSL-1.0",
+    "CC0-1.0",
+]

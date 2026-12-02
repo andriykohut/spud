@@ -1,0 +1,17 @@
+spud is free software under the GNU General Public License, version 3 or later: see LICENSE.
+
+It is built with the Rust crates below, each listed under its licence. Its font, JetBrains Mono,
+and its file icons, from Lucide, keep their own licences in LICENSE-JetBrains-Mono.txt and
+LICENSE-Lucide.txt.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
