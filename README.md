@@ -124,3 +124,9 @@ The code is in three crates:
   ([`crates/app/fonts/OFL.txt`](crates/app/fonts/OFL.txt)).
 - [Lucide](https://lucide.dev) for the file icons, under the ISC License
   ([`crates/app/icons/kinds/LICENSE`](crates/app/icons/kinds/LICENSE)).
+
+## Licence
+
+spud is free software: you can share and change it under the terms of the GNU General Public License,
+version 3 or (at your option) any later version. See [`LICENSE`](LICENSE). The font and icons above keep their
+own licences.
