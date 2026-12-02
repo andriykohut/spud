@@ -31,7 +31,10 @@ pub fn list() -> Vec<Volume> {
         .into_iter()
         .map(|mount| {
             let device = block_device(&mount.source);
-            let sys = device.as_deref().and_then(sys_path);
+            let sys = device
+                .as_deref()
+                .and_then(sys_path)
+                .or_else(|| sys_path_of(mount.device));
             let removable = sys.as_deref().is_some_and(removable);
             let disk = sys.as_deref().and_then(disk);
             let sys = sys.map(|s| s.to_string_lossy().into_owned());
@@ -238,6 +241,13 @@ fn block_device(source: &str) -> Option<PathBuf> {
 /// Where the block device at `device` is under `/sys`.
 fn sys_path(device: &Path) -> Option<PathBuf> {
     fs::canonicalize(Path::new("/sys/class/block").join(device.file_name()?)).ok()
+}
+
+/// Where the block device numbered `major:minor` is under `/sys`. It finds the
+/// device of a mount whose source names no device node, such as `/dev/root`
+/// on a system booted without an initramfs.
+fn sys_path_of((major, minor): (u32, u32)) -> Option<PathBuf> {
+    fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()
 }
 
 /// The disk the block device at `sys` is on, such as `sdb` for a partition.
