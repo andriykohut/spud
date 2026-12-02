@@ -4,6 +4,7 @@
 //! because it's spud's to write and nobody's to edit. A state file that
 //! can't be read counts as none: spud starts fresh.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
@@ -183,6 +184,18 @@ pub fn launch_folder(cwd: PathBuf) -> PathBuf {
         return std::env::home_dir().unwrap_or(cwd);
     }
     cwd
+}
+
+/// The arguments that name folders, from `args` without the program's name:
+/// all of them, but on macOS the `-psn_…` process serial number that Launch
+/// Services can add when it starts an app, as on the first launch of a
+/// downloaded app the user has let open.
+pub fn folder_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    args.into_iter()
+        .filter(|arg| {
+            !(cfg!(target_os = "macos") && arg.to_str().is_some_and(|a| a.starts_with("-psn_")))
+        })
+        .collect()
 }
 
 /// How spud starts from the folders given on the command line, `args`, and
@@ -398,6 +411,19 @@ mod tests {
     fn a_state_file_that_cant_be_read_counts_as_none() {
         assert_eq!(State::read("[left\n"), None);
         assert_eq!(State::read("[left]\ndir = 3\n"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_services_process_numbers_are_not_folders() {
+        let args = ["-psn_0_1234567", "/Users/a b"].map(OsString::from);
+        assert_eq!(folder_args(args), [OsString::from("/Users/a b")]);
+    }
+
+    #[test]
+    fn every_other_argument_names_a_folder() {
+        let args = ["-psn", "", "/tmp"].map(OsString::from);
+        assert_eq!(folder_args(args.clone()), args);
     }
 
     #[test]

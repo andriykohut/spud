@@ -46,8 +46,8 @@ const APP_ID: &str = "io.github.andriykohut.spud";
 fn main() {
     // Usage: spud [left-dir] [right-dir]; without them, spud reopens where it was left, or
     // in the current directory.
-    let args: Vec<PathBuf> = std::env::args_os()
-        .skip(1)
+    let args: Vec<PathBuf> = spud_core::state::folder_args(std::env::args_os().skip(1))
+        .into_iter()
         .map(|d| std::path::absolute(&d).unwrap_or_else(|_| PathBuf::from(d)))
         .collect();
     let cwd = spud_core::state::launch_folder(std::env::current_dir().expect("current directory"));
