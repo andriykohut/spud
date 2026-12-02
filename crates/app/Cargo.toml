@@ -12,6 +12,59 @@ repository = "https://github.com/andriykohut/spud"
 name = "spud"
 path = "src/main.rs"
 
+# The Linux packages, built by packaging/linux/package.sh. It writes the generated licence notices to
+# target/THIRD-PARTY-LICENSES.txt first. Vulkan's loader is listed by hand: GPUI opens it at run time,
+# so the tools can't find it among the linked libraries.
+[package.metadata.deb]
+name = "spud"
+maintainer = "Andrii Kohut <kogut.andriy@gmail.com>"
+copyright = "Andrii Kohut"
+license-file = ["../../LICENSE", "0"]
+extended-description = "spud aims for Total Commander's depth of features in a dense, quiet look, with every command on a key and every command one search away."
+section = "utils"
+depends = "$auto, libvulkan1"
+recommends = "mesa-vulkan-drivers"
+assets = [
+    ["target/release/spud", "usr/bin/", "755"],
+    ["../../packaging/linux/io.github.andriykohut.spud.desktop", "usr/share/applications/", "644"],
+    ["icons/app-icon.svg", "usr/share/icons/hicolor/scalable/apps/io.github.andriykohut.spud.svg", "644"],
+    ["icons/hicolor/16x16/apps/io.github.andriykohut.spud.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["icons/hicolor/24x24/apps/io.github.andriykohut.spud.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+    ["icons/hicolor/32x32/apps/io.github.andriykohut.spud.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["icons/hicolor/48x48/apps/io.github.andriykohut.spud.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["icons/hicolor/64x64/apps/io.github.andriykohut.spud.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["icons/hicolor/128x128/apps/io.github.andriykohut.spud.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["icons/hicolor/256x256/apps/io.github.andriykohut.spud.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["../../target/THIRD-PARTY-LICENSES.txt", "usr/share/doc/spud/", "644"],
+    ["fonts/OFL.txt", "usr/share/doc/spud/LICENSE-JetBrains-Mono.txt", "644"],
+    ["icons/kinds/LICENSE", "usr/share/doc/spud/LICENSE-Lucide.txt", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "spud"
+license = "GPL-3.0-or-later"
+# The rpm header has no maintainer field this tool fills, so the maintainer goes in Vendor.
+vendor = "Andrii Kohut <kogut.andriy@gmail.com>"
+assets = [
+    { source = "target/release/spud", dest = "/usr/bin/spud", mode = "755" },
+    { source = "../../packaging/linux/io.github.andriykohut.spud.desktop", dest = "/usr/share/applications/io.github.andriykohut.spud.desktop", mode = "644" },
+    { source = "icons/app-icon.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.github.andriykohut.spud.svg", mode = "644" },
+    { source = "icons/hicolor/16x16/apps/io.github.andriykohut.spud.png", dest = "/usr/share/icons/hicolor/16x16/apps/io.github.andriykohut.spud.png", mode = "644" },
+    { source = "icons/hicolor/24x24/apps/io.github.andriykohut.spud.png", dest = "/usr/share/icons/hicolor/24x24/apps/io.github.andriykohut.spud.png", mode = "644" },
+    { source = "icons/hicolor/32x32/apps/io.github.andriykohut.spud.png", dest = "/usr/share/icons/hicolor/32x32/apps/io.github.andriykohut.spud.png", mode = "644" },
+    { source = "icons/hicolor/48x48/apps/io.github.andriykohut.spud.png", dest = "/usr/share/icons/hicolor/48x48/apps/io.github.andriykohut.spud.png", mode = "644" },
+    { source = "icons/hicolor/64x64/apps/io.github.andriykohut.spud.png", dest = "/usr/share/icons/hicolor/64x64/apps/io.github.andriykohut.spud.png", mode = "644" },
+    { source = "icons/hicolor/128x128/apps/io.github.andriykohut.spud.png", dest = "/usr/share/icons/hicolor/128x128/apps/io.github.andriykohut.spud.png", mode = "644" },
+    { source = "icons/hicolor/256x256/apps/io.github.andriykohut.spud.png", dest = "/usr/share/icons/hicolor/256x256/apps/io.github.andriykohut.spud.png", mode = "644" },
+    { source = "../../LICENSE", dest = "/usr/share/doc/spud/LICENSE", mode = "644", doc = true },
+    { source = "../../target/THIRD-PARTY-LICENSES.txt", dest = "/usr/share/doc/spud/THIRD-PARTY-LICENSES.txt", mode = "644", doc = true },
+    { source = "fonts/OFL.txt", dest = "/usr/share/doc/spud/LICENSE-JetBrains-Mono.txt", mode = "644", doc = true },
+    { source = "icons/kinds/LICENSE", dest = "/usr/share/doc/spud/LICENSE-Lucide.txt", mode = "644", doc = true },
+]
+# A capability rather than a package name, which differs between Fedora and openSUSE.
+requires = { "libvulkan.so.1()(64bit)" = "*" }
+recommends = { "mesa-vulkan-drivers" = "*" }
+
 [dependencies]
 spud-core.workspace = true
 spud-platform.workspace = true
