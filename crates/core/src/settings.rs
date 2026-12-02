@@ -737,9 +737,9 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 
 /// The first line of a settings file spud creates.
 pub const HEADER: &str = if cfg!(target_os = "macos") {
-    "# spud.fm settings: only what differs from the defaults. Cmd+, shows them all.\n"
+    "# spud settings: only what differs from the defaults. Cmd+, shows them all.\n"
 } else {
-    "# spud.fm settings: only what differs from the defaults. Ctrl+, shows them all.\n"
+    "# spud settings: only what differs from the defaults. Ctrl+, shows them all.\n"
 };
 
 /// The settings file's `text` with `setting` set to `value`, changing only

@@ -1058,7 +1058,7 @@ impl Render for Workspace {
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(tones.faint))
-                                .child("SPUD.FM"),
+                                .child("SPUD"),
                         )
                         // Its close button (drawn on Linux only) would remove the
                         // window outright; this asks first while jobs run, as the

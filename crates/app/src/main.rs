@@ -74,7 +74,7 @@ fn main() {
             let placed = start.window.as_ref().map(|place| placed(place, cx));
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some("spud.fm".into()),
+                    title: Some("spud".into()),
                     // Centres the Mac's traffic lights in the 28px bar the workspace draws.
                     traffic_light_position: Some(point(px(9.), px(6.))),
                     ..TitleBar::title_bar_options()
