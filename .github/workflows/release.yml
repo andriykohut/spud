@@ -1,0 +1,208 @@
+name: Release
+
+# A pushed tag v<version> builds every package and drafts a GitHub Release with them, for the owner
+# to edit and publish. Started by hand, it only builds the packages, kept as the run's artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Read the version
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "spud-fm") | .version')
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME doesn't match the workspace version, $version."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Read the cargo-about version
+        id: tools
+        run: echo "cargo-about=$(packaging/tools/version.sh cargo-about)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@${{ steps.tools.outputs.cargo-about }}
+      # cargo-about reads each crate's licence files from cargo's download folder.
+      - name: Write the licence notices
+        run: |
+          cargo fetch --locked
+          cargo about generate --locked -c packaging/about.toml packaging/about.hbs -o THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notices
+          path: THIRD-PARTY-LICENSES.txt
+
+  macos:
+    needs: prepare
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+      - name: Package
+        run: packaging/macos/package.sh "$VERSION" THIRD-PARTY-LICENSES.txt dist
+      - name: Check the disk image
+        run: |
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist/spud-$VERSION-macos-universal.dmg"
+          archs=$(lipo -archs "$mnt/spud.app/Contents/MacOS/spud")
+          if [ "$archs" != "x86_64 arm64" ]; then
+            echo "::error::The app is built for $archs, not both Intel and Apple Silicon."
+            exit 1
+          fi
+          codesign --verify --strict --verbose=2 "$mnt/spud.app"
+          test -L "$mnt/Applications"
+          hdiutil detach "$mnt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-macos
+          path: dist/*
+
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      # Also set by package.ps1; here too, so the build cache is keyed on it.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+      - name: Package
+        shell: pwsh
+        run: packaging/windows/package.ps1 -Version $env:VERSION -Notices THIRD-PARTY-LICENSES.txt -OutDir dist
+      - name: Check the exe, then install and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          $needs = & $dumpbin /dependents target\release\spud.exe
+          if ($needs -match 'vcruntime|msvcp') { $needs; throw 'spud.exe needs the Visual C++ runtime' }
+
+          $app = "$env:LOCALAPPDATA\Programs\spud"
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\spud.lnk"
+          Start-Process "dist\spud-$env:VERSION-windows-x64-setup.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          if (-not (Test-Path "$app\spud.exe")) { throw "spud.exe isn't in $app" }
+          if (-not (Test-Path "$app\THIRD-PARTY-LICENSES.txt")) { throw "the licence notices aren't in $app" }
+          $start = (New-Object -ComObject WScript.Shell).CreateShortcut($link).WorkingDirectory
+          if ($start -ne $env:USERPROFILE) { throw "the Start menu entry starts in '$start'" }
+
+          # The uninstaller hands over to a copy of itself and exits at once, so wait for its work.
+          Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          for ($i = 0; $i -lt 60 -and ((Test-Path "$app\spud.exe") -or (Test-Path $link)); $i++) { Start-Sleep 1 }
+          if ((Test-Path "$app\spud.exe") -or (Test-Path $link)) { throw 'the uninstaller left spud behind' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-windows
+          path: dist/*
+
+  linux:
+    needs: prepare
+    # The oldest Ubuntu GitHub offers, so the binary needs no newer glibc than Ubuntu 22.04's.
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GPUI's libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libvulkan1
+      - name: Read the packaging tools' versions
+        id: tools
+        run: |
+          echo "cargo-deb=$(packaging/tools/version.sh cargo-deb)" >> "$GITHUB_OUTPUT"
+          echo "cargo-generate-rpm=$(packaging/tools/version.sh cargo-generate-rpm)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb@${{ steps.tools.outputs.cargo-deb }},cargo-generate-rpm@${{ steps.tools.outputs.cargo-generate-rpm }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+      - name: Package
+        run: packaging/linux/package.sh "$VERSION" THIRD-PARTY-LICENSES.txt dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-linux
+          path: dist/*
+
+  linux-check:
+    needs: linux
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:22.04
+            package: deb
+          - image: debian:12
+            package: deb
+          - image: fedora:latest
+            package: rpm
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages-linux
+          path: dist
+      - name: Install and start spud
+        run: bash packaging/linux/check.sh dist/*.${{ matrix.package }}
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [prepare, macos, windows, linux, linux-check]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist
+      - name: Write the checksums
+        working-directory: dist
+        run: sha256sum spud* > SHA256SUMS
+      # A re-run for the same tag replaces the files in the draft it made before.
+      - name: Draft the release
+        run: |
+          draft=$(gh release list --json tagName,isDraft --jq ".[] | select(.isDraft and .tagName == \"$TAG\") | .tagName")
+          if [ -n "$draft" ]; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --draft --verify-tag --generate-notes --title "spud $VERSION"
+          fi
