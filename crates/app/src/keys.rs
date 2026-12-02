@@ -352,6 +352,16 @@ fn works_in(predicate: Option<&KeyBindingContextPredicate>, stack: &[KeyContext]
 /// Keys that can't be changed: where they work, what they do there, and the keys.
 pub type FixedKeys = (&'static str, &'static str, Fixed);
 
+/// The keys that add a cursor above and below in a text field, as GPUI Kit
+/// binds them on this OS.
+pub(crate) const ADD_CURSOR: [&str; 2] = if cfg!(target_os = "macos") {
+    ["cmd-alt-up", "cmd-alt-down"]
+} else if cfg!(windows) {
+    ["ctrl-alt-up", "ctrl-alt-down"]
+} else {
+    ["shift-alt-up", "shift-alt-down"]
+};
+
 /// Keys the Keys page lists that can't be changed, by place.
 pub const FIXED: &[FixedKeys] = &[
     (
@@ -430,11 +440,7 @@ pub const FIXED: &[FixedKeys] = &[
     (
         "Rename list",
         "Add a cursor above or below",
-        Fixed::Keys(if cfg!(target_os = "macos") {
-            &["cmd-alt-up", "cmd-alt-down"]
-        } else {
-            &["ctrl-alt-up", "ctrl-alt-down"]
-        }),
+        Fixed::Keys(&ADD_CURSOR),
     ),
     (
         "Rename list",

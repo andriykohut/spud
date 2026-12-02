@@ -5536,9 +5536,12 @@ mod tests {
     #[gpui_kit::test]
     fn several_cursors_edit_several_names(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "list-cursors");
-        ui.press("down insert insert f2 secondary-alt-down")
-            .type_text("x")
-            .press("enter");
+        ui.press(&format!(
+            "down insert insert f2 {}",
+            crate::keys::ADD_CURSOR[1]
+        ))
+        .type_text("x")
+        .press("enter");
         assert!(ui.exists("xa.txt") && ui.exists("xb.txt"));
     }
 
@@ -5693,7 +5696,10 @@ mod tests {
     #[gpui_kit::test]
     fn escape_goes_back_to_one_cursor_before_leaving_the_list(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "list-esc-cursors");
-        ui.press("down insert insert f2 secondary-alt-down escape");
+        ui.press(&format!(
+            "down insert insert f2 {} escape",
+            crate::keys::ADD_CURSOR[1]
+        ));
         assert!(ui.shows("rename-list"));
         ui.press("escape");
         assert!(!ui.shows("rename-list"));
