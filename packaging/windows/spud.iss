@@ -33,9 +33,11 @@ WizardStyle=modern
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion
 
+; Both start spud in the user's own folder, which it opens when it remembers nothing. Without
+; WorkingDir it would start in its install folder, and with "Reopen where I left off" on, keep
+; going back there.
 [Icons]
-; Started from the Start menu, spud opens in the user's own folder when it remembers nothing.
 Name: "{autoprograms}\spud"; Filename: "{app}\spud.exe"; WorkingDir: "{%USERPROFILE}"
 
 [Run]
-Filename: "{app}\spud.exe"; Description: "Launch spud"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\spud.exe"; Description: "Launch spud"; WorkingDir: "{%USERPROFILE}"; Flags: nowait postinstall skipifsilent
