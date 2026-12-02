@@ -42,6 +42,15 @@ jobs:
           sudo chown "$USER": /srv/spud-notrash/scratch
           sudo mount --bind /srv/spud-notrash /srv/spud-notrash
 
+      # The runner's TEMP is an 8.3 short path (C:\Users\RUNNER~1\...), while the Recycle Bin records
+      # long ones, so the tests that look for their files in the bin wouldn't find them.
+      - name: Use a temp folder with a long path
+        if: runner.os == 'Windows'
+        run: |
+          Write-Output "TEMP was $env:TEMP"
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
@@ -49,8 +58,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         if: runner.os != 'Linux'
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       # The X11 drag-out tests need an X server.
       - name: Test
         if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum cargo test --workspace
+        run: xvfb-run --auto-servernum cargo test --workspace --no-fail-fast
