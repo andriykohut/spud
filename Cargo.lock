@@ -7188,7 +7188,7 @@ dependencies = [
 
 [[package]]
 name = "spud-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs 7.0.0",
  "ignore",
@@ -7209,7 +7209,7 @@ dependencies = [
 
 [[package]]
 name = "spud-fm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "futures",
@@ -7225,7 +7225,7 @@ dependencies = [
 
 [[package]]
 name = "spud-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -7239,7 +7239,7 @@ dependencies = [
 
 [[package]]
 name = "spud-syntax-licences"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "two-face 0.5.3+bat-0.27.0",
 ]
