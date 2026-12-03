@@ -1,3 +1,7 @@
+// A release exe is a Windows GUI program: as a console one, Windows opens a terminal beside it and
+// closing that terminal ends spud. Debug builds stay console programs, so `cargo run` shows panics.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 /// A key binding's keystroke with the platform's main modifier: `secondary!("z")` is
 /// Cmd+Z on a Mac and Ctrl+Z elsewhere, as Mac shortcuts use Cmd where PC ones use Ctrl.
 macro_rules! secondary {

@@ -123,6 +123,9 @@ jobs:
           "spud.exe loads: $($needs -join ', ')"
           if (-not $needs) { throw "dumpbin listed no DLLs for spud.exe" }
           if ($needs -match 'vcruntime|msvcp') { throw 'spud.exe needs the Visual C++ runtime' }
+          if (-not (& $dumpbin /headers target\release\spud.exe | Select-String 'subsystem \(Windows GUI\)')) {
+            throw 'spud.exe is a console program: Windows would open a terminal beside it'
+          }
 
           $app = "$env:LOCALAPPDATA\Programs\spud"
           $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\spud.lnk"
