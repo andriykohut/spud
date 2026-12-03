@@ -115,7 +115,7 @@ pub(crate) const FIELD: &str = "NameField";
 /// The copy or move bar, around its text field.
 const TRANSFER_BAR: &str = "TransferBar";
 /// The path bar while a path is being typed in it.
-const PATH_BAR: &str = "PathBar";
+pub(crate) const PATH_BAR: &str = "PathBar";
 /// How many of the folders a typed path could be heading for are listed under it.
 const SUGGESTIONS: usize = 8;
 /// The size of the path bar's text, at the default text size.
@@ -290,6 +290,9 @@ struct Files {
     columns: usize,
     /// How much bigger than at the default text size the columns are drawn.
     scale: f32,
+    /// How wide the vim keys' gutter of row numbers is; `None` with the
+    /// default keys, which draw a dot on marked rows in its place.
+    gutter: Option<Pixels>,
     /// The order `entries` are in.
     sort: Sort,
     /// The folder row lit as where files dragged over the pane would go.
@@ -335,9 +338,13 @@ impl TableDelegate for Files {
             ..Default::default()
         };
         let column = match col_ix {
-            0 => Column::new("name", "NAME")
-                .width(self.name_width)
-                .paddings(edges(14., 8.)),
+            0 => {
+                let mut paddings = edges(14., 8.);
+                paddings.left += self.gutter.unwrap_or_default();
+                Column::new("name", "NAME")
+                    .width(self.name_width)
+                    .paddings(paddings)
+            }
             1 => Column::new("size", "SIZE")
                 .width(self.size_width)
                 .paddings(edges(0., 8.))
@@ -650,6 +657,33 @@ impl TableDelegate for Files {
                         .bg(tick),
                 )
             })
+            .when_some(self.gutter.zip(self.cursor), |row, (gutter, cursor)| {
+                // The cursor row shows its place, counted from 1; the others
+                // how far they are from it, as vim's relative numbers do.
+                let (number, color) = match row_ix.abs_diff(cursor) {
+                    0 if self.active => (row_ix + 1, theme.blue),
+                    0 => (row_ix + 1, rgb(tones.quiet).into()),
+                    away => (away, rgb(tones.faint).into()),
+                };
+                row.child(
+                    div()
+                        .id(("number", row_ix))
+                        .aria_label(number.to_string())
+                        .test_support()
+                        .absolute()
+                        .left(px(6.) * self.scale)
+                        .top_0()
+                        .bottom_0()
+                        .w(gutter)
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(theme.mono_font_size)
+                        .text_color(color)
+                        .child(number.to_string()),
+                )
+            })
             .when(
                 self.range(self.cursor)
                     .is_some_and(|range| range.contains(&row_ix)),
@@ -664,17 +698,22 @@ impl TableDelegate for Files {
                     )
                 },
             )
-            .when(self.marks.is_marked(row_ix), |row| {
-                row.child(
-                    div()
-                        .absolute()
-                        .left(ink::scaled(6.))
-                        .top(ink::scaled(9.))
-                        .size(ink::scaled(4.))
-                        .rounded_full()
-                        .bg(marked),
-                )
-            })
+            .when(
+                self.marks.is_marked(row_ix) && self.gutter.is_none(),
+                |row| {
+                    row.child(
+                        div()
+                            .id(("mark-dot", row_ix))
+                            .test_support()
+                            .absolute()
+                            .left(ink::scaled(6.))
+                            .top(ink::scaled(9.))
+                            .size(ink::scaled(4.))
+                            .rounded_full()
+                            .bg(marked),
+                    )
+                },
+            )
             .when(self.drop_row == Some(row_ix), |row| {
                 row.child(
                     div()
@@ -1186,6 +1225,7 @@ impl Pane {
             modified_width: px(124.),
             columns: 3,
             scale: 1.,
+            gutter: None,
             sort,
             drop_row: None,
             visual: None,
@@ -2965,7 +3005,18 @@ impl Render for Pane {
             .unwrap_or(1);
         // Name, the column always shown, takes what's left, however little.
         let name_width = (width - taken[columns - 1]).max(px(0.));
-        let layout = (name_width, size_width, modified_width, columns, scale);
+        let gutter = keys::vim(cx).then(|| {
+            let count = self.table.read(cx).delegate().entries.len();
+            gutter_width(count, window, cx)
+        });
+        let layout = (
+            name_width,
+            size_width,
+            modified_width,
+            columns,
+            scale,
+            gutter,
+        );
         self.table.update(cx, |table, cx| {
             let files = table.delegate_mut();
             files.cursor = cursor;
@@ -2980,6 +3031,7 @@ impl Render for Pane {
                 files.modified_width,
                 files.columns,
                 files.scale,
+                files.gutter,
             );
             if shown != layout {
                 (
@@ -2988,6 +3040,7 @@ impl Render for Pane {
                     files.modified_width,
                     files.columns,
                     files.scale,
+                    files.gutter,
                 ) = layout;
                 table.refresh(cx);
             }
@@ -3742,6 +3795,18 @@ fn column_widths(window: &Window, cx: &App) -> (Pixels, Pixels) {
     let size = widest("8888.8M").max(header("SIZE"));
     let modified = widest("88-88 88:88").max(header("MODIFIED"));
     (size + scaled(8.), modified + scaled(6. + 14.))
+}
+
+/// The width of the vim keys' gutter for a folder of `count` items: room for
+/// as many digits as `count` has, and at least two, in the figures' font.
+fn gutter_width(count: usize, window: &Window, cx: &App) -> Pixels {
+    let theme = cx.theme();
+    let figures = Font {
+        family: theme.mono_font_family.clone(),
+        ..window.text_style().font()
+    };
+    let digits = count.to_string().len().max(2);
+    text_width(window, &"8".repeat(digits), figures, theme.mono_font_size)
 }
 
 /// The widths tab names with `natural` widths get in `room`: their own when

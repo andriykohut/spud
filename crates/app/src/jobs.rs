@@ -70,6 +70,9 @@ const CONFLICT_INDENT: f32 = 65.;
 /// The keys that settle the conflict under the cursor, for the drawer's top line.
 const CONFLICT_KEYS: &str =
     "o overwrite \u{b7} u overwrite older \u{b7} k keep both \u{b7} s skip \u{b7} Shift+key all";
+/// [`CONFLICT_KEYS`] with the vim keys on, where `k` moves up and `b` keeps both.
+const VIM_CONFLICT_KEYS: &str =
+    "o overwrite \u{b7} u overwrite older \u{b7} b keep both \u{b7} s skip \u{b7} Shift+key all";
 /// Width of the size and date of one side of a conflict.
 const CONFLICT_SIDE: f32 = 190.;
 
@@ -1379,9 +1382,17 @@ impl Render for Jobs {
                                     )
                                     .child(div().flex_1())
                                     .children(conflicts.then(|| {
+                                        let keys = if keys::vim(cx) {
+                                            VIM_CONFLICT_KEYS
+                                        } else {
+                                            CONFLICT_KEYS
+                                        };
                                         ink::legend(cx)
+                                            .id("conflict-keys")
+                                            .aria_label(keys)
                                             .overflow_hidden()
-                                            .child(ink::hints(CONFLICT_KEYS, cx).flex_nowrap())
+                                            .child(ink::hints(keys, cx).flex_nowrap())
+                                            .test_support()
                                     })),
                             )
                             .when(rows.is_empty(), |this| {

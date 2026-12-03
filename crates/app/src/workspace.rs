@@ -292,6 +292,9 @@ impl Workspace {
         };
         let bindings = window.possible_bindings_for_input(&pending);
         let entries = key_menu::entries(&pending, &bindings);
+        if entries.is_empty() {
+            return;
+        }
         // The keys wait however long the popup shows: GPUI only times out keys
         // also bound on their own and listed before the longer ones, which the
         // vim set never has.

@@ -11,6 +11,12 @@ fn vim<'a>(cx: &'a mut TestAppContext, name: &str) -> Ui<'a> {
     Ui::open_in_set(cx, sample_dir(name), VIM)
 }
 
+/// [`Ui::open_pair`] with the vim keys on, both panes on sample folders.
+fn vim_in_pair<'a>(cx: &'a mut TestAppContext, name: &str) -> Ui<'a> {
+    let other = sample_dir(&format!("{name}-other"));
+    Ui::open_pair_set(cx, sample_dir(name), other, VIM)
+}
+
 /// [`Ui::open_in`] with the vim keys on.
 fn vim_in(cx: &mut TestAppContext, dir: PathBuf) -> Ui<'_> {
     Ui::open_in_set(cx, dir, VIM)
@@ -65,6 +71,47 @@ impl Ui<'_> {
     /// Which of the left pane's tabs is shown, counted from 0.
     fn shown_tab(&mut self) -> usize {
         self.cx.update(|cx| self.pane.read(cx).shown)
+    }
+
+    /// The numbers in the gutter of `pane`'s rows, top row first.
+    fn numbers_in(&mut self, pane: EntityId) -> Vec<String> {
+        (0usize..)
+            .map_while(|ix| {
+                self.bounds_in(pane, ("number", ix))?;
+                Some(self.label_in(pane, ("number", ix)))
+            })
+            .collect()
+    }
+
+    /// The numbers in the left pane's gutter.
+    fn numbers(&mut self) -> Vec<String> {
+        self.numbers_in(self.pane.entity_id())
+    }
+
+    /// The numbers in the right pane's gutter.
+    fn other_numbers(&mut self) -> Vec<String> {
+        self.numbers_in(self.other_pane.entity_id())
+    }
+
+    /// Whether the left pane's row `ix` shows the mark dot.
+    fn dotted(&mut self, ix: usize) -> bool {
+        self.bounds_in(self.pane.entity_id(), ("mark-dot", ix))
+            .is_some()
+    }
+
+    /// The label of the command list's selected row; empty when none is.
+    fn selected_command(&mut self) -> String {
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                let elements = window.elements();
+                let row = elements.iter().find(|e| {
+                    e.role() == Some(Role::ListBoxOption) && e.selected() == Some(true)
+                })?;
+                Some(row.label().unwrap_or_default().to_string())
+            })
+            .unwrap()
+            .unwrap_or_default()
     }
 
     /// Whether the left pane's path field is open.
@@ -610,4 +657,177 @@ fn the_footer_speaks_for_the_pane_with_the_keys(cx: &mut TestAppContext) {
     ui.click_at(row.center());
     assert!(ui.other_has_focus());
     assert!(!ui.shows("mode-word"));
+}
+
+#[gpui_kit::test]
+fn rows_count_from_the_cursor_and_the_cursor_row_shows_its_place(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-numbers");
+    ui.press("j j");
+    assert_eq!(ui.numbers(), ["2", "1", "3", "1", "2", "3"]);
+}
+
+#[gpui_kit::test]
+fn the_other_pane_counts_from_its_own_cursor(cx: &mut TestAppContext) {
+    let mut ui = vim_in_pair(cx, "vim-numbers-other");
+    ui.press("j j");
+    assert_eq!(ui.other_numbers()[..3], ["1", "1", "2"]);
+}
+
+#[gpui_kit::test]
+fn a_marked_row_shows_by_colour_alone(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-numbers-marked");
+    ui.press("tab");
+    assert!(!ui.dotted(0));
+}
+
+#[gpui_kit::test]
+fn the_numbers_sit_clear_of_the_icons(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-numbers-room");
+    let pane = ui.pane.entity_id();
+    let number = ui.bounds_in(pane, ("number", 0usize)).unwrap();
+    let icon = ui.bounds_in(pane, ("icon", 0usize)).unwrap();
+    assert!(number.right() <= icon.left(), "{number:?} {icon:?}");
+}
+
+#[gpui_kit::test]
+fn default_mode_has_no_numbers_and_keeps_the_mark_dot(cx: &mut TestAppContext) {
+    let mut ui = Ui::open(cx, "vim-numbers-default");
+    ui.press("insert");
+    assert!(ui.numbers().is_empty());
+    assert!(ui.dotted(0));
+}
+
+#[gpui_kit::test]
+fn the_preview_scrolls_and_closes_with_vim_keys(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-preview");
+    let text: Vec<String> = (1..=300).map(|n| format!("Paragraph {n}.")).collect();
+    fs::write(ui.dir.join("a.md"), text.join("\n\n")).unwrap();
+    ui.pane.update(ui.cx, Pane::reload);
+    ui.wait().press("j shift-p").press("j j j j");
+    let shown = ui.painted();
+    assert!(!shown.iter().any(|t| t == "Paragraph 1."), "{shown:?}");
+    assert!(
+        shown.iter().any(|t| t == "Paragraph 3."),
+        "j moves by lines"
+    );
+    ui.press("g g ctrl-d ctrl-d");
+    let two_halves = ui.painted();
+    ui.press("g").advance(Duration::from_millis(200));
+    assert!(
+        !ui.shows("key-menu"),
+        "no popup where no next key has a name"
+    );
+    ui.press("escape");
+    assert!(ui.shows("viewer"), "Esc after g drops the g only");
+    ui.press("g g ctrl-f");
+    assert_eq!(ui.painted(), two_halves, "half a page twice is a page");
+    ui.press("g g ctrl-d");
+    assert_ne!(ui.painted(), two_halves);
+    ui.press("q");
+    assert!(!ui.shows("viewer"));
+}
+
+#[gpui_kit::test]
+fn b_keeps_both_in_the_conflict_list(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-conflict-b");
+    fs::write(ui.dir.join("a.txt"), "new").unwrap();
+    fs::write(ui.other.join("a.txt"), "old file").unwrap();
+    ui.press("j c enter").press("secondary-j");
+    assert!(ui.label_of("conflict-keys").contains("b keep both"));
+    ui.press("shift-k");
+    assert!(!ui.other.join("a (2).txt").exists(), "K settles nothing");
+    ui.press("b");
+    assert_eq!(ui.other_says("a (2).txt"), "new");
+    assert_eq!(ui.other_says("a.txt"), "old file");
+    ui.press("q");
+    assert!(!ui.shows("jobs-drawer"));
+}
+
+#[gpui_kit::test]
+fn ctrl_j_and_ctrl_k_move_in_the_palette(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-picker");
+    ui.press(": down");
+    let second = ui.selected_command();
+    ui.press("down");
+    let third = ui.selected_command();
+    assert_ne!(second, third, "{second:?}");
+    ui.press("escape").press(":").press("ctrl-j ctrl-j ctrl-k");
+    assert_eq!(ui.selected_command(), second);
+    ui.press("ctrl-n");
+    assert_eq!(ui.selected_command(), third);
+    ui.press("ctrl-p");
+    assert_eq!(ui.selected_command(), second);
+}
+
+#[gpui_kit::test]
+fn ctrl_j_and_ctrl_k_pick_a_suggested_folder(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-suggest");
+    fs::create_dir(ui.dir.join("docs")).unwrap();
+    ui.press("g l").type_text("d");
+    ui.press("ctrl-j ctrl-n ctrl-k ctrl-j enter");
+    let docs = ui.dir.join("docs").display().to_string();
+    assert_eq!(ui.left("pane-path"), docs);
+}
+
+#[gpui_kit::test]
+fn the_settings_list_takes_vim_keys(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-settings");
+    ui.press("secondary-, down secondary-down j j l");
+    assert_eq!(ui.settings_rows()[2], "Default sort: Name Z→A");
+    ui.press("k j h h");
+    assert_eq!(ui.settings_rows()[2], "Default sort: Modified oldest first");
+    ui.press("shift-g l");
+    assert_eq!(ui.settings_rows()[3], "Tabs: off");
+    ui.press("g g l");
+    assert_eq!(ui.settings_rows()[0], "Show hidden files: on");
+    ui.press("x");
+    assert_eq!(
+        ui.settings_rows().len(),
+        4,
+        "a letter does nothing in the list"
+    );
+    ui.press("/").type_text("dotf");
+    assert_eq!(ui.settings_rows(), ["Show hidden files: on"]);
+    ui.press("enter q");
+    assert!(ui.settings_rows().is_empty(), "q closes the settings");
+}
+
+#[gpui_kit::test]
+fn the_keys_page_edits_vim_keys_in_vim_mode(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-keys-page");
+    ui.press("space s k")
+        .type_text("rename")
+        .press("enter enter");
+    ui.press("g r");
+    assert!(ui.key_row("Rename").contains("g r"), "shown as they come");
+    assert!(
+        !ui.settings_file().contains("rename"),
+        "a pause ends the keys"
+    );
+    ui.advance(Duration::from_secs(1));
+    assert!(ui.settings_file().contains("[vim_keys]\nrename = \"g r\""));
+    assert!(!ui.settings_file().contains("[keys]"));
+}
+
+#[gpui_kit::test]
+fn a_key_that_starts_another_commands_sequence_asks_first(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-keys-prefix");
+    ui.press("space s k")
+        .type_text("rename")
+        .press("enter enter g");
+    ui.advance(Duration::from_secs(1));
+    let row = ui.key_row("Rename");
+    assert!(row.contains("(and 4 more). Enter take it"), "{row}");
+    ui.press("enter");
+    let file = ui.settings_file();
+    assert!(file.contains("rename = \"g\""), "{file}");
+    assert!(!file.contains("\"g "), "the keys g started go: {file}");
+    assert!(file.contains("Tab ]"), "the other keys stay: {file}");
+}
+
+#[gpui_kit::test]
+fn the_keys_page_lists_vim_commands_only_in_vim_mode(cx: &mut TestAppContext) {
+    let mut ui = Ui::open(cx, "vim-keys-rows-default");
+    ui.press("f1");
+    assert!(!ui.key_rows().iter().any(|r| r.starts_with("Visual mode")));
 }

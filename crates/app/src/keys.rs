@@ -256,42 +256,90 @@ pub enum Holder {
     Fixed,
 }
 
-/// Who has `key`, in GPUI's spelling, where `action`'s keys work. Where
-/// more than one has it, a key that can't be changed comes first, then
-/// another command.
+/// Who has `key`, in GPUI's spelling and maybe several keys such as
+/// `g t`, where `action`'s keys work. Where more than one has it, a key
+/// that can't be changed comes first, then another command.
 pub fn holder(action: &dyn Action, key: &str, cx: &App) -> Holder {
-    let Ok(keystroke) = Keystroke::parse_with_os(key, cx.platform_info().os) else {
-        return Holder::Fixed;
+    let rank = |h: &Holder| match h {
+        Holder::Free => 0,
+        Holder::Itself => 1,
+        Holder::Command(_) => 2,
+        Holder::Fixed => 3,
     };
-    let places = places(action, cx.global::<Keys>().base(cx));
-    let keymap = cx.key_bindings();
-    let keymap = keymap.borrow();
     let mut holder = Holder::Free;
-    for stack in stacks()
-        .iter()
-        .filter(|s| places.iter().any(|p| works_in(p.as_deref(), s)))
-    {
-        let (won, _) = keymap.bindings_for_input(std::slice::from_ref(&keystroke), stack);
-        let Some(won) = won.first() else {
-            continue;
-        };
-        let set = Store::get(cx).key_set();
-        let here = match commands(set).find(|(_, a)| a.partial_eq(won.action())) {
-            _ if won.action().partial_eq(action) => Holder::Itself,
-            Some(&(_, command)) => Holder::Command(command),
-            None => Holder::Fixed,
-        };
-        let rank = |h: &Holder| match h {
-            Holder::Free => 0,
-            Holder::Itself => 1,
-            Holder::Command(_) => 2,
-            Holder::Fixed => 3,
-        };
+    for here in holders(action, key, cx) {
         if rank(&here) > rank(&holder) {
             holder = here;
         }
     }
     holder
+}
+
+/// Everyone with `key`, as [`holder`] reads it, where `action`'s keys work,
+/// each once: whoever has the same keys there, keys that `key` starts or
+/// keys that start `key`, since GPUI can run only one of two such. Empty
+/// when the key is free.
+pub fn holders(action: &dyn Action, key: &str, cx: &App) -> Vec<Holder> {
+    let os = cx.platform_info().os;
+    let Ok(strokes) = (key.split(' '))
+        .map(|k| Keystroke::parse_with_os(k, os))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return vec![Holder::Fixed];
+    };
+    let places = places(action, cx.global::<Keys>().base(cx));
+    let set = Store::get(cx).key_set();
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let mut holders: Vec<Holder> = Vec::new();
+    let mut found = |won: &dyn Action| {
+        let here = match commands(set).find(|(_, a)| a.partial_eq(won)) {
+            _ if won.partial_eq(action) => Holder::Itself,
+            Some(&(_, command)) => Holder::Command(command),
+            None => Holder::Fixed,
+        };
+        let seen = holders.iter().any(|h| match (h, &here) {
+            (Holder::Command(a), Holder::Command(b)) => a.partial_eq(*b),
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        });
+        if !seen {
+            holders.push(here);
+        }
+    };
+    for stack in stacks()
+        .iter()
+        .filter(|s| places.iter().any(|p| works_in(p.as_deref(), s)))
+    {
+        for len in 1..=strokes.len() {
+            let (won, _) = keymap.bindings_for_input(&strokes[..len], stack);
+            if let Some(won) = won.first() {
+                found(won.action());
+            }
+        }
+        for binding in keymap.bindings() {
+            let longer = binding.keystrokes().len() > strokes.len()
+                && (binding.keystrokes().iter().zip(&strokes)).all(|(b, s)| {
+                    let b = b.as_keystroke();
+                    b.modifiers == s.modifiers && b.key == s.key
+                });
+            // Esc after the first keys only drops them.
+            let action = binding.action().as_any();
+            if longer
+                && works_in(binding.predicate().as_deref(), stack)
+                && !action.is::<NoAction>()
+                && !action.is::<pane::vim::CancelKeys>()
+            {
+                found(binding.action());
+            }
+        }
+    }
+    holders
+}
+
+/// Whether `a` and `b`, keys in GPUI's spelling, can't both work in one
+/// place: they're the same, or one starts the other.
+pub fn clash(a: &str, b: &str) -> bool {
+    a.split(' ').zip(b.split(' ')).all(|(a, b)| a == b)
 }
 
 /// The keys `action` has, each in GPUI's spelling and as the settings file
@@ -310,10 +358,10 @@ pub fn written_keys(action: &dyn Action, cx: &App) -> Vec<(String, String)> {
     let keymap = keymap.borrow();
     let mut keys: Vec<(String, String)> = Vec::new();
     for binding in keymap.bindings_for_action(action) {
-        let [stroke] = binding.keystrokes() else {
-            continue;
-        };
-        let written = spud_core::keys::written(&stroke.unparse(cx.platform_info().os));
+        let strokes: Vec<String> = (binding.keystrokes().iter())
+            .map(|stroke| stroke.unparse(cx.platform_info().os))
+            .collect();
+        let written = spud_core::keys::written(&strokes.join(" "));
         if let Ok(gpui) = spud_core::keys::gpui(&written)
             && !keys.iter().any(|(k, _)| *k == gpui)
         {
@@ -335,12 +383,14 @@ fn given_keys<'a>(action: &dyn Action, cx: &'a App) -> Option<&'a CommandKeys> {
 /// The key `keystroke` as the settings file can give it, in GPUI's
 /// spelling; `None` for a key the file can't name, such as a modifier
 /// pressed alone. A key typed with Shift as another character, such as ?
-/// for Shift+/, is that character, as it's bound.
+/// for Shift+/, is that character, as it's bound; a letter typed on a
+/// layout that isn't Latin, such as Ukrainian, is its Latin key.
 pub fn pressed(keystroke: &Keystroke, cx: &App) -> Option<String> {
     let mut key = keystroke.clone();
     if let Some(typed) = &keystroke.key_char
         && keystroke.key.chars().count() == 1
         && typed.chars().count() == 1
+        && typed.is_ascii()
         && !keystroke.modifiers.alt
         && typed.to_lowercase() != keystroke.key
     {
@@ -837,6 +887,28 @@ mod tests {
             );
             assert_eq!(pressed(&typed("f6", false, ""), cx).as_deref(), Some("f6"));
             assert_eq!(pressed(&Keystroke::parse("shift").unwrap(), cx), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_letter_typed_on_another_layout_is_taken_as_its_latin_key(cx: &mut TestAppContext) {
+        let typed = |key: &str, shift, key_char: &str| Keystroke {
+            key: key.into(),
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+            key_char: Some(key_char.into()),
+        };
+        cx.update(|cx| {
+            assert_eq!(
+                pressed(&typed("j", false, "\u{43e}"), cx).as_deref(),
+                Some("j")
+            );
+            assert_eq!(
+                pressed(&typed("j", true, "\u{41e}"), cx).as_deref(),
+                Some("shift-j")
+            );
         });
     }
 

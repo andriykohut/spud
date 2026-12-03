@@ -36,12 +36,14 @@ actions!(
         LineDown,
         PageUp,
         PageDown,
+        HalfPageUp,
+        HalfPageDown,
         Top,
         Bottom
     ]
 );
 
-const CONTEXT: &str = "Viewer";
+pub(crate) const CONTEXT: &str = "Viewer";
 /// The most of a text file shown; the editor stays quick up to about this many lines.
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LINES: usize = 50_000;
@@ -475,6 +477,12 @@ impl Render for Viewer {
             )
             .on_action(
                 cx.listener(|this, _: &PageDown, w, cx| this.scroll(Scroll::Pages(1.), w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &HalfPageUp, w, cx| this.scroll(Scroll::Pages(-0.5), w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &HalfPageDown, w, cx| this.scroll(Scroll::Pages(0.5), w, cx)),
             )
             .on_action(cx.listener(|this, _: &Top, w, cx| this.scroll(Scroll::Top, w, cx)))
             .on_action(cx.listener(|this, _: &Bottom, w, cx| this.scroll(Scroll::Bottom, w, cx)))

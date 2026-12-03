@@ -7,12 +7,20 @@ use std::{collections::BTreeSet, rc::Rc};
 
 use gpui_kit::*;
 
+use gpui_kit::base::actions::{SelectDown, SelectUp};
+use gpui_kit::component::input::{MoveDown, MoveUp};
+
 use crate::{
-    keys,
+    jobs, keys,
     pane::{self, vim},
-    settings_screen::ShowKeys,
+    settings_screen::{self, ShowKeys},
+    viewer,
     workspace::{self, LeftPane, RightPane, SwitchPane},
 };
+
+/// The key context of GPUI Kit's command list, which the command palette,
+/// the file finder and the bookmark, drive and font pickers are drawn with.
+const PICKER: &str = "Command";
 
 /// The names the key popup gives the keys that start groups of longer keys,
 /// in GPUI's spelling.
@@ -113,6 +121,81 @@ fn window() -> Vec<(&'static str, Box<dyn Action>)> {
     ]
 }
 
+/// The `/` line's keys.
+fn find_line() -> Vec<(&'static str, Box<dyn Action>)> {
+    vec![
+        ("enter", Box::new(vim::ConfirmFind)),
+        ("escape", Box::new(vim::CancelFind)),
+    ]
+}
+
+/// The quick preview's keys; Esc, Space and Tab keep their default ones.
+fn preview() -> Vec<(&'static str, Box<dyn Action>)> {
+    vec![
+        ("j", Box::new(viewer::LineDown)),
+        ("k", Box::new(viewer::LineUp)),
+        ("ctrl-d", Box::new(viewer::HalfPageDown)),
+        ("ctrl-u", Box::new(viewer::HalfPageUp)),
+        ("ctrl-f", Box::new(viewer::PageDown)),
+        ("ctrl-b", Box::new(viewer::PageUp)),
+        ("g g", Box::new(viewer::Top)),
+        ("shift-g", Box::new(viewer::Bottom)),
+        ("h", Box::new(viewer::PreviousItem)),
+        ("l", Box::new(viewer::NextItem)),
+        ("shift-p", Box::new(viewer::CloseViewer)),
+        ("q", Box::new(viewer::CloseViewer)),
+    ]
+}
+
+/// The jobs drawer's keys. Keep both moves from `k`, which moves up here,
+/// to `b`; Shift+K goes with it.
+fn jobs_drawer() -> Vec<(&'static str, Box<dyn Action>)> {
+    vec![
+        ("j", Box::new(jobs::NextJob)),
+        ("k", Box::new(jobs::PreviousJob)),
+        ("d", Box::new(jobs::CancelJob)),
+        ("q", Box::new(jobs::CloseJobs)),
+        ("b", Box::new(jobs::KeepBoth)),
+        ("shift-b", Box::new(jobs::KeepBothAll)),
+        ("shift-k", Box::new(NoAction)),
+    ]
+}
+
+/// The pickers' keys, as LazyVim's pickers have them.
+fn picker() -> Vec<(&'static str, Box<dyn Action>)> {
+    vec![
+        ("ctrl-j", Box::new(SelectDown)),
+        ("ctrl-n", Box::new(SelectDown)),
+        ("ctrl-k", Box::new(SelectUp)),
+        ("ctrl-p", Box::new(SelectUp)),
+    ]
+}
+
+/// The path bar's keys for its suggestions, which take the field's own Up
+/// and Down.
+fn path_bar() -> Vec<(&'static str, Box<dyn Action>)> {
+    vec![
+        ("ctrl-j", Box::new(MoveDown)),
+        ("ctrl-n", Box::new(MoveDown)),
+        ("ctrl-k", Box::new(MoveUp)),
+        ("ctrl-p", Box::new(MoveUp)),
+    ]
+}
+
+/// The settings list's keys.
+fn settings_list() -> Vec<(&'static str, Box<dyn Action>)> {
+    vec![
+        ("j", Box::new(settings_screen::Down)),
+        ("k", Box::new(settings_screen::Up)),
+        ("h", Box::new(settings_screen::StepBack)),
+        ("l", Box::new(settings_screen::StepForward)),
+        ("g g", Box::new(settings_screen::FirstSetting)),
+        ("shift-g", Box::new(settings_screen::LastSetting)),
+        ("/", Box::new(settings_screen::BackToSearch)),
+        ("q", Box::new(settings_screen::LeaveSettings)),
+    ]
+}
+
 /// `keys` with, for each key that starts a longer one there, that key
 /// then Esc, which drops what was typed towards a command.
 fn with_cancels(keys: Vec<(&'static str, Box<dyn Action>)>) -> Vec<(String, Box<dyn Action>)> {
@@ -184,20 +267,33 @@ pub fn set(defaults: &[KeyBinding], cx: &App) -> Vec<KeyBinding> {
             cx,
         ));
     }
-    let find_line = context(vim::FIND_LINE);
-    let line_keys: [(&str, Box<dyn Action>); 2] = [
-        ("enter", Box::new(vim::ConfirmFind)),
-        ("escape", Box::new(vim::CancelFind)),
+    // The other places with keys of their own, each in its context; a text
+    // field's own keys are bound at its depth so these outrank them.
+    let input = keys::TEXT_FIELD;
+    let places = [
+        (vim::FIND_LINE.to_owned(), find_line()),
+        (viewer::CONTEXT.to_owned(), preview()),
+        (format!("{} > {input}", viewer::CONTEXT), preview()),
+        (jobs::CONTEXT.to_owned(), jobs_drawer()),
+        (PICKER.to_owned(), picker()),
+        (
+            format!("{} > {} > {input}", pane::PATH_BAR, pane::FIELD),
+            path_bar(),
+        ),
+        (settings_screen::LIST.to_owned(), settings_list()),
     ];
-    for (key, action) in line_keys {
-        own.extend(KeyBinding::load(
-            key,
-            action,
-            find_line.clone(),
-            false,
-            None,
-            cx,
-        ));
+    for (place, keys) in places {
+        let place = context(&place);
+        for (key, action) in with_cancels(keys) {
+            own.extend(KeyBinding::load(
+                &key,
+                action,
+                place.clone(),
+                false,
+                None,
+                cx,
+            ));
+        }
     }
     let mut set: Vec<KeyBinding> = defaults
         .iter()

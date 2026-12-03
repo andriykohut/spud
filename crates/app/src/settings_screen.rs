@@ -8,7 +8,10 @@
 //! The last page, Keys, is also spud's key help: every command with the
 //! keys that run it, then the keys that can't be changed. There Enter waits
 //! for a command's new key and Shift+Enter for one more, which go to the
-//! settings file's `[keys]` table.
+//! settings file's table of the set of keys that's on: `[keys]`, or
+//! `[vim_keys]` with the vim keys, whose keys can be several, such as `g t`.
+
+use std::time::Duration;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -44,7 +47,11 @@ actions!(
         StepForward,
         Reset,
         NextPage,
-        PreviousPage
+        PreviousPage,
+        FirstSetting,
+        LastSetting,
+        BackToSearch,
+        LeaveSettings
     ]
 );
 
@@ -52,7 +59,7 @@ actions!(
 /// How wide the column the screen keeps to is, at the default text size.
 const COLUMN: f32 = 820.;
 const SEARCH: &str = "SettingsSearch";
-const LIST: &str = "SettingsList";
+pub(crate) const LIST: &str = "SettingsList";
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -98,6 +105,10 @@ pub struct SettingsScreen {
     waiting: Option<Waiting>,
 }
 
+/// How long a pause ends the keys typed for a command with the vim keys on,
+/// where a command's key can be several, such as `g t`.
+const KEYS_PAUSE: Duration = Duration::from_secs(1);
+
 /// A command waiting for the key that changes its keys. Every key pressed
 /// while the list has the focus comes here first.
 struct Waiting {
@@ -105,6 +116,10 @@ struct Waiting {
     /// Whether the key goes with the command's keys instead of replacing them.
     adding: bool,
     asked: Asked,
+    /// The keys typed so far, in GPUI's spelling, until a pause ends them.
+    typed: Vec<String>,
+    /// Ends the keys typed after [`KEYS_PAUSE`]; each key starts it again.
+    _pause: Task<()>,
     _keys: Subscription,
 }
 
@@ -114,10 +129,11 @@ enum Asked {
     Nothing,
     /// A key that can't be changed where the command works, as shown.
     Refused(String),
-    /// A key another command has there, in GPUI's spelling: Enter takes it.
+    /// A key other commands have there, or keys it starts or that start
+    /// it, in GPUI's spelling: Enter takes it from them all.
     Taken {
         key: String,
-        from: &'static dyn Action,
+        from: Vec<&'static dyn Action>,
     },
 }
 
@@ -144,6 +160,9 @@ impl Waiting {
     fn prompt(&self, cx: &App) -> (String, Hsla) {
         let theme = cx.theme();
         match &self.asked {
+            Asked::Nothing if !self.typed.is_empty() => {
+                (shown_key(&self.typed.join(" "), cx), theme.blue)
+            }
             Asked::Nothing if self.adding => {
                 ("press a key to add · Esc cancels".into(), theme.blue)
             }
@@ -152,14 +171,21 @@ impl Waiting {
                 format!("{key} can't be changed here · press another"),
                 theme.warning,
             ),
-            Asked::Taken { key, from } => (
-                format!(
-                    "{} is {}'s. Enter take it · Esc keep",
-                    shown_key(key, cx),
-                    keys::label_of(*from).unwrap_or_default()
-                ),
-                theme.warning,
-            ),
+            Asked::Taken { key, from } => {
+                let more = match from.len() {
+                    0 | 1 => String::new(),
+                    n => format!(" (and {} more)", n - 1),
+                };
+                let first = from.first().and_then(|&f| keys::label_of(f));
+                (
+                    format!(
+                        "{} is {}'s{more}. Enter take it · Esc keep",
+                        shown_key(key, cx),
+                        first.unwrap_or_default()
+                    ),
+                    theme.warning,
+                )
+            }
         }
     }
 }
@@ -271,6 +297,22 @@ impl SettingsScreen {
         cx.notify();
     }
 
+    fn first(&mut self, _: &FirstSetting, _: &mut Window, cx: &mut Context<Self>) {
+        self.selected = 0;
+        cx.notify();
+    }
+
+    fn last(&mut self, _: &LastSetting, _: &mut Window, cx: &mut Context<Self>) {
+        self.selected = self.shown(cx).len().saturating_sub(1);
+        cx.notify();
+    }
+
+    fn back_to_search(&mut self, _: &BackToSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.focus(window, cx));
+        cx.notify();
+    }
+
     fn page_by(&mut self, step: isize, cx: &mut Context<Self>) {
         let pages = Page::ALL.len() as isize;
         self.page = (self.page as isize + step).rem_euclid(pages) as usize;
@@ -319,6 +361,8 @@ impl SettingsScreen {
                     command,
                     adding,
                     asked: Asked::Nothing,
+                    typed: Vec::new(),
+                    _pause: Task::ready(()),
                     _keys: keys,
                 });
                 cx.notify();
@@ -328,7 +372,9 @@ impl SettingsScreen {
     }
 
     /// A key pressed while a command waits for one. Esc cancels; a key
-    /// another command has asks first, and then Enter takes it.
+    /// another command has asks first, and then Enter takes it. With the
+    /// vim keys, keys typed with no pause of [`KEYS_PAUSE`] between them
+    /// make one key, such as `g t`.
     fn key_pressed(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(waiting) = &mut self.waiting else {
             return;
@@ -345,33 +391,68 @@ impl SettingsScreen {
         match (&waiting.asked, keystroke.key.as_str()) {
             (_, "escape") if plain => self.waiting = None,
             (Asked::Taken { key, from }, "enter") if plain => {
-                let (key, from) = (key.clone(), *from);
-                self.give(&key, Some(from), cx);
+                let (key, from) = (key.clone(), from.clone());
+                self.give(&key, &from, cx);
             }
             _ => {
                 let Some(key) = keys::pressed(keystroke, cx) else {
                     return;
                 };
-                match keys::holder(waiting.command.action, &key, cx) {
-                    keys::Holder::Free | keys::Holder::Itself => self.give(&key, None, cx),
-                    keys::Holder::Command(from) => waiting.asked = Asked::Taken { key, from },
-                    keys::Holder::Fixed => waiting.asked = Asked::Refused(shown_key(&key, cx)),
+                if waiting.typed.is_empty() {
+                    waiting.asked = Asked::Nothing;
+                }
+                waiting.typed.push(key);
+                if keys::vim(cx) {
+                    waiting._pause = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(KEYS_PAUSE).await;
+                        this.update(cx, |this, cx| this.end_keys(cx)).ok();
+                    });
+                } else {
+                    self.end_keys(cx);
                 }
             }
         }
         cx.notify();
     }
 
+    /// Ends the keys typed for the waiting command: gives them to it, or
+    /// asks first when others have them.
+    fn end_keys(&mut self, cx: &mut Context<Self>) {
+        let Some(waiting) = &mut self.waiting else {
+            return;
+        };
+        let key = std::mem::take(&mut waiting.typed).join(" ");
+        let action = waiting.command.action;
+        match keys::holder(action, &key, cx) {
+            keys::Holder::Free | keys::Holder::Itself => self.give(&key, &[], cx),
+            keys::Holder::Command(_) => {
+                let from = (keys::holders(action, &key, cx).into_iter())
+                    .filter_map(|h| match h {
+                        keys::Holder::Command(from) => Some(from),
+                        _ => None,
+                    })
+                    .collect();
+                waiting.asked = Asked::Taken { key, from };
+            }
+            keys::Holder::Fixed => waiting.asked = Asked::Refused(shown_key(&key, cx)),
+        }
+        cx.notify();
+    }
+
     /// Gives the waiting command `key`, in GPUI's spelling, taking it from
-    /// the command `from` first, and stops waiting.
-    fn give(&mut self, key: &str, from: Option<&'static dyn Action>, cx: &mut Context<Self>) {
+    /// the commands `from` first, with their keys it starts or that start
+    /// it, and stops waiting.
+    fn give(&mut self, key: &str, from: &[&'static dyn Action], cx: &mut Context<Self>) {
         let Some(waiting) = self.waiting.take() else {
             return;
         };
-        if let Some((from, name)) = from.and_then(|f| Some((f, keys::name_of(f)?))) {
+        for &from in from {
+            let Some(name) = keys::name_of(from) else {
+                continue;
+            };
             let left: Vec<String> = keys::written_keys(from, cx)
                 .into_iter()
-                .filter(|(gpui, _)| gpui != key)
+                .filter(|(gpui, _)| !keys::clash(gpui, key))
                 .map(|(_, written)| written)
                 .collect();
             Store::set_keys(name, Some(&left), cx);
@@ -424,6 +505,10 @@ impl SettingsScreen {
 
     /// A letter typed in the list goes to the search.
     fn on_list_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // With the vim keys, letters are the list's own keys and `/` goes to the search.
+        if keys::vim(cx) {
+            return;
+        }
         let keystroke = &ev.keystroke;
         let plain = !keystroke.modifiers.control
             && !keystroke.modifiers.alt
@@ -826,6 +911,11 @@ impl Render for SettingsScreen {
                         .track_focus(&self.list)
                         .on_action(cx.listener(Self::up))
                         .on_action(cx.listener(Self::down))
+                        .on_action(cx.listener(Self::first))
+                        .on_action(cx.listener(Self::last))
+                        .on_action(cx.listener(Self::back_to_search))
+                        // Esc clears a search first; the vim keys' q closes at once.
+                        .on_action(cx.listener(|_, _: &LeaveSettings, _, cx| cx.emit(Closed)))
                         .on_action(cx.listener(|this, _: &Flip, _, cx| this.flip(false, cx)))
                         .on_action(cx.listener(|this, _: &AddKey, _, cx| this.flip(true, cx)))
                         .on_action(cx.listener(|this, _: &StepBack, _, cx| {
