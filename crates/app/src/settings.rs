@@ -16,8 +16,8 @@ use gpui_kit::*;
 use spud_core::{
     Sort,
     settings::{
-        self as core, DEFAULT_SORT, FOLDERS_ON_TOP, KEYS, Problem, REOPEN, Setting, Settings, TABS,
-        Value,
+        self as core, DEFAULT_SORT, FOLDERS_ON_TOP, KeySet, Problem, REOPEN, Setting, Settings,
+        TABS, Value,
     },
     state::{self, Start, State},
 };
@@ -116,15 +116,21 @@ impl Store {
         let installed = |font: &str| crate::fonts::installed(font, cx.text_system());
         match Settings::load(&text, &self.settings, &installed) {
             Ok((settings, mut problems)) => {
-                for unknown in settings
-                    .keys()
-                    .iter()
-                    .filter(|k| crate::keys::command(&k.command).is_none())
-                {
-                    problems.push(Problem {
-                        line: unknown.line,
-                        message: format!("`{KEYS}.{}` isn't a command", unknown.command),
-                    });
+                for set in [KeySet::Default, KeySet::Vim] {
+                    for unknown in settings
+                        .keys_in(set)
+                        .iter()
+                        .filter(|k| crate::keys::command(set, &k.command).is_none())
+                    {
+                        problems.push(Problem {
+                            line: unknown.line,
+                            message: format!(
+                                "`{}.{}` isn't a command",
+                                set.table(),
+                                unknown.command
+                            ),
+                        });
+                    }
                 }
                 problems.sort_by_key(|p| p.line);
                 self.settings = settings;
@@ -144,13 +150,15 @@ impl Store {
         });
     }
 
-    /// Gives `command` the keys `written`, as the file writes them, or with
-    /// `None` its default keys back, and writes that to the file, unless the
-    /// file is broken, in which case it applies unsaved.
+    /// Gives `command` the keys `written` in the set of keys that's on, as
+    /// the file writes them, or with `None` its default keys back, and
+    /// writes that to the file, unless the file is broken, in which case it
+    /// applies unsaved.
     pub fn set_keys(command: &str, written: Option<&[String]>, cx: &mut App) {
         cx.update_global::<Store, _>(|store, _| {
             store.settings.set_keys(command, written);
-            store.save(|text| core::write_keys(text, command, written));
+            let set = store.settings.key_set();
+            store.save(|text| core::write_keys(text, set, command, written));
         });
     }
 

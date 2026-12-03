@@ -7,9 +7,11 @@
 use std::rc::Rc;
 
 use gpui_kit::{component::kbd::Kbd, *};
-use spud_core::settings::CommandKeys;
+use spud_core::settings::{CommandKeys, KeySet};
 
-use crate::{jobs, palette, pane, settings::Store, settings_screen, theme, viewer, workspace};
+use crate::{
+    jobs, palette, pane, settings::Store, settings_screen, theme, viewer, vim_keys, workspace,
+};
 
 /// Every command keys can be given to, by its name in the settings file.
 /// The names stay as they are: people's files use them.
@@ -88,6 +90,27 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("close_jobs", &jobs::CloseJobs),
 ];
 
+/// The commands only the vim set has, by their names in `[vim_keys]`.
+pub const VIM_COMMANDS: &[(&str, &dyn Action)] = &[
+    ("down", &pane::vim::Down),
+    ("up", &pane::vim::Up),
+    ("half_page_down", &pane::vim::HalfPageDown),
+    ("half_page_up", &pane::vim::HalfPageUp),
+    ("page_down", &pane::vim::PageDown),
+    ("page_up", &pane::vim::PageUp),
+    ("first_item", &pane::vim::First),
+    ("last_item", &pane::vim::Last),
+];
+
+/// The commands `set`'s table of the settings file can name.
+fn commands(set: KeySet) -> impl Iterator<Item = &'static (&'static str, &'static dyn Action)> {
+    let vim = match set {
+        KeySet::Default => &[],
+        KeySet::Vim => VIM_COMMANDS,
+    };
+    COMMANDS.iter().chain(vim)
+}
+
 /// A command as the Keys page lists it.
 #[derive(Clone, Copy)]
 pub struct Listed {
@@ -95,6 +118,8 @@ pub struct Listed {
     pub action: &'static dyn Action,
     /// Where it's offered, as the page's heading says.
     pub place: &'static str,
+    /// Whether only the vim set has it, so it's listed only while that's on.
+    pub vim_only: bool,
 }
 
 /// The keys that go to a tab by its number, which the Keys page lists but
@@ -112,29 +137,37 @@ const TAB_JUMPS: &[(&str, &dyn Action)] = &[
 ];
 
 /// Every command, as the Keys page lists them: the palette's file list
-/// commands with the tab commands, then the jobs drawer's.
+/// commands with the tab commands and the vim set's own, then the jobs
+/// drawer's.
 pub fn listed() -> Vec<Listed> {
+    let in_list = |vim_only| {
+        move |&(label, action): &(&'static str, &'static dyn Action)| Listed {
+            label,
+            action,
+            place: "File list",
+            vim_only,
+        }
+    };
     let mut listed: Vec<Listed> = palette::LIST
         .iter()
         .chain(palette::TABS)
         .chain(TAB_JUMPS)
-        .map(|&(label, action)| Listed {
-            label,
-            action,
-            place: "File list",
-        })
+        .map(in_list(false))
         .collect();
     listed.push(Listed {
         label: "Command palette",
         action: &workspace::OpenPalette,
         place: "File list",
+        vim_only: false,
     });
+    listed.extend(palette::VIM.iter().map(in_list(true)));
     for &(label, action) in palette::JOBS {
         if !listed.iter().any(|l| l.action.partial_eq(action)) {
             listed.push(Listed {
                 label,
                 action,
                 place: "Jobs drawer",
+                vim_only: false,
             });
         }
     }
@@ -166,12 +199,7 @@ pub fn keys_shown(action: &dyn Action, cx: &App) -> Vec<Key> {
     let stacks = stacks();
     let mut keys: Vec<Key> = Vec::new();
     for binding in keymap.bindings_for_action(action) {
-        let shown = binding
-            .keystrokes()
-            .iter()
-            .map(|k| Kbd::format(k.as_keystroke()))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let shown = show_binding(binding);
         let lost_to = lost_to(binding, &keymap, &stacks);
         match keys.iter_mut().find(|k| k.shown == shown) {
             // Bound in two places, a key is lost only if it's lost in both.
@@ -228,7 +256,7 @@ pub fn holder(action: &dyn Action, key: &str, cx: &App) -> Holder {
     let Ok(keystroke) = Keystroke::parse_with_os(key, cx.platform_info().os) else {
         return Holder::Fixed;
     };
-    let places = places(action, &cx.global::<Keys>().defaults);
+    let places = places(action, cx.global::<Keys>().base(cx));
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     let mut holder = Holder::Free;
@@ -240,7 +268,8 @@ pub fn holder(action: &dyn Action, key: &str, cx: &App) -> Holder {
         let Some(won) = won.first() else {
             continue;
         };
-        let here = match COMMANDS.iter().find(|(_, a)| a.partial_eq(won.action())) {
+        let set = Store::get(cx).key_set();
+        let here = match commands(set).find(|(_, a)| a.partial_eq(won.action())) {
             _ if won.action().partial_eq(action) => Holder::Itself,
             Some(&(_, command)) => Holder::Command(command),
             None => Holder::Fixed,
@@ -289,10 +318,11 @@ pub fn written_keys(action: &dyn Action, cx: &App) -> Vec<(String, String)> {
 
 /// The keys the settings file gives `action`, if it gives any.
 fn given_keys<'a>(action: &dyn Action, cx: &'a App) -> Option<&'a CommandKeys> {
-    Store::get(cx)
+    let settings = Store::get(cx);
+    settings
         .keys()
         .iter()
-        .find(|k| command(&k.command).is_some_and(|a| a.partial_eq(action)))
+        .find(|k| command(settings.key_set(), &k.command).is_some_and(|a| a.partial_eq(action)))
 }
 
 /// The key `keystroke` as the settings file can give it, in GPUI's
@@ -316,8 +346,7 @@ pub fn pressed(keystroke: &Keystroke, cx: &App) -> Option<String> {
 
 /// The name the settings file gives the command `action`.
 pub fn name_of(action: &dyn Action) -> Option<&'static str> {
-    COMMANDS
-        .iter()
+    commands(KeySet::Vim)
         .find(|(_, a)| a.partial_eq(action))
         .map(|&(n, _)| n)
 }
@@ -529,7 +558,7 @@ impl Fixed {
             Fixed::Keys(keys) => keys
                 .iter()
                 .filter_map(|k| Keystroke::parse_with_os(k, cx.platform_info().os).ok())
-                .map(|k| Kbd::format(&k))
+                .map(|k| show(&k))
                 .collect::<Vec<_>>()
                 .join(", "),
             Fixed::Words(words) => (*words).into(),
@@ -538,60 +567,114 @@ impl Fixed {
 }
 
 /// Text fields, whose own keys stay theirs.
-const TEXT_FIELD: &str = "Input";
+pub(crate) const TEXT_FIELD: &str = "Input";
 
-/// The command named `name` in the settings file.
-pub fn command(name: &str) -> Option<&'static dyn Action> {
-    COMMANDS.iter().find(|(n, _)| *n == name).map(|&(_, a)| a)
+/// The command named `name` in `set`'s table of the settings file.
+pub fn command(set: KeySet, name: &str) -> Option<&'static dyn Action> {
+    commands(set).find(|(n, _)| *n == name).map(|&(_, a)| a)
 }
 
 /// The key that runs `action`, as the palette shows it; `None` without one.
 pub fn shown(action: &dyn Action, cx: &App) -> Option<String> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
-    let binding = keymap.bindings_for_action(action).last()?;
-    Some(Kbd::format(binding.keystrokes().first()?.as_keystroke()))
+    Some(show_binding(keymap.bindings_for_action(action).last()?))
 }
 
-/// The default keys, and the file's keys the keymap was last built with.
+/// `stroke` as spud shows it: a letter typed alone as typed, `j` or `G`, as
+/// vim writes keys; any other key as a key cap, such as "⌘D" or "Ctrl+D".
+pub fn show(stroke: &Keystroke) -> String {
+    let modifiers = stroke.modifiers;
+    let mut letter = stroke.key.chars();
+    match (letter.next(), letter.next()) {
+        (Some(letter), None)
+            if letter.is_alphabetic()
+                && !(modifiers.control
+                    || modifiers.alt
+                    || modifiers.platform
+                    || modifiers.function) =>
+        {
+            if modifiers.shift {
+                letter.to_uppercase().collect()
+            } else {
+                letter.into()
+            }
+        }
+        _ => Kbd::format(stroke),
+    }
+}
+
+/// `binding`'s keys as spud shows them, each by [`show`], separated by spaces.
+pub fn show_binding(binding: &KeyBinding) -> String {
+    binding
+        .keystrokes()
+        .iter()
+        .map(|k| show(k.as_keystroke()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Both sets' keys before the settings file's, and the set and the file's
+/// keys the keymap was last built with.
 struct Keys {
     defaults: Vec<KeyBinding>,
-    applied: Option<Vec<CommandKeys>>,
+    vim: Vec<KeyBinding>,
+    applied: Option<(KeySet, Vec<CommandKeys>)>,
 }
 
 impl Global for Keys {}
 
-/// Keeps the keys bound so far as the defaults, then binds the settings
-/// file's keys on top, now and whenever they change. Call once every
+impl Keys {
+    /// The keys of the set that's on, before the settings file's.
+    fn base(&self, cx: &App) -> &[KeyBinding] {
+        match Store::get(cx).key_set() {
+            KeySet::Default => &self.defaults,
+            KeySet::Vim => &self.vim,
+        }
+    }
+}
+
+/// Whether the vim set of keys is on.
+pub fn vim(cx: &App) -> bool {
+    Store::get(cx).key_set() == KeySet::Vim
+}
+
+/// Keeps the keys bound so far as the default set and makes the vim set
+/// from them, then binds the set that's on with the settings file's keys
+/// on top, now and whenever the setting or the keys change. Call once every
 /// default key is bound.
 pub fn follow(cx: &mut App) {
-    let defaults = cx.key_bindings().borrow().bindings().cloned().collect();
+    let defaults: Vec<KeyBinding> = cx.key_bindings().borrow().bindings().cloned().collect();
+    let vim = vim_keys::set(&defaults, cx);
     cx.set_global(Keys {
         defaults,
+        vim,
         applied: None,
     });
     apply(cx);
     cx.observe_global::<Store>(apply).detach();
 }
 
-/// Builds the keymap again if the settings file's keys changed.
+/// Builds the keymap again if the set of keys or the settings file's keys changed.
 fn apply(cx: &mut App) {
+    let set = Store::get(cx).key_set();
     let wanted: Vec<CommandKeys> = Store::get(cx)
         .keys()
         .iter()
-        .filter(|k| command(&k.command).is_some())
+        .filter(|k| command(set, &k.command).is_some())
         .cloned()
         .collect();
+    let wanted = (set, wanted);
     if cx.global::<Keys>().applied.as_ref() == Some(&wanted) {
         return;
     }
-    let defaults = cx.global::<Keys>().defaults.clone();
+    let defaults = cx.global::<Keys>().base(cx).to_vec();
     let text_field = Some(Rc::new(
         KeyBindingContextPredicate::parse(TEXT_FIELD).expect("a context"),
     ));
     let (mut own, mut guards) = (Vec::new(), Vec::new());
-    for entry in &wanted {
-        let Some(action) = command(&entry.command) else {
+    for entry in &wanted.1 {
+        let Some(action) = command(set, &entry.command) else {
             continue;
         };
         let places = places(action, &defaults);
@@ -622,10 +705,11 @@ fn apply(cx: &mut App) {
     let kept: Vec<KeyBinding> = defaults
         .into_iter()
         .filter(|d| {
-            let is_command = COMMANDS.iter().any(|(_, a)| a.partial_eq(d.action()));
+            let is_command = commands(set).any(|(_, a)| a.partial_eq(d.action()));
             let given_keys = wanted
+                .1
                 .iter()
-                .any(|e| command(&e.command).is_some_and(|a| a.partial_eq(d.action())));
+                .any(|e| command(set, &e.command).is_some_and(|a| a.partial_eq(d.action())));
             let taken = own
                 .iter()
                 .any(|o| same_strokes(o, d) && o.predicate() == d.predicate());
@@ -658,6 +742,23 @@ fn places(
         )));
     }
     places
+}
+
+/// Whether `vim`, a binding of the vim set, takes the place of `default`:
+/// it has the same keystrokes or ones that start with `default`'s, and both
+/// work in one place where commands are used.
+pub(crate) fn overrides(vim: &KeyBinding, default: &KeyBinding) -> bool {
+    let (vim_strokes, strokes) = (vim.keystrokes(), default.keystrokes());
+    let starts = strokes.len() <= vim_strokes.len()
+        && strokes.iter().zip(vim_strokes).all(|(d, v)| {
+            let (d, v) = (d.as_keystroke(), v.as_keystroke());
+            d.modifiers == v.modifiers && d.key == v.key
+        });
+    starts
+        && stacks().iter().any(|stack| {
+            works_in(vim.predicate().as_deref(), stack)
+                && works_in(default.predicate().as_deref(), stack)
+        })
 }
 
 /// Whether `a` and `b` are bound to the same keystrokes.
@@ -703,6 +804,12 @@ mod tests {
                 "{label} has no name in the settings file"
             );
         }
+        for (label, action) in palette::VIM {
+            assert!(
+                VIM_COMMANDS.iter().any(|(_, a)| a.partial_eq(*action)),
+                "{label} has no name in [vim_keys]"
+            );
+        }
     }
 
     #[gpui_kit::test]
@@ -742,11 +849,9 @@ mod tests {
 
     #[test]
     fn command_names_are_unique() {
-        for (ix, (name, _)) in COMMANDS.iter().enumerate() {
-            assert!(
-                !COMMANDS[ix + 1..].iter().any(|(n, _)| n == name),
-                "{name} twice"
-            );
+        let names: Vec<&str> = commands(KeySet::Vim).map(|&(n, _)| n).collect();
+        for (ix, name) in names.iter().enumerate() {
+            assert!(!names[ix + 1..].contains(name), "{name} twice");
         }
     }
 }

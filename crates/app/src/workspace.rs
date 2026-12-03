@@ -28,6 +28,7 @@ use crate::{
     finder::{self, Finder},
     fonts,
     jobs::{self, JobDone, Jobs, ToggleJobs},
+    keys,
     palette::{self, Palette},
     pane::{self, Changed, Moved, Pane},
     rename_list::{self, RenameList},
@@ -580,10 +581,19 @@ impl Workspace {
         };
         let entries = if self.jobs.focus_handle(cx).is_focused(window) {
             palette::JOBS.to_vec()
-        } else if Store::get(cx).switch(&TABS) {
-            palette::LIST.iter().chain(palette::TABS).copied().collect()
         } else {
-            palette::LIST.to_vec()
+            let tabs = if Store::get(cx).switch(&TABS) {
+                palette::TABS
+            } else {
+                &[]
+            };
+            let vim = if keys::vim(cx) { palette::VIM } else { &[] };
+            palette::LIST
+                .iter()
+                .chain(tabs)
+                .chain(vim)
+                .copied()
+                .collect()
         };
         self.palette = Some(Palette::open(entries, origin, window, cx));
         cx.notify();

@@ -2,17 +2,38 @@
 //! or "Mod+D", and as GPUI binds them, such as `ctrl-shift-n`.
 
 /// The key `written` in GPUI's spelling: modifiers in GPUI's order, then
-/// the key, all lower case. `Mod` is Cmd on a Mac and Ctrl elsewhere.
+/// the key, all lower case. `Mod` is Cmd on a Mac and Ctrl elsewhere. A
+/// letter written alone keeps its case, so "G" is Shift+G; with a modifier,
+/// case doesn't matter. Keys separated by spaces are a sequence, pressed one
+/// after the other: "Ctrl+W h" gives `ctrl-w h`.
 ///
 /// # Errors
 ///
 /// What's wrong with `written`, in words for the settings file's problem
-/// line: no key, an unknown modifier or key, or more than one keystroke.
+/// line: no key, or an unknown modifier or key.
 pub fn gpui(written: &str) -> Result<String, String> {
     let trimmed = written.trim();
     if trimmed.is_empty() {
         return Err("no key given".into());
     }
+    // Key names such as "Page Down" hold a space, so a sequence is only
+    // what doesn't read as one key.
+    one_key(trimmed, written).or_else(|error| {
+        if !trimmed.contains(char::is_whitespace) {
+            return Err(error);
+        }
+        let keys: Result<Vec<_>, _> = trimmed
+            .split_whitespace()
+            .map(|key| one_key(key, written))
+            .collect();
+        Ok(keys?.join(" "))
+    })
+}
+
+/// `key`, one keystroke, in GPUI's spelling; errors quote `written`, the
+/// whole text it came from.
+fn one_key(key: &str, written: &str) -> Result<String, String> {
+    let trimmed = key;
     // GPUI's own spelling joins with `-`, people's with `+`.
     let (modifiers, key) = match split(trimmed, '-') {
         (modifiers, key)
@@ -24,9 +45,6 @@ pub fn gpui(written: &str) -> Result<String, String> {
     };
     let (mut ctrl, mut alt, mut cmd, mut shift) = (false, false, false, false);
     for written_modifier in &modifiers {
-        if written_modifier.contains(char::is_whitespace) {
-            return Err(format!("\"{written}\": one key at a time"));
-        }
         match modifier(written_modifier) {
             Some(Modifier::Ctrl) => ctrl = true,
             Some(Modifier::Alt) => alt = true,
@@ -52,9 +70,6 @@ pub fn gpui(written: &str) -> Result<String, String> {
         "pgup" | "page up" => "pageup",
         "pgdn" | "page down" => "pagedown",
         name if NAMED.contains(&name) || is_function_key(name) || name.chars().count() == 1 => name,
-        _ if key.contains(char::is_whitespace) => {
-            return Err(format!("\"{written}\": one key at a time"));
-        }
         _ => return Err(format!("\"{written}\": {key} isn't a key")),
     };
     let mut gpui = String::new();
@@ -68,6 +83,13 @@ pub fn gpui(written: &str) -> Result<String, String> {
             gpui.push_str(name);
         }
     }
+    let mut letter = key.chars();
+    match (letter.next(), letter.next()) {
+        (Some(letter), None) if modifiers.is_empty() && letter.is_uppercase() => {
+            gpui.push_str("shift-");
+        }
+        _ => {}
+    }
     gpui.push_str(name);
     Ok(gpui)
 }
@@ -76,8 +98,17 @@ pub fn gpui(written: &str) -> Result<String, String> {
 /// "Mod+Shift+N". The modifier `Mod` stands for (Cmd on a Mac, Ctrl
 /// elsewhere) is written as `Mod`, so the file means the same on every OS.
 /// GPUI's names for the Windows or Super key, `win` and `super`, are
-/// written as `Win`.
+/// written as `Win`. A letter alone is written as typed: `g` as "g",
+/// `shift-g` as "G". A sequence is written key by key, separated by spaces.
 pub fn written(gpui: &str) -> String {
+    gpui.split(' ')
+        .map(written_key)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One keystroke `gpui` as the settings file writes it.
+fn written_key(gpui: &str) -> String {
     let mut rest = gpui;
     let (mut ctrl, mut alt, mut cmd, mut shift) = (false, false, false, false);
     // A `-` at the end, or alone, is the key.
@@ -104,6 +135,13 @@ pub fn written(gpui: &str) -> String {
         }
         key => key.to_uppercase(),
     };
+    let mut letter = rest.chars();
+    if let (Some(letter), None) = (letter.next(), letter.next())
+        && letter.is_alphabetic()
+        && !(ctrl || alt || cmd)
+    {
+        return if shift { key } else { rest.to_owned() };
+    }
     let mac = cfg!(target_os = "macos");
     let mut written = String::new();
     for (on, name) in [
@@ -303,6 +341,10 @@ mod tests {
             "cmd->",
             "shift-pagedown",
             "?",
+            "shift-g",
+            "g",
+            "g l",
+            "ctrl-w h",
         ] {
             assert_eq!(gpui(&written(key)).unwrap(), key, "{}", written(key));
         }
@@ -323,13 +365,35 @@ mod tests {
             gpui("Ctrl+Foo").unwrap_err(),
             "\"Ctrl+Foo\": Foo isn't a key"
         );
-        assert_eq!(
-            gpui("Ctrl+K Ctrl+C").unwrap_err(),
-            "\"Ctrl+K Ctrl+C\": one key at a time"
-        );
+        assert_eq!(gpui("g Foo").unwrap_err(), "\"g Foo\": Foo isn't a key");
         assert_eq!(
             gpui("Ctrl+A+B").unwrap_err(),
             "\"Ctrl+A+B\": A isn't a modifier"
         );
+    }
+
+    #[test]
+    fn sequences_are_keys_separated_by_spaces() {
+        assert_eq!(gpui("g l").unwrap(), "g l");
+        assert_eq!(gpui("Space Tab Tab").unwrap(), "space tab tab");
+        assert_eq!(gpui("Ctrl+W h").unwrap(), "ctrl-w h");
+        assert_eq!(gpui("Mod+K Mod+S").unwrap(), format!("{MOD}-k {MOD}-s"));
+    }
+
+    #[test]
+    fn bare_letters_keep_their_case() {
+        assert_eq!(gpui("G").unwrap(), "shift-g");
+        assert_eq!(gpui("g").unwrap(), "g");
+        assert_eq!(gpui("Space s C").unwrap(), "space s shift-c");
+    }
+
+    #[test]
+    fn letters_and_sequences_are_written_as_vim_writes_them() {
+        assert_eq!(written("r"), "r");
+        assert_eq!(written("shift-g"), "G");
+        assert_eq!(written("g l"), "g l");
+        assert_eq!(written(&format!("{MOD}-w h")), "Mod+W h");
+        assert_eq!(written("space tab tab"), "Space Tab Tab");
+        assert_eq!(written(&format!("{MOD}-shift-g")), "Mod+Shift+G");
     }
 }

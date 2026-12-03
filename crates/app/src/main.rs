@@ -29,6 +29,7 @@ mod settings;
 mod settings_screen;
 mod theme;
 mod viewer;
+mod vim_keys;
 mod watch;
 mod workspace;
 

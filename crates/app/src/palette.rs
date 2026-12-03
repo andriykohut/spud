@@ -10,12 +10,11 @@ use gpui_kit::{
     component::{
         command::{Command, CommandItem, CommandState},
         h_flex,
-        kbd::Kbd,
     },
     *,
 };
 
-use crate::{jobs, pane, settings_screen, theme, workspace};
+use crate::{jobs, keys, pane, settings_screen, theme, workspace};
 
 /// A command as the palette lists it: its name and the action it runs.
 pub type Entry = (&'static str, &'static dyn Action);
@@ -84,6 +83,18 @@ pub const TABS: &[Entry] = &[
     ("Close tab", &pane::CloseTab),
     ("Next tab", &pane::NextTab),
     ("Previous tab", &pane::PreviousTab),
+];
+
+/// What the palette also offers from a file list while the vim keys are on.
+pub const VIM: &[Entry] = &[
+    ("Down", &pane::vim::Down),
+    ("Up", &pane::vim::Up),
+    ("Half a page down", &pane::vim::HalfPageDown),
+    ("Half a page up", &pane::vim::HalfPageUp),
+    ("A page down", &pane::vim::PageDown),
+    ("A page up", &pane::vim::PageUp),
+    ("First item", &pane::vim::First),
+    ("Last item", &pane::vim::Last),
 ];
 
 /// What the palette offers from the jobs drawer.
@@ -158,10 +169,10 @@ impl Palette {
         self.shown = ranked(&self.entries, &self.query, recent);
         let list = theme::popup_list(Command::new(&self.state), window, cx);
         let items = self.shown.iter().enumerate().map(|(i, &(name, action))| {
-            let stroke = window
+            let shown = window
                 .highest_precedence_binding_for_action_in(action, &self.origin)
-                .and_then(|b| b.keystrokes().first().map(|k| k.as_keystroke().clone()));
-            let key = stroke.as_ref().map(Kbd::format).unwrap_or_default();
+                .map(|b| keys::show_binding(&b));
+            let key = shown.clone().unwrap_or_default();
             CommandItem::new().label(name).child(move |_, cx| {
                 h_flex()
                     .id(("command", i))
@@ -169,9 +180,7 @@ impl Palette {
                     .w_full()
                     .justify_between()
                     .child(name)
-                    .children(
-                        (stroke.as_ref()).map(|stroke| theme::key_hint(Kbd::format(stroke), cx)),
-                    )
+                    .children(shown.clone().map(|shown| theme::key_hint(shown, cx)))
                     .test_support()
             })
         });

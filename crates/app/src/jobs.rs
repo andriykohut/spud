@@ -18,7 +18,7 @@ use std::{
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    component::{ActiveTheme as _, h_flex, kbd::Kbd, v_flex},
+    component::{ActiveTheme as _, h_flex, v_flex},
     *,
 };
 use spud_core::{
@@ -31,7 +31,7 @@ use spud_core::{
 use crate::layout::{content_width, text_width};
 use crate::pane::{Origin, folder_name};
 use crate::theme as ink;
-use crate::{settings_screen, workspace};
+use crate::{keys, settings_screen, workspace};
 
 actions!(
     jobs,
@@ -225,7 +225,7 @@ impl Jobs {
     fn key_cap(&self, action: &dyn Action, window: &Window, cx: &App) -> Option<(String, Div)> {
         let binding =
             window.highest_precedence_binding_for_action_in(action, self.hints_at.as_ref()?)?;
-        let key = Kbd::format(binding.keystrokes().first()?.as_keystroke());
+        let key = keys::show_binding(&binding);
         let cap = ink::key_hint(key.clone(), cx);
         Some((key, cap))
     }

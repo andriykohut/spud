@@ -15,7 +15,6 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, h_flex,
         input::{InputEvent, InputState, MoveDown},
-        kbd::Kbd,
         v_flex,
     },
     *,
@@ -216,8 +215,10 @@ impl SettingsScreen {
                 .filter(move |s| s.page == page)
                 .map(Row::Setting)
         };
+        let vim = keys::vim(cx);
         let commands = keys::listed()
             .into_iter()
+            .filter(move |l| vim || !l.vim_only)
             .map(Row::Command)
             .chain(keys::FIXED.iter().map(Row::Fixed));
         if query.is_empty() {
@@ -609,7 +610,8 @@ impl Render for SettingsScreen {
                 }
                 Row::Command(command) => {
                     let given = store.settings.keys().iter().any(|k| {
-                        keys::command(&k.command).is_some_and(|a| a.partial_eq(command.action))
+                        keys::command(store.settings.key_set(), &k.command)
+                            .is_some_and(|a| a.partial_eq(command.action))
                     });
                     let waiting = self
                         .waiting
@@ -900,9 +902,14 @@ fn found_by(query: &str, label: &str, keys: &[String]) -> bool {
 
 /// `key`, in GPUI's spelling, as spud shows it.
 fn shown_key(key: &str, cx: &App) -> String {
-    Keystroke::parse_with_os(key, cx.platform_info().os)
-        .map(|k| Kbd::format(&k))
-        .unwrap_or_else(|_| key.into())
+    key.split(' ')
+        .map(|stroke| {
+            Keystroke::parse_with_os(stroke, cx.platform_info().os)
+                .map(|k| keys::show(&k))
+                .unwrap_or_else(|_| stroke.into())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `path` with the home folder written as `~`.

@@ -45,10 +45,13 @@ use crate::layout::{content_width, margin, text_width};
 use crate::theme as ink;
 use crate::{
     jobs::{Jobs, Last},
+    keys,
     settings::{FILE, Store},
     watch::watch,
     workspace,
 };
+
+pub(crate) mod vim;
 
 actions!(
     pane,
@@ -1059,6 +1062,8 @@ pub struct Pane {
     note: Option<SharedString>,
     find: String,
     last_key: Instant,
+    /// The count typed before a vim key, such as the 5 of `5j`.
+    count: Option<usize>,
     prompt: Option<Prompt>,
     prompt_focus: FocusHandle,
     /// The text field in the bottom bar and what it's for.
@@ -1084,6 +1089,7 @@ pub struct Pane {
     _travel: Task<()>,
     _changes: Task<()>,
     _prompt_blur: Subscription,
+    _count: Subscription,
 }
 
 impl Pane {
@@ -1190,6 +1196,14 @@ impl Pane {
             }
         });
 
+        // A count is for the command it's typed before; any other key that
+        // ends a command drops it. Observers run after that command took it.
+        let count = cx.observe_keystrokes(|this, event, _, _| {
+            if vim::digit(&event.keystroke).is_none() {
+                this.count = None;
+            }
+        });
+
         let next_tab = tabs.len() as u64;
         let mut this = Self {
             dir: dir.clone(),
@@ -1206,6 +1220,7 @@ impl Pane {
             note: None,
             find: String::new(),
             last_key: Instant::now(),
+            count: None,
             prompt: None,
             prompt_focus,
             bar: None,
@@ -1221,6 +1236,7 @@ impl Pane {
             _travel: Task::ready(()),
             _changes: changes,
             _prompt_blur: prompt_blur,
+            _count: count,
         };
         this.list(dir, select, row, HashSet::new(), false, cx);
         this
@@ -2752,6 +2768,11 @@ impl Pane {
         {
             return;
         }
+        // With the vim keys, letters are commands and digits count.
+        if keys::vim(cx) {
+            self.count_digit(ks, cx);
+            return;
+        }
         let typed = if ks.key == "space" {
             Some(" ")
         } else {
@@ -2957,6 +2978,7 @@ impl Render for Pane {
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::parent))
+            .map(|list| Self::vim_moves(list, cx))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.travel(Way::Back, cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.travel(Way::Forward, cx)))
             .on_action(cx.listener(Self::bookmark_this_folder))
@@ -3895,6 +3917,8 @@ mod tests {
         state::{Start, State},
     };
     use std::{collections::HashMap, fs};
+
+    mod vim;
 
     /// What the UI should call the place deleted items go to here.
     #[cfg(any(windows, target_os = "linux"))]
@@ -7527,7 +7551,10 @@ mod tests {
         let mut ui = Ui::open(cx, "settings-open");
         ui.press("secondary-,");
         assert!(ui.shows("settings"));
-        assert_eq!(ui.settings_rows(), ["Reopen where I left off: on"]);
+        assert_eq!(
+            ui.settings_rows(),
+            ["Reopen where I left off: on", "Keys: Default"]
+        );
         ui.press("escape");
         assert!(!ui.shows("settings"));
         assert_eq!(
@@ -7550,7 +7577,10 @@ mod tests {
     fn space_flips_a_switch_and_the_file_holds_it(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "settings-flip");
         ui.press("secondary-, down space");
-        assert_eq!(ui.settings_rows(), ["Reopen where I left off: off"]);
+        assert_eq!(
+            ui.settings_rows(),
+            ["Reopen where I left off: off", "Keys: Default"]
+        );
         assert!(
             ui.settings_file().contains("[general]\nreopen = false\n"),
             "{}",
@@ -7575,7 +7605,10 @@ mod tests {
     fn delete_puts_a_setting_back_and_takes_its_line_out(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "settings-reset");
         ui.press("secondary-, down space delete");
-        assert_eq!(ui.settings_rows(), ["Reopen where I left off: on"]);
+        assert_eq!(
+            ui.settings_rows(),
+            ["Reopen where I left off: on", "Keys: Default"]
+        );
         assert!(
             !ui.settings_file().contains("reopen"),
             "{}",
@@ -7593,7 +7626,10 @@ mod tests {
                 window.click_with_modifiers(("setting", 0usize), NONE, cx);
             })
             .unwrap();
-        assert_eq!(ui.settings_rows(), ["Reopen where I left off: off"]);
+        assert_eq!(
+            ui.settings_rows(),
+            ["Reopen where I left off: off", "Keys: Default"]
+        );
     }
 
     #[gpui_kit::test]
@@ -7604,7 +7640,10 @@ mod tests {
         ui.press("secondary-,").type_text("on top");
         assert_eq!(ui.settings_rows(), ["Folders on top: on"]);
         ui.press("escape");
-        assert_eq!(ui.settings_rows(), ["Reopen where I left off: on"]);
+        assert_eq!(
+            ui.settings_rows(),
+            ["Reopen where I left off: on", "Keys: Default"]
+        );
         assert!(!ui.press("escape").shows("settings"));
     }
 
@@ -7641,7 +7680,10 @@ mod tests {
         let mut ui = Ui::open(cx, "settings-up");
         // Space in the search types a space; in the list it would flip the setting.
         ui.press("secondary-, down up space");
-        assert_eq!(ui.settings_rows(), ["Reopen where I left off: on"]);
+        assert_eq!(
+            ui.settings_rows(),
+            ["Reopen where I left off: on", "Keys: Default"]
+        );
         ui.type_text("default");
         assert_eq!(ui.settings_rows(), ["Default sort: Name A→Z"]);
     }
@@ -7675,7 +7717,7 @@ mod tests {
         ui.press("secondary-, down space");
         assert_eq!(
             ui.settings_rows(),
-            ["Reopen where I left off: off"],
+            ["Reopen where I left off: off", "Keys: Default"],
             "applies unsaved"
         );
         assert!(ui.label_of("settings-warning").contains("aren't saved"));
@@ -9313,7 +9355,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn jobs_drawer_commands_take_keys_too(cx: &mut TestAppContext) {
-        let mut ui = Ui::open_in_set(cx, sample_dir("keys-jobs"), "[keys]\nskip = \"X\"\n");
+        let mut ui = Ui::open_in_set(cx, sample_dir("keys-jobs"), "[keys]\nskip = \"x\"\n");
         fs::write(ui.other.join("a.txt"), "old file").unwrap();
         ui.press("down alt-c enter").press("secondary-j x");
         assert_eq!(ui.other_says("a.txt"), "old file");
@@ -9433,7 +9475,7 @@ mod tests {
         let mut ui = Ui::open(cx, "help-jobs");
         ui.press("f1");
         let rows = ui.key_rows();
-        assert!(rows.contains(&"Skip: S".to_string()), "{rows:?}");
+        assert!(rows.contains(&"Skip: s".to_string()), "{rows:?}");
         assert_eq!(rows.iter().filter(|r| r.starts_with("Undo: ")).count(), 1);
     }
 
@@ -9795,7 +9837,7 @@ mod tests {
     fn a_key_used_only_in_the_jobs_drawer_is_free_in_the_file_list(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "set-key-jobs-only");
         on_command(&mut ui, "Rename").press("enter o");
-        assert_eq!(ui.key_row("Rename"), "Rename: O");
+        assert_eq!(ui.key_row("Rename"), "Rename: o");
     }
 
     #[gpui_kit::test]
@@ -9804,7 +9846,7 @@ mod tests {
         on_command(&mut ui, "Skip").press("enter o");
         assert_eq!(
             ui.key_row("Skip"),
-            "Skip: O is Overwrite's. Enter take it \u{b7} Esc keep"
+            "Skip: o is Overwrite's. Enter take it \u{b7} Esc keep"
         );
     }
 

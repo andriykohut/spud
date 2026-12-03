@@ -103,6 +103,18 @@ pub const REOPEN: Setting = Setting {
     words: "restore session last folders window startup launch",
 };
 
+/// Which keys spud answers to: its own, or a set that works like LazyVim.
+pub const KEY_SET: Setting = Setting {
+    key: "keys",
+    page: Page::General,
+    label: "Keys",
+    kind: Kind::Choice {
+        options: &[("default", "Default"), ("vim", "Vim")],
+        default: 0,
+    },
+    words: "vim lazyvim hjkl keymap bindings preset",
+};
+
 pub const SHOW_HIDDEN: Setting = Setting {
     key: "show_hidden",
     page: Page::Files,
@@ -230,8 +242,9 @@ pub const SKIP: &str = "skip";
 pub const DEFAULT_SKIP: [&str; 4] = [".git", ".hg", ".svn", "node_modules"];
 
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 12] = [
+pub const ALL: [&Setting; 13] = [
     &REOPEN,
+    &KEY_SET,
     &SHOW_HIDDEN,
     &FOLDERS_ON_TOP,
     &DEFAULT_SORT,
@@ -355,8 +368,30 @@ impl fmt::Display for Problem {
     }
 }
 
-/// The table of the settings file that gives commands their own keys.
+/// The table of the settings file that gives commands their own keys in
+/// the default set.
 pub const KEYS: &str = "keys";
+
+/// The table of the settings file that gives commands their own keys in
+/// the vim set.
+pub const VIM_KEYS: &str = "vim_keys";
+
+/// A set of keys spud can answer to, as [`KEY_SET`] picks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySet {
+    Default,
+    Vim,
+}
+
+impl KeySet {
+    /// The settings file's table of the commands' own keys in this set.
+    pub fn table(self) -> &'static str {
+        match self {
+            KeySet::Default => KEYS,
+            KeySet::Vim => VIM_KEYS,
+        }
+    }
+}
 
 /// The keys the settings file gives a command, which replace its default ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,8 +424,10 @@ pub struct Bookmark {
 pub struct Settings {
     /// The values that differ from their defaults, by [`Setting::name`].
     values: HashMap<String, Value>,
-    /// The commands given their own keys, in the file's order.
+    /// The commands given their own keys in the default set, in the file's order.
     keys: Vec<CommandKeys>,
+    /// The same for the vim set.
+    vim_keys: Vec<CommandKeys>,
     /// In the file's order.
     bookmarks: Vec<Bookmark>,
     /// The file's `find.skip` lines; `None` without it.
@@ -398,9 +435,26 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The commands the file gives their own keys, in the file's order.
+    /// The commands the file gives their own keys in the set that's on,
+    /// in the file's order.
     pub fn keys(&self) -> &[CommandKeys] {
-        &self.keys
+        self.keys_in(self.key_set())
+    }
+
+    /// The commands the file gives their own keys in `set`, in the file's order.
+    pub fn keys_in(&self, set: KeySet) -> &[CommandKeys] {
+        match set {
+            KeySet::Default => &self.keys,
+            KeySet::Vim => &self.vim_keys,
+        }
+    }
+
+    /// The set of keys that's on.
+    pub fn key_set(&self) -> KeySet {
+        match self.choice(&KEY_SET) {
+            "vim" => KeySet::Vim,
+            _ => KeySet::Default,
+        }
     }
 
     /// The bookmarks, in the file's order.
@@ -497,13 +551,18 @@ impl Settings {
     }
 
     /// Gives `command` the keys `written` as the file writes them, as a
-    /// `[keys]` line would, or with `None` takes its line out so its
-    /// default keys apply. A key that can't be read is left out.
+    /// line in the table of the set that's on would, or with `None` takes
+    /// its line out so its default keys apply. A key that can't be read is
+    /// left out.
     pub fn set_keys(&mut self, command: &str, written: Option<&[String]>) {
-        let at = self.keys.iter().position(|k| k.command == command);
+        let own = match self.key_set() {
+            KeySet::Default => &mut self.keys,
+            KeySet::Vim => &mut self.vim_keys,
+        };
+        let at = own.iter().position(|k| k.command == command);
         let Some(written) = written else {
             if let Some(at) = at {
-                self.keys.remove(at);
+                own.remove(at);
             }
             return;
         };
@@ -518,10 +577,10 @@ impl Settings {
             .collect();
         match at {
             Some(at) => {
-                self.keys[at].keys = keys;
-                self.keys[at].written = written;
+                own[at].keys = keys;
+                own[at].written = written;
             }
-            None => self.keys.push(CommandKeys {
+            None => own.push(CommandKeys {
                 command: command.into(),
                 keys,
                 written,
@@ -560,7 +619,14 @@ impl Settings {
                 });
                 continue;
             };
-            if table_name == KEYS {
+            if let Some(set) = [KeySet::Default, KeySet::Vim]
+                .into_iter()
+                .find(|set| set.table() == table_name)
+            {
+                let (own, kept) = match set {
+                    KeySet::Default => (&mut settings.keys, &previous.keys),
+                    KeySet::Vim => (&mut settings.vim_keys, &previous.vim_keys),
+                };
                 for (command, item) in table.iter() {
                     let line = line(
                         table
@@ -568,8 +634,8 @@ impl Settings {
                             .and_then(|k| k.span())
                             .or_else(|| item.span()),
                     );
-                    match read_keys(command, item) {
-                        Ok((keys, written)) => settings.keys.push(CommandKeys {
+                    match read_keys(table_name, command, item) {
+                        Ok((keys, written)) => own.push(CommandKeys {
                             command: command.into(),
                             keys,
                             written,
@@ -577,8 +643,7 @@ impl Settings {
                         }),
                         Err(message) => {
                             problems.push(Problem { line, message });
-                            let kept = previous.keys.iter().find(|k| k.command == command);
-                            settings.keys.extend(kept.cloned());
+                            own.extend(kept.iter().find(|k| k.command == command).cloned());
                         }
                     }
                 }
@@ -659,12 +724,16 @@ impl Settings {
     }
 }
 
-/// The keys `item` gives `command` in the settings file, in GPUI's
-/// spelling and as written.
-fn read_keys(command: &str, item: &Item) -> Result<(Vec<String>, Vec<String>), String> {
+/// The keys `item` gives `command` in the settings file's table `table`,
+/// in GPUI's spelling and as written.
+fn read_keys(
+    table: &str,
+    command: &str,
+    item: &Item,
+) -> Result<(Vec<String>, Vec<String>), String> {
     let not_keys = || {
         format!(
-            "`{KEYS}.{command}` is a key or a list of keys, such as \"F2\" or [\"F2\", \"Ctrl+R\"]"
+            "`{table}.{command}` is a key or a list of keys, such as \"F2\" or [\"F2\", \"Ctrl+R\"]"
         )
     };
     let written: Vec<&str> = match (item.as_str(), item.as_array()) {
@@ -677,7 +746,7 @@ fn read_keys(command: &str, item: &Item) -> Result<(Vec<String>, Vec<String>), S
     };
     let keys = written
         .iter()
-        .map(|key| crate::keys::gpui(key).map_err(|why| format!("`{KEYS}.{command}`: {why}")))
+        .map(|key| crate::keys::gpui(key).map_err(|why| format!("`{table}.{command}`: {why}")))
         .collect::<Result<_, _>>()?;
     Ok((keys, written.into_iter().map(Into::into).collect()))
 }
@@ -756,10 +825,11 @@ pub fn write(text: &str, setting: &Setting, value: Value) -> Result<String, Prob
     write_item(text, setting.page.table(), setting.key, item)
 }
 
-/// The settings file's `text` with `command` given the keys `written`, as
-/// in `rename = "F3"`, `rename = ["F3", "Mod+R"]` or `quick_preview = []`,
-/// changing only that line and keeping its comment. With `None` the line
-/// goes, and the `[keys]` header too once the table is empty, so the
+/// The settings file's `text` with `command` given the keys `written` in
+/// `set`'s table (`[keys]` or `[vim_keys]`), as in `rename = "F3"`,
+/// `rename = ["F3", "Mod+R"]` or `quick_preview = []`, changing only that
+/// line and keeping its comment. With `None` the line goes, and the
+/// table's header too once the table is empty, so the
 /// command's default keys apply. Empty `text` (no file yet) starts with
 /// [`HEADER`].
 ///
@@ -768,6 +838,7 @@ pub fn write(text: &str, setting: &Setting, value: Value) -> Result<String, Prob
 /// When `text` isn't TOML, with where.
 pub fn write_keys(
     text: &str,
+    set: KeySet,
     command: &str,
     written: Option<&[String]>,
 ) -> Result<String, Problem> {
@@ -779,7 +850,7 @@ pub fn write_keys(
                 .collect::<toml_edit::Array>(),
         ),
     });
-    write_item(text, KEYS, command, item)
+    write_item(text, set.table(), command, item)
 }
 
 /// The settings file's `text` with bookmark `name` listed on `dir` after
@@ -931,6 +1002,46 @@ mod tests {
 
     fn load(text: &str) -> (Settings, Vec<Problem>) {
         Settings::load(text, &Settings::default(), &|_| true).unwrap()
+    }
+
+    #[test]
+    fn vim_keys_are_their_own_table_and_apply_only_in_vim_mode() {
+        let (s, problems) = load("[keys]\nrename = \"F3\"\n[vim_keys]\nrename = \"R\"\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(s.key_set(), KeySet::Default);
+        assert_eq!(s.keys()[0].keys, ["f3"]);
+        let (s, _) = load(
+            "[general]\nkeys = \"vim\"\n[keys]\nrename = \"F3\"\n[vim_keys]\nrename = \"R\"\n",
+        );
+        assert_eq!(s.key_set(), KeySet::Vim);
+        assert_eq!(s.keys()[0].keys, ["shift-r"]);
+        assert_eq!(s.keys_in(KeySet::Default)[0].keys, ["f3"]);
+    }
+
+    #[test]
+    fn a_bad_vim_keys_line_names_its_table() {
+        let (_, problems) = load("[vim_keys]\nrename = 3\n");
+        assert!(
+            problems[0]
+                .message
+                .starts_with("`vim_keys.rename` is a key"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn set_keys_writes_the_active_sets_table() {
+        let mut s = load("[general]\nkeys = \"vim\"\n").0;
+        s.set_keys("rename", Some(&["g r".into()]));
+        assert_eq!(s.keys_in(KeySet::Vim)[0].keys, ["g r"]);
+        assert!(s.keys_in(KeySet::Default).is_empty());
+    }
+
+    #[test]
+    fn write_keys_writes_into_the_sets_table() {
+        let text = write_keys("", KeySet::Vim, "rename", Some(&["r".into()])).unwrap();
+        assert!(text.contains("[vim_keys]\nrename = \"r\""), "{text}");
+        assert!(!text.contains("[keys]"), "{text}");
     }
 
     #[test]
@@ -1100,7 +1211,7 @@ mod tests {
     fn writing_keys_gives_a_command_its_line() {
         let text = "[files]\nfolders_on_top = false\n";
 
-        let written = write_keys(text, "rename", Some(&["F3".into()])).unwrap();
+        let written = write_keys(text, KeySet::Default, "rename", Some(&["F3".into()])).unwrap();
 
         assert_eq!(
             written,
@@ -1111,8 +1222,14 @@ mod tests {
 
     #[test]
     fn several_keys_are_written_as_a_list_and_none_as_an_empty_one() {
-        let written = write_keys("", "rename", Some(&["F3".into(), "Mod+R".into()])).unwrap();
-        let written = write_keys(&written, "quick_preview", Some(&[])).unwrap();
+        let written = write_keys(
+            "",
+            KeySet::Default,
+            "rename",
+            Some(&["F3".into(), "Mod+R".into()]),
+        )
+        .unwrap();
+        let written = write_keys(&written, KeySet::Default, "quick_preview", Some(&[])).unwrap();
 
         assert_eq!(
             written,
@@ -1124,7 +1241,7 @@ mod tests {
     fn writing_keys_changes_only_that_line_and_keeps_comments() {
         let text = "# mine\n[keys]\n# why\nrename = \"F2\"   # mine\ndelete = \"Del\"\n";
 
-        let written = write_keys(text, "rename", Some(&["F3".into()])).unwrap();
+        let written = write_keys(text, KeySet::Default, "rename", Some(&["F3".into()])).unwrap();
 
         assert_eq!(
             written,
@@ -1136,14 +1253,14 @@ mod tests {
     fn taking_a_commands_keys_out_takes_its_line_and_an_emptied_table() {
         let text = "[general]\nreopen = false\n\n[keys]\nrename = \"F3\"\n";
 
-        let written = write_keys(text, "rename", None).unwrap();
+        let written = write_keys(text, KeySet::Default, "rename", None).unwrap();
 
         assert_eq!(written, "[general]\nreopen = false\n");
     }
 
     #[test]
     fn a_file_that_is_not_toml_gets_no_keys_written() {
-        assert!(write_keys("[keys\n", "rename", None).is_err());
+        assert!(write_keys("[keys\n", KeySet::Default, "rename", None).is_err());
     }
 
     #[test]
