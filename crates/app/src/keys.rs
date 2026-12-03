@@ -59,6 +59,7 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("settings", &settings_screen::OpenSettings),
     ("show_keys", &settings_screen::ShowKeys),
     ("open_the_settings_file", &settings_screen::OpenSettingsFile),
+    ("quit", &workspace::Quit),
     ("new_tab", &pane::NewTab),
     ("open_in_a_new_tab", &pane::OpenInNewTab),
     ("close_tab", &pane::CloseTab),

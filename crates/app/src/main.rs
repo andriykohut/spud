@@ -19,6 +19,8 @@ mod icon;
 mod jobs;
 mod keys;
 mod layout;
+#[cfg(target_os = "macos")]
+mod menu;
 mod opener;
 mod palette;
 mod pane;
@@ -68,6 +70,8 @@ fn main() {
             viewer::bind_keys(cx);
             rename_list::bind_keys(cx);
             settings_screen::bind_keys(cx);
+            #[cfg(target_os = "macos")]
+            menu::set(cx);
             // After every default key, which the settings file's keys build on.
             keys::follow(cx);
             cx.on_window_closed(|cx, _| {
@@ -105,10 +109,22 @@ fn main() {
                 ..TitleBar::window_options()
             };
             let state_file = state_file.clone();
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| Workspace::new(start, state_file, window, cx))
             })
             .expect("failed to open window");
+            // The workspace hears Quit only through what has the focus inside it, and the
+            // quit key and the Mac's menu work with nothing focused too.
+            cx.on_action(move |_: &workspace::Quit, cx| {
+                let workspace = workspace.clone();
+                // An action runs while its window is being updated, which can't be updated
+                // again until that ends.
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        workspace.update(cx, |this, cx| this.quit(&workspace::Quit, window, cx))
+                    });
+                });
+            });
             cx.activate(true);
         });
 }
