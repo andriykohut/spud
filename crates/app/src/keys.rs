@@ -100,6 +100,13 @@ pub const VIM_COMMANDS: &[(&str, &dyn Action)] = &[
     ("page_up", &pane::vim::PageUp),
     ("first_item", &pane::vim::First),
     ("last_item", &pane::vim::Last),
+    ("visual_mode", &pane::vim::Visual),
+    ("mark_or_unmark_and_move_up", &pane::vim::ToggleMarkUp),
+    ("left_pane", &workspace::LeftPane),
+    ("right_pane", &workspace::RightPane),
+    ("find_in_this_folder", &pane::vim::Find),
+    ("next_match", &pane::vim::NextMatch),
+    ("previous_match", &pane::vim::PreviousMatch),
 ];
 
 /// The commands `set`'s table of the settings file can name.
@@ -762,7 +769,7 @@ pub(crate) fn overrides(vim: &KeyBinding, default: &KeyBinding) -> bool {
 }
 
 /// Whether `a` and `b` are bound to the same keystrokes.
-fn same_strokes(a: &KeyBinding, b: &KeyBinding) -> bool {
+pub(crate) fn same_strokes(a: &KeyBinding, b: &KeyBinding) -> bool {
     let strokes = |binding: &KeyBinding| -> Vec<(Modifiers, String)> {
         binding
             .keystrokes()

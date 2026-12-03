@@ -17,6 +17,7 @@ mod finder;
 mod fonts;
 mod icon;
 mod jobs;
+mod key_menu;
 mod keys;
 mod layout;
 #[cfg(target_os = "macos")]

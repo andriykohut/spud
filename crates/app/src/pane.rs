@@ -8,7 +8,7 @@
 use std::{
     collections::HashSet,
     io, mem,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     path::{Component, MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
@@ -111,7 +111,7 @@ const CONTEXT: &str = "Pane";
 pub(crate) const LIST: &str = "Pane > DataTable";
 const PROMPT: &str = "Prompt";
 /// A text field for a file or folder name: the rename field in a row, or the new-folder bar.
-const FIELD: &str = "NameField";
+pub(crate) const FIELD: &str = "NameField";
 /// The copy or move bar, around its text field.
 const TRANSFER_BAR: &str = "TransferBar";
 /// The path bar while a path is being typed in it.
@@ -294,6 +294,11 @@ struct Files {
     sort: Sort,
     /// The folder row lit as where files dragged over the pane would go.
     drop_row: Option<usize>,
+    /// Where visual mode started its range, which runs from here to the
+    /// cursor; `None` outside visual mode.
+    visual: Option<usize>,
+    /// The text the `/` line looks for, whose match the cursor row lights.
+    found: Option<String>,
     /// The pane, told when a header is clicked, when files are dragged over
     /// a folder row, and when a drag out of the window fails.
     pane: WeakEntity<Pane>,
@@ -301,6 +306,18 @@ struct Files {
 
 /// The rows' height, at the default text size.
 const ROW_HEIGHT: f32 = 22.;
+
+impl Files {
+    /// The rows of the visual range when the cursor is on `cursor`, in
+    /// order; `None` outside visual mode or with no rows. A range whose
+    /// start is past the listing's end, after a refresh dropped rows, starts
+    /// at the last row.
+    fn range(&self, cursor: Option<usize>) -> Option<RangeInclusive<usize>> {
+        let last = self.entries.len().checked_sub(1)?;
+        let (start, cursor) = (self.visual?.min(last), cursor?.min(last));
+        Some(start.min(cursor)..=start.max(cursor))
+    }
+}
 
 impl TableDelegate for Files {
     fn columns_count(&self, _: &App) -> usize {
@@ -535,6 +552,18 @@ impl TableDelegate for Files {
                 .filter(|_| !e.hidden)
                 .map(|at| (at..e.name.len(), faded))
         };
+        let found = (self.found.as_deref())
+            .filter(|_| self.cursor == Some(row_ix))
+            .and_then(|typed| vim::match_range(&e.name, typed))
+            .map(|range| {
+                let lit = HighlightStyle {
+                    color: Some(theme.background),
+                    background_color: Some(theme.blue),
+                    ..Default::default()
+                };
+                (range, lit)
+            });
+        let highlights = vim::with_match(slash, found);
         let text = if e.is_dir {
             format!("{}/", e.name)
         } else {
@@ -554,7 +583,7 @@ impl TableDelegate for Files {
                     .when(e.is_dir, |name| {
                         name.text_overflow(TextOverflow::Truncate("…/".into()))
                     })
-                    .child(StyledText::new(text).with_highlights(slash)),
+                    .child(StyledText::new(text).with_highlights(highlights)),
             )
             .when(e.is_dir, |name| name.font_weight(FontWeight::MEDIUM));
         // A hidden item's name draws quiet and a cut row dimmed; the labels say why.
@@ -621,6 +650,20 @@ impl TableDelegate for Files {
                         .bg(tick),
                 )
             })
+            .when(
+                self.range(self.cursor)
+                    .is_some_and(|range| range.contains(&row_ix)),
+                |row| {
+                    row.child(
+                        div()
+                            .id(("in-range", row_ix))
+                            .test_support()
+                            .absolute()
+                            .inset_0()
+                            .bg(marked.opacity(0.12)),
+                    )
+                },
+            )
             .when(self.marks.is_marked(row_ix), |row| {
                 row.child(
                     div()
@@ -669,6 +712,7 @@ impl TableDelegate for Files {
                     let anchor = table.selected_row().unwrap_or(row_ix);
                     let files = table.delegate_mut();
                     files.press = Some((row_ix, ev.position));
+                    files.visual = None;
                     if ev.modifiers.secondary(cx) {
                         files.marks.toggle(row_ix);
                     } else if ev.modifiers.shift {
@@ -1064,6 +1108,12 @@ pub struct Pane {
     last_key: Instant,
     /// The count typed before a vim key, such as the 5 of `5j`.
     count: Option<usize>,
+    /// The vim keys' `/` line while it's open.
+    find_line: Option<vim::FindLine>,
+    /// The text of the last `/` search, which `n` and `N` look for again.
+    last_find: Option<String>,
+    /// What `n` or `N` looked for, shown on the `/` line until the next key.
+    found: Option<String>,
     prompt: Option<Prompt>,
     prompt_focus: FocusHandle,
     /// The text field in the bottom bar and what it's for.
@@ -1138,6 +1188,8 @@ impl Pane {
             scale: 1.,
             sort,
             drop_row: None,
+            visual: None,
+            found: None,
             pane: cx.weak_entity(),
         };
         // A click on a header sorts by its column; selecting the column would take the cursor
@@ -1198,9 +1250,20 @@ impl Pane {
 
         // A count is for the command it's typed before; any other key that
         // ends a command drops it. Observers run after that command took it.
-        let count = cx.observe_keystrokes(|this, event, _, _| {
+        // Visual mode lasts through moves in this pane; a range command has
+        // acted on the range by now, and other commands don't read it.
+        let count = cx.observe_keystrokes(|this, event, window, cx| {
             if vim::digit(&event.keystroke).is_none() {
                 this.count = None;
+            }
+            let moved = event.action.as_deref().is_some_and(vim::keeps_visual)
+                && this.focus_handle(cx).is_focused(window);
+            if event.action.is_some() && !moved {
+                this.end_visual(cx);
+            }
+            let found_again = event.action.as_deref().is_some_and(vim::finds_again);
+            if !found_again && this.found.take().is_some() {
+                cx.notify();
             }
         });
 
@@ -1221,6 +1284,9 @@ impl Pane {
             find: String::new(),
             last_key: Instant::now(),
             count: None,
+            find_line: None,
+            last_find: None,
+            found: None,
             prompt: None,
             prompt_focus,
             bar: None,
@@ -1978,22 +2044,28 @@ impl Pane {
         }
     }
 
-    /// The paths an operation applies to: the marked entries, or the cursor
-    /// entry when nothing is marked.
+    /// The paths an operation applies to: the visual range's entries in
+    /// visual mode, else the marked entries, or the cursor entry when nothing
+    /// is marked.
     pub fn targets(&self, cx: &App) -> Vec<PathBuf> {
         let table = self.table.read(cx);
         let files = table.delegate();
-        files
-            .marks
-            .targets(table.selected_row())
-            .into_iter()
+        let rows = match files.range(table.selected_row()) {
+            Some(range) => range.collect(),
+            None => files.marks.targets(table.selected_row()),
+        };
+        rows.into_iter()
             .filter_map(|ix| files.entries.get(ix))
             .map(|e| e.path.clone())
             .collect()
     }
 
-    /// Marks or unmarks the cursor row, then moves the cursor down.
+    /// Marks or unmarks the cursor row, then moves the cursor down; in
+    /// visual mode, marks the range instead (see [`Pane::mark_range`]).
     fn toggle_mark(&mut self, _: &ToggleMark, _: &mut Window, cx: &mut Context<Self>) {
+        if self.mark_range(cx) {
+            return;
+        }
         self.table.update(cx, |t, cx| {
             let Some(row) = t.selected_row() else {
                 return;
@@ -2491,11 +2563,11 @@ impl Pane {
         if self.busy.is_some() {
             return;
         }
-        let table = self.table.read(cx);
-        if table.delegate().marks.count() > 1 {
+        if self.targets(cx).len() > 1 {
             cx.propagate();
             return;
         }
+        let table = self.table.read(cx);
         let Some((row, entry)) = table
             .selected_row()
             .and_then(|ix| Some((ix, table.delegate().entries.get(ix)?)))
@@ -2830,18 +2902,24 @@ impl Render for Pane {
             || self.prompt_focus.is_focused(window)
             || (self.bar.iter().map(|(_, input)| input))
                 .chain(self.go_to.iter().map(|go_to| &go_to.input))
+                .chain(self.find_line.iter().map(|line| &line.input))
                 .any(|input| input.focus_handle(cx).contains_focused(window, cx));
         let table = self.table.read(cx);
         let files = table.delegate();
         let count = files.entries.len();
-        let (summary, marked) = match files.marks.count() {
-            0 => {
+        let (summary, marked) = match (files.range(table.selected_row()), files.marks.count()) {
+            (Some(range), _) => {
+                let size = range.clone().map(|ix| files.entries[ix].size).sum();
+                let n = range.count();
+                (format!("{n} in range \u{b7} {}", format_size(size)), true)
+            }
+            (None, 0) => {
                 let files = files.entries.iter().filter(|e| !e.is_dir);
                 let items = if count == 1 { "item" } else { "items" };
                 let size = format_size(files.map(|e| e.size).sum());
                 (format!("{count} {items} \u{b7} {size}"), false)
             }
-            marked => {
+            (None, marked) => {
                 let size = files.marks.marked().map(|ix| files.entries[ix].size).sum();
                 (
                     format!("{marked} marked \u{b7} {}", format_size(size)),
@@ -2862,6 +2940,7 @@ impl Render for Pane {
             .filter(|_| cx.has_active_drag())
             .map(|dropping| self.drop_target(dropping, cx));
         let drop_row = drop_to.as_ref().and_then(|to| to.row);
+        let found = self.find_text(cx);
         let hint = drop_to.as_ref().map(|to| {
             let name = folder_name(&to.folder);
             if to.going.is_empty() {
@@ -2894,6 +2973,7 @@ impl Render for Pane {
             files.icons = icons;
             files.colours = colours;
             files.drop_row = drop_row;
+            files.found = found;
             let shown = (
                 files.name_width,
                 files.size_width,
@@ -2978,7 +3058,7 @@ impl Render for Pane {
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::parent))
-            .map(|list| Self::vim_moves(list, cx))
+            .map(|list| Self::vim_actions(list, cx))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.travel(Way::Back, cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.travel(Way::Forward, cx)))
             .on_action(cx.listener(Self::bookmark_this_folder))
@@ -3050,11 +3130,18 @@ impl Render for Pane {
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
                 this.with_tabs(cx, |this, cx| this.close_tab(this.shown, cx))
             }))
+            // With a count typed before it, as in vim's 3gt, goes to that tab.
             .on_action(cx.listener(|this, _: &NextTab, _, cx| {
-                this.with_tabs(cx, |this, cx| this.step_tab(1, cx))
+                this.with_tabs(cx, |this, cx| match this.take_count() {
+                    Some(n) => this.go_to_tab(n - 1, cx),
+                    None => this.step_tab(1, cx),
+                })
             }))
             .on_action(cx.listener(|this, _: &PreviousTab, _, cx| {
-                this.with_tabs(cx, |this, cx| this.step_tab(this.tabs.len() - 1, cx))
+                this.with_tabs(cx, |this, cx| match this.take_count() {
+                    Some(n) => this.go_to_tab(n - 1, cx),
+                    None => this.step_tab(this.tabs.len() - 1, cx),
+                })
             }))
             .on_action(cx.listener(|this, _: &GoToTab1, _, cx| {
                 this.with_tabs(cx, |this, cx| this.go_to_tab(0, cx))

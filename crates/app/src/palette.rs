@@ -95,6 +95,13 @@ pub const VIM: &[Entry] = &[
     ("A page up", &pane::vim::PageUp),
     ("First item", &pane::vim::First),
     ("Last item", &pane::vim::Last),
+    ("Visual mode", &pane::vim::Visual),
+    ("Mark or unmark, then move up", &pane::vim::ToggleMarkUp),
+    ("Left pane", &workspace::LeftPane),
+    ("Right pane", &workspace::RightPane),
+    ("Find in this folder", &pane::vim::Find),
+    ("Next match", &pane::vim::NextMatch),
+    ("Previous match", &pane::vim::PreviousMatch),
 ];
 
 /// What the palette offers from the jobs drawer.

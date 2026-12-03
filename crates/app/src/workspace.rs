@@ -28,7 +28,7 @@ use crate::{
     finder::{self, Finder},
     fonts,
     jobs::{self, JobDone, Jobs, ToggleJobs},
-    keys,
+    key_menu, keys,
     palette::{self, Palette},
     pane::{self, Changed, Moved, Pane},
     rename_list::{self, RenameList},
@@ -41,6 +41,8 @@ actions!(
     workspace,
     [
         SwitchPane,
+        LeftPane,
+        RightPane,
         CopyTo,
         MoveTo,
         Undo,
@@ -171,6 +173,10 @@ pub struct Workspace {
     saving: bool,
     /// What the panes were last told is wrong with the settings file.
     told: Option<String>,
+    /// The key popup while it shows: its title and rows.
+    key_menu: Option<(String, Vec<key_menu::Entry>)>,
+    /// Waits out [`key_menu::DELAY`] before the popup shows.
+    _key_menu_wait: Task<()>,
     _save: Task<()>,
 }
 
@@ -192,6 +198,8 @@ impl Workspace {
         panes[focused].focus_handle(cx).focus(window, cx);
         let list = panes[0].focus_handle(cx);
         jobs.update(cx, |jobs, _| jobs.hint_keys_of(list));
+        let words_of = panes.iter().map(Entity::downgrade).collect();
+        jobs.update(cx, |jobs, cx| jobs.show_words_of(words_of, window, cx));
         for pane in &panes {
             cx.subscribe(pane, Self::on_changed).detach();
             cx.observe_in(pane, window, |this, _, window, cx| {
@@ -208,6 +216,8 @@ impl Workspace {
         // A settings file that was already wrong at launch is told of too.
         cx.defer_in(window, Self::tell_settings_problem);
         cx.subscribe(&jobs, Self::on_job_done).detach();
+        cx.observe_pending_input(window, Self::keys_waiting)
+            .detach();
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             this.update(cx, |this, cx| {
@@ -250,8 +260,43 @@ impl Workspace {
             focused,
             saving: false,
             told: None,
+            key_menu: None,
+            _key_menu_wait: Task::ready(()),
             _save: Task::ready(()),
         }
+    }
+
+    /// Shows the key popup a moment after keys start a longer one, or at
+    /// once while it already shows; hides it when no keys are waiting.
+    fn keys_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.pending_input_keystrokes().is_none() {
+            self._key_menu_wait = Task::ready(());
+            if self.key_menu.take().is_some() {
+                cx.notify();
+            }
+        } else if self.key_menu.is_some() {
+            self.show_key_menu(window, cx);
+        } else {
+            self._key_menu_wait = cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(key_menu::DELAY).await;
+                this.update_in(cx, |this, window, cx| this.show_key_menu(window, cx))
+                    .ok();
+            });
+        }
+    }
+
+    /// Shows the key popup for the keys waiting.
+    fn show_key_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = window.pending_input_keystrokes().map(<[_]>::to_vec) else {
+            return;
+        };
+        let bindings = window.possible_bindings_for_input(&pending);
+        let entries = key_menu::entries(&pending, &bindings);
+        // The keys wait however long the popup shows: GPUI only times out keys
+        // also bound on their own and listed before the longer ones, which the
+        // vim set never has.
+        self.key_menu = Some((key_menu::title(&pending), entries));
+        cx.notify();
     }
 
     /// Says in the focused pane's status line what's wrong with the settings
@@ -978,6 +1023,14 @@ impl Workspace {
         other.focus_handle(cx).focus(window, cx);
     }
 
+    fn left_pane(&mut self, _: &LeftPane, window: &mut Window, cx: &mut Context<Self>) {
+        self.panes[0].focus_handle(cx).focus(window, cx);
+    }
+
+    fn right_pane(&mut self, _: &RightPane, window: &mut Window, cx: &mut Context<Self>) {
+        self.panes[1].focus_handle(cx).focus(window, cx);
+    }
+
     /// Whether the window can close now. While jobs run it can't: the jobs
     /// strip asks first, and whatever is open over it closes.
     fn allow_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1055,6 +1108,8 @@ impl Render for Workspace {
         v_flex()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::switch_pane))
+            .on_action(cx.listener(Self::left_pane))
+            .on_action(cx.listener(Self::right_pane))
             .on_action(cx.listener(Self::copy_to))
             .on_action(cx.listener(Self::move_to))
             .on_action(cx.listener(Self::toggle_jobs))
@@ -1141,5 +1196,12 @@ impl Render for Workspace {
             .children(drives)
             .children(finder)
             .children(fonts)
+            .children(self.key_menu.as_ref().map(|(title, entries)| {
+                div()
+                    .absolute()
+                    .right(margin)
+                    .bottom(ink::scaled(34.))
+                    .child(key_menu::view(title, entries, cx))
+            }))
     }
 }

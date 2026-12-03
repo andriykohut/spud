@@ -29,7 +29,7 @@ use spud_core::{
 };
 
 use crate::layout::{content_width, text_width};
-use crate::pane::{Origin, folder_name};
+use crate::pane::{Origin, Pane, folder_name};
 use crate::theme as ink;
 use crate::{keys, settings_screen, workspace};
 
@@ -181,6 +181,8 @@ pub struct Jobs {
     last: Last,
     /// A file list's focus, where the footer looks up the keys of its hints.
     hints_at: Option<FocusHandle>,
+    /// The panes whose vim keys' words the footer shows, for the one with the keys.
+    panes: Vec<WeakEntity<Pane>>,
 }
 
 /// The commands the footer hints at, each with the word it shows. A footer
@@ -211,6 +213,7 @@ impl Jobs {
             ticking: false,
             last: Last::Nothing,
             hints_at: None,
+            panes: Vec::new(),
         }
     }
 
@@ -218,6 +221,20 @@ impl Jobs {
     /// from the file list focused by `list`.
     pub fn hint_keys_of(&mut self, list: FocusHandle) {
         self.hints_at = Some(list);
+    }
+
+    /// Has the footer show, at its left, the vim keys' words of whichever of
+    /// `panes` has the keys (see [`Pane::footer_words`]), redrawn as keys are
+    /// typed towards a command.
+    pub fn show_words_of(
+        &mut self,
+        panes: Vec<WeakEntity<Pane>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panes = panes;
+        cx.observe_pending_input(window, |_, _, cx| cx.notify())
+            .detach();
     }
 
     /// The key that runs `action` from a file list, as a key cap; `None`
@@ -1250,6 +1267,9 @@ impl Render for Jobs {
                 .test_support()
                 .into_any_element(),
         };
+        let words = (self.panes.iter())
+            .filter_map(WeakEntity::upgrade)
+            .find_map(|pane| Pane::footer_words(&pane, window, cx));
         let hints: Vec<_> = HINTS
             .iter()
             .enumerate()
@@ -1296,7 +1316,15 @@ impl Render for Jobs {
             .font_family(theme.mono_font_family.clone())
             .text_size(theme.mono_font_size)
             .text_color(theme.muted_foreground)
-            .child(div().flex_1().min_w_0().overflow_hidden().child(left))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap_3()
+                    .children(words)
+                    .child(left),
+            )
             .children(hints);
         v_flex()
             .when(self.open, |this| {

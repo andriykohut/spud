@@ -51,6 +51,50 @@ impl Ui<'_> {
             pane.table.read(cx).visible_range().rows().len()
         })
     }
+
+    /// Whether the right pane has the keys.
+    fn other_has_focus(&mut self) -> bool {
+        let other = self.other_pane.clone();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                other.focus_handle(cx).contains_focused(window, cx)
+            })
+            .unwrap()
+    }
+
+    /// Which of the left pane's tabs is shown, counted from 0.
+    fn shown_tab(&mut self) -> usize {
+        self.cx.update(|cx| self.pane.read(cx).shown)
+    }
+
+    /// Whether the left pane's path field is open.
+    fn path_field_open(&mut self) -> bool {
+        self.cx.update(|cx| self.pane.read(cx).go_to.is_some())
+    }
+
+    /// Lets `time` pass, and what it starts run.
+    fn advance(&mut self, time: Duration) -> &mut Self {
+        self.cx.executor().advance_clock(time);
+        self.cx.run_until_parked();
+        self
+    }
+
+    /// The key popup's rows, each its key and what it does.
+    fn key_menu_rows(&mut self) -> Vec<String> {
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                let elements = window.elements();
+                (0usize..)
+                    .map_while(|ix| {
+                        let id = ElementId::from(("key-menu-row", ix));
+                        let row = elements.iter().find(|e| e.path().last() == Some(&id))?;
+                        Some(row.label().unwrap_or_default().to_string())
+                    })
+                    .collect()
+            })
+            .unwrap()
+    }
 }
 
 #[gpui_kit::test]
@@ -256,4 +300,314 @@ fn the_keys_page_lists_the_motions_only_in_vim_mode(cx: &mut TestAppContext) {
     let mut ui = Ui::open(cx, "vim-keys-rows-default");
     ui.press("f1");
     assert!(!ui.key_rows().iter().any(|r| r.starts_with("Down:")));
+}
+
+#[gpui_kit::test]
+fn tab_marks_and_moves_down_shift_tab_up(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-tab");
+    ui.press("j tab tab");
+    assert!(ui.left("pane-summary").starts_with("2 marked"));
+    ui.press("shift-tab");
+    assert_eq!(ui.cursor_row(), Some(2));
+}
+
+#[gpui_kit::test]
+fn a_visual_range_is_what_commands_act_on(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual");
+    ui.press("j shift-v j j");
+    assert_eq!(ui.targets(), ["a.txt", "b.txt", "c.txt"]);
+    assert!(ui.left("pane-summary").starts_with("3 in range"));
+    ui.press("d");
+    assert!(ui.until(|ui| !ui.listed().contains(&"b.txt".to_owned())));
+    assert_eq!(ui.targets().len(), 1, "visual mode ended with the command");
+}
+
+#[gpui_kit::test]
+fn v_again_leaves_visual_mode(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-v");
+    ui.press("j v j");
+    assert_eq!(ui.targets(), ["a.txt", "b.txt"]);
+    ui.press("v j");
+    assert_eq!(ui.targets(), ["c.txt"]);
+}
+
+#[gpui_kit::test]
+fn tab_turns_a_range_into_marks(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-tab");
+    ui.press("j v j tab");
+    assert!(ui.left("pane-summary").starts_with("2 marked"));
+}
+
+#[gpui_kit::test]
+fn marks_wait_out_a_visual_range(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-marks");
+    ui.press("shift-g tab g g shift-v j");
+    assert_eq!(ui.targets(), ["dir", "a.txt"]);
+    ui.press("escape");
+    assert_eq!(ui.targets(), ["e.txt"]);
+}
+
+#[gpui_kit::test]
+fn r_on_a_range_opens_the_rename_list(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-r");
+    ui.press("j shift-v j r");
+    assert_eq!(ui.names(), "a.txt\nb.txt");
+}
+
+#[gpui_kit::test]
+fn other_keys_end_visual_mode_first(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-end");
+    ui.press("j shift-v j");
+    assert_eq!(ui.targets(), ["a.txt", "b.txt"]);
+    ui.press("shift-p");
+    assert!(ui.viewer_title().starts_with("b.txt"));
+    assert_eq!(ui.targets(), ["b.txt"], "the preview ended visual mode");
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_list_ends_visual_mode(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-click");
+    ui.press("j shift-v j");
+    assert_eq!(ui.targets(), ["a.txt", "b.txt"]);
+    ui.click(4, Modifiers::none());
+    assert_eq!(ui.targets(), ["d.txt"]);
+}
+
+#[gpui_kit::test]
+fn arrows_move_a_visual_range_too(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-arrows");
+    ui.press("j shift-v down end");
+    assert_eq!(ui.targets(), ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+}
+
+#[gpui_kit::test]
+fn a_range_shrinks_with_the_listing(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-shrink");
+    // The folder watcher refreshes the listing: R would end visual mode.
+    ui.press("shift-g shift-v k k");
+    fs::remove_file(ui.dir.join("e.txt")).unwrap();
+    assert!(ui.until(|ui| !ui.listed().contains(&"e.txt".to_owned())));
+    assert_eq!(ui.targets(), ["c.txt", "d.txt"]);
+}
+
+#[gpui_kit::test]
+fn ctrl_l_and_ctrl_h_pick_a_pane(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-panes");
+    ui.press("ctrl-l");
+    assert!(ui.other_has_focus());
+    ui.press("ctrl-h");
+    assert!(!ui.other_has_focus());
+    ui.press("ctrl-w w");
+    assert!(ui.other_has_focus());
+}
+
+#[gpui_kit::test]
+fn y_and_p_copy_to_the_other_pane(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-yank");
+    ui.press("j y ctrl-l p");
+    assert!(ui.until(|ui| ui.other.join("a.txt").exists()));
+}
+
+#[gpui_kit::test]
+fn the_leader_reaches_tabs_and_a_count_picks_one(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-tabs");
+    ui.press("space tab tab space tab tab");
+    assert_eq!(ui.tabs().len(), 3);
+    ui.press("2 g t");
+    assert_eq!(ui.shown_tab(), 1);
+    ui.press("g t");
+    assert_eq!(ui.shown_tab(), 2);
+    ui.press("space tab d");
+    assert_eq!(ui.tabs().len(), 2);
+}
+
+#[gpui_kit::test]
+fn the_leader_and_g_open_the_places(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-places");
+    ui.press("space space");
+    assert!(ui.shows("finder"));
+    ui.press("escape '");
+    assert!(ui.shows("bookmark-picker"));
+    ui.press("escape g l");
+    assert!(ui.path_field_open());
+}
+
+#[gpui_kit::test]
+fn space_starts_the_leader_keys_instead_of_previewing(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-space");
+    ui.press("j space z");
+    assert!(!ui.shows("viewer"));
+}
+
+#[test]
+fn smartcase_ignores_case_until_a_capital_is_typed() {
+    use crate::pane::vim::matches;
+    assert!(matches("Budget 2026.xlsx", "budget"));
+    assert!(matches("Budget 2026.xlsx", "get 20"));
+    assert!(matches("Budget 2026.xlsx", "Bud"));
+    assert!(!matches("budget.xlsx", "Bud"));
+}
+
+#[gpui_kit::test]
+fn slash_jumps_as_you_type_and_enter_keeps_it(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-find");
+    ui.press("/").type_text("c.t");
+    assert_eq!(ui.targets(), ["c.txt"]);
+    assert_eq!(ui.label_of("find-line"), "/c.t  1 of 1");
+    ui.press("enter");
+    assert!(!ui.shows("find-line"));
+    assert_eq!(ui.targets(), ["c.txt"]);
+}
+
+#[gpui_kit::test]
+fn escape_puts_the_cursor_back(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-find-esc");
+    ui.press("j /").type_text("d.");
+    assert_eq!(ui.targets(), ["d.txt"]);
+    ui.press("escape");
+    assert_eq!(ui.targets(), ["a.txt"]);
+}
+
+#[gpui_kit::test]
+fn n_and_shift_n_step_through_matches_wrapping(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-find-n");
+    ui.press("/").type_text("txt").press("enter");
+    assert_eq!(ui.targets(), ["a.txt"]);
+    ui.press("n n");
+    assert_eq!(ui.targets(), ["c.txt"]);
+    assert_eq!(ui.label_of("find-line"), "/txt  3 of 5");
+    ui.press("shift-n shift-n shift-n");
+    assert_eq!(ui.targets(), ["e.txt"], "wraps to the last");
+    ui.press("n");
+    assert_eq!(ui.targets(), ["a.txt"], "wraps to the first");
+    ui.press("j");
+    assert!(!ui.shows("find-line"), "the next key puts it away");
+}
+
+#[gpui_kit::test]
+fn the_find_line_takes_letters_as_text(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-find-text");
+    ui.press("/ d j k");
+    assert_eq!(ui.label_of("find-line"), "/djk  no match");
+    assert_eq!(ui.targets(), ["dir"]);
+}
+
+#[test]
+fn a_match_splits_the_faded_part_around_it() {
+    use crate::pane::vim::with_match;
+    let faded = HighlightStyle {
+        fade_out: Some(0.45),
+        ..Default::default()
+    };
+    let lit = HighlightStyle {
+        background_color: Some(gpui_kit::red()),
+        ..Default::default()
+    };
+    let runs = |base, found| -> Vec<Range<usize>> {
+        with_match(base, found)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect()
+    };
+    // "budget.xlsx", its extension faded
+    assert_eq!(runs(Some((6..11, faded)), Some((3..8, lit))), [3..8, 8..11]);
+    assert_eq!(
+        runs(Some((6..11, faded)), Some((7..9, lit))),
+        [6..7, 7..9, 9..11]
+    );
+    assert_eq!(runs(Some((6..11, faded)), Some((0..3, lit))), [0..3, 6..11]);
+    assert_eq!(runs(None, Some((0..3, lit))), vec![(0..3)]);
+}
+
+#[gpui_kit::test]
+fn esc_drops_pending_keys_before_anything_else(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-esc-pending");
+    ui.press("tab space escape");
+    assert!(
+        ui.left("pane-summary").starts_with("1 marked"),
+        "marks stay"
+    );
+    ui.press("3 escape");
+    assert!(
+        ui.left("pane-summary").starts_with("1 marked"),
+        "Esc took the count only"
+    );
+    ui.press("j");
+    assert_eq!(ui.cursor_row(), Some(2), "the count went");
+}
+
+#[gpui_kit::test]
+fn esc_leaves_visual_mode_then_clears_marks(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-esc-order");
+    ui.press("tab shift-v j escape");
+    assert!(ui.left("pane-summary").starts_with("1 marked"));
+    ui.press("escape");
+    assert!(ui.left("pane-summary").starts_with("6 items"));
+}
+
+#[gpui_kit::test]
+fn the_footer_says_visual_and_shows_keys_typed(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-words");
+    assert!(!ui.shows("mode-word"), "nothing in Normal mode");
+    ui.press("shift-v");
+    assert_eq!(ui.label_of("mode-word"), "VISUAL");
+    ui.press("escape 3 g");
+    assert_eq!(ui.label_of("typed-keys"), "3g");
+}
+
+#[gpui_kit::test]
+fn esc_still_cancels_a_rename_in_vim_mode(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-esc-rename");
+    ui.press("j r").type_text("zz").press("escape j");
+    assert_eq!(ui.targets(), ["b.txt"], "the field closed and j moved");
+    assert!(ui.exists("a.txt"));
+}
+
+#[gpui_kit::test]
+fn space_shows_the_leader_keys_after_a_moment(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-menu");
+    ui.press("space");
+    assert!(!ui.shows("key-menu"), "not before the delay");
+    ui.advance(Duration::from_millis(200));
+    assert_eq!(ui.label_of("key-menu"), "SPACE");
+    assert_eq!(ui.key_menu_rows()[0], "\u{2423} Find a file");
+    assert!(ui.key_menu_rows().contains(&"Tab +tabs".to_string()));
+    ui.press("f");
+    assert_eq!(ui.label_of("key-menu"), "SPACE F");
+    ui.press("escape");
+    assert!(!ui.shows("key-menu"));
+}
+
+#[gpui_kit::test]
+fn shift_tab_still_steps_the_clash_policy_in_vim_mode(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-clash-back");
+    let _cleanup = BinCleanup(ui.other.clone());
+    fs::write(ui.dir.join("a.txt"), "new").unwrap();
+    fs::write(ui.other.join("a.txt"), "old file").unwrap();
+    ui.press("j c shift-tab enter");
+    assert_eq!(
+        ui.other_says("a (2).txt"),
+        "new",
+        "ask wraps back to keep both"
+    );
+}
+
+#[gpui_kit::test]
+fn esc_after_a_prefix_keeps_visual_mode(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-cancel");
+    ui.press("shift-v j g escape j");
+    assert_eq!(ui.targets(), ["dir", "a.txt", "b.txt"]);
+}
+
+#[gpui_kit::test]
+fn the_footer_speaks_for_the_pane_with_the_keys(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-words-pane");
+    fs::write(ui.other.join("x.txt"), "").unwrap();
+    ui.press("shift-v");
+    let right = ui.other_pane.entity_id();
+    assert!(ui.until(|ui| ui.bounds_in(right, ("row", 0usize)).is_some()));
+    let row = ui.bounds_in(right, ("row", 0usize)).unwrap();
+    ui.click_at(row.center());
+    assert!(ui.other_has_focus());
+    assert!(!ui.shows("mode-word"));
 }
