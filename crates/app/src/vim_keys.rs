@@ -257,15 +257,32 @@ pub fn set(defaults: &[KeyBinding], cx: &App) -> Vec<KeyBinding> {
         own.push(binding);
     }
     let everywhere = context(workspace::CONTEXT);
+    let any_field = context(keys::TEXT_FIELD);
     for (key, action) in with_cancels(window()) {
-        own.extend(KeyBinding::load(
-            &key,
-            action,
-            everywhere.clone(),
-            false,
-            None,
-            cx,
-        ));
+        let Ok(binding) = KeyBinding::load(&key, action, everywhere.clone(), false, None, cx)
+        else {
+            continue;
+        };
+        // From a field the pane keys would leave it open with a pane typed
+        // into; a key the field binds itself, such as Ctrl+H on Windows and
+        // Linux, stays the field's.
+        let field_binds = defaults.iter().any(|d| {
+            keys::same_strokes(d, &binding)
+                && d.predicate()
+                    .is_some_and(|p| p.to_string() == keys::TEXT_FIELD)
+        });
+        let cancels = binding.action().as_any().is::<vim::CancelKeys>();
+        if !field_binds && !cancels {
+            guards.extend(KeyBinding::load(
+                &key,
+                Box::new(NoAction),
+                any_field.clone(),
+                false,
+                None,
+                cx,
+            ));
+        }
+        own.push(binding);
     }
     // The other places with keys of their own, each in its context; a text
     // field's own keys are bound at its depth so these outrank them.

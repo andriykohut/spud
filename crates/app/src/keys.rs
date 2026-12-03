@@ -710,6 +710,34 @@ pub fn follow(cx: &mut App) {
     });
     apply(cx);
     cx.observe_global::<Store>(apply).detach();
+    cx.intercept_keystrokes(drop_stray_key).detach();
+}
+
+/// Drops a key that continues no binding after keys waiting for more, such
+/// as `d` after Space, and the waiting keys with it; GPUI would run the
+/// waiting keys and then the key on its own. In a text field they type as
+/// usual.
+fn drop_stray_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
+    let Some(pending) = window.pending_input_keystrokes() else {
+        return;
+    };
+    if event.context_stack.iter().any(|c| c.contains(TEXT_FIELD)) {
+        return;
+    }
+    let mut keys = pending.to_vec();
+    keys.push(event.keystroke.clone());
+    let (found, waits) =
+        (cx.key_bindings().borrow()).bindings_for_input(&keys, &event.context_stack);
+    if !found.is_empty() || waits {
+        return;
+    }
+    cx.stop_propagation();
+    // Moving the focus is GPUI's one public way to drop waiting keys; it's
+    // back before the next frame, so no focus listener sees it move.
+    if let Some(focused) = window.focused(cx) {
+        window.blur(cx);
+        window.focus(&focused, cx);
+    }
 }
 
 /// Builds the keymap again if the set of keys or the settings file's keys changed.
@@ -744,16 +772,11 @@ fn apply(cx: &mut App) {
                     own.push(binding);
                 }
             }
-            // Bound for the list or the window, the key would also fire while typing,
-            // unless the field binds it itself.
-            let field_has_it = defaults.iter().any(|d| {
-                same_keys(d, key, cx)
-                    && d.predicate()
-                        .is_some_and(|p| p.to_string().contains(TEXT_FIELD))
-            });
-            if !field_has_it
-                && let Ok(guard) =
-                    KeyBinding::load(key, Box::new(NoAction), text_field.clone(), false, None, cx)
+            // Bound for the list or the window, the key would also fire while typing.
+            // Bound before the defaults, the guard loses to a field's own binding of
+            // the key, such as Ctrl+A, at the same depth.
+            if let Ok(guard) =
+                KeyBinding::load(key, Box::new(NoAction), text_field.clone(), false, None, cx)
             {
                 guards.push(guard);
             }
@@ -774,9 +797,9 @@ fn apply(cx: &mut App) {
         })
         .collect();
     cx.clear_key_bindings();
+    cx.bind_keys(guards);
     cx.bind_keys(kept);
     cx.bind_keys(own);
-    cx.bind_keys(guards);
     cx.global_mut::<Keys>().applied = Some(wanted);
 }
 
@@ -828,20 +851,6 @@ pub(crate) fn same_strokes(a: &KeyBinding, b: &KeyBinding) -> bool {
             .collect()
     };
     strokes(a) == strokes(b)
-}
-
-/// Whether `binding` is one keystroke, `key` in GPUI's spelling.
-fn same_keys(binding: &KeyBinding, key: &str, cx: &App) -> bool {
-    match (
-        binding.keystrokes(),
-        Keystroke::parse_with_os(key, cx.platform_info().os),
-    ) {
-        ([stroke], Ok(key)) => {
-            let stroke = stroke.as_keystroke();
-            stroke.modifiers == key.modifiers && stroke.key == key.key
-        }
-        _ => false,
-    }
 }
 
 #[cfg(test)]

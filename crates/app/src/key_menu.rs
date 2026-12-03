@@ -31,9 +31,8 @@ pub struct Entry {
 /// keys in letter order with each lowercase before its capital, then named
 /// keys such as Tab. A next key that ends a binding shows its command's
 /// label; one that starts longer bindings shows its group's name from
-/// [`GROUPS`]. Bindings
-/// of commands without a label, such as Esc, which drops the keys, are left
-/// out.
+/// [`GROUPS`]. Bindings of commands without a label, such as Esc, which
+/// drops the keys, are left out.
 pub fn entries(pending: &[Keystroke], bindings: &[KeyBinding]) -> Vec<Entry> {
     let mut found: Vec<Entry> = Vec::new();
     for binding in bindings {

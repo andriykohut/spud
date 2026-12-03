@@ -361,6 +361,7 @@ fn tab_marks_and_moves_down_shift_tab_up(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_visual_range_is_what_commands_act_on(cx: &mut TestAppContext) {
     let mut ui = vim(cx, "vim-visual");
+    let _bin = BinCleanup(ui.dir.clone());
     ui.press("j shift-v j j");
     assert_eq!(ui.targets(), ["a.txt", "b.txt", "c.txt"]);
     assert!(ui.left("pane-summary").starts_with("3 in range"));
@@ -830,4 +831,80 @@ fn the_keys_page_lists_vim_commands_only_in_vim_mode(cx: &mut TestAppContext) {
     let mut ui = Ui::open(cx, "vim-keys-rows-default");
     ui.press("f1");
     assert!(!ui.key_rows().iter().any(|r| r.starts_with("Visual mode")));
+}
+
+#[gpui_kit::test]
+fn a_key_that_follows_no_binding_after_a_prefix_is_dropped(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-stray-key");
+    let _bin = BinCleanup(ui.dir.clone());
+    ui.press("j space d");
+    assert!(
+        ui.dir.join("a.txt").exists(),
+        "d after Space deletes nothing"
+    );
+    ui.press("g j");
+    assert_eq!(ui.cursor_row(), Some(1), "j after g doesn't move");
+    ui.press("j");
+    assert_eq!(ui.cursor_row(), Some(2), "the g went with it");
+}
+
+#[gpui_kit::test]
+fn the_pane_keys_leave_the_palette_and_the_rename_list_the_keyboard(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-pane-keys-over");
+    let _bin = BinCleanup(ui.dir.clone());
+    // Ending on the left pane, so a d that got past the palette bins a.txt.
+    ui.press("j :").press("ctrl-l ctrl-w l ctrl-h").press("d");
+    assert!(ui.shows("palette"));
+    assert!(ui.dir.join("a.txt").exists());
+    // The first Esc clears the d typed in the palette.
+    ui.press("escape escape")
+        .press("shift-v j r")
+        .press("ctrl-w l");
+    assert!(ui.shows("rename-list"));
+    // The l typed in the names, so the first Esc asks before dropping them.
+    ui.press("escape escape");
+    assert!(!ui.shows("rename-list"), "the list still has the keyboard");
+}
+
+#[gpui_kit::test]
+fn the_pane_keys_stay_out_of_text_fields(cx: &mut TestAppContext) {
+    let mut ui = vim_in_pair(cx, "vim-pane-keys-field");
+    ui.press("a").type_text("new").press("ctrl-l ctrl-w w");
+    ui.type_text("er").press("enter");
+    // Ctrl+W does nothing there, and the w after it types.
+    assert!(ui.dir.join("newwer").is_dir(), "{:?}", ui.listed());
+}
+
+#[gpui_kit::test]
+fn a_letter_given_a_command_still_types_in_a_name(cx: &mut TestAppContext) {
+    let keys = "[general]\nkeys = \"vim\"\n\n[vim_keys]\nshow_keys = \"q\"\n";
+    let mut ui = Ui::open_in_set(cx, sample_dir("vim-given-letter"), keys);
+    ui.press("j r").type_text("q").press("enter");
+    assert!(ui.dir.join("q.txt").exists(), "{:?}", ui.listed());
+    let text: Vec<String> = (1..=300).map(|n| format!("Line {n}")).collect();
+    fs::write(ui.dir.join("b.txt"), text.join("\n")).unwrap();
+    ui.press("j shift-p").press("q");
+    assert!(!ui.shows("viewer"), "q still closes the preview");
+}
+
+#[gpui_kit::test]
+fn the_range_follows_its_items_when_the_folder_changes(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-follow");
+    ui.press("j j j shift-v j");
+    assert_eq!(ui.targets(), ["c.txt", "d.txt"]);
+    fs::write(ui.dir.join("0.txt"), "").unwrap();
+    assert!(ui.until(|ui| ui.listed().contains(&"0.txt".to_owned())));
+    assert_eq!(ui.targets(), ["c.txt", "d.txt"]);
+}
+
+#[gpui_kit::test]
+fn another_folder_ends_visual_mode(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-visual-away");
+    fs::write(ui.dir.join("dir").join("more.txt"), "").unwrap();
+    ui.press("j shift-v j");
+    let inner = ui.dir.join("dir");
+    ui.pane
+        .update(ui.cx, |pane, cx| pane.go_to_place(inner, false, cx));
+    assert!(ui.until(|ui| ui.listed().contains(&"inner.txt".to_owned())));
+    assert_eq!(ui.targets().len(), 1, "{:?}", ui.targets());
 }

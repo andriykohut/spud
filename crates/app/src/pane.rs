@@ -1967,6 +1967,10 @@ impl Pane {
         up_if_gone: bool,
         cx: &mut Context<Self>,
     ) {
+        if dir != self.dir {
+            self.table
+                .update(cx, |table, _| table.delegate_mut().visual = None);
+        }
         self.dir = dir.clone();
         // Until the listing arrives, the tab is what it will show.
         let tab = &mut self.tabs[self.shown];
@@ -2043,6 +2047,12 @@ impl Pane {
                     files.marks.toggle(ix);
                 }
             }
+            // The range's start follows its entry to its new row, or keeps its
+            // row if the entry is gone.
+            files.visual = files.visual.map(|row| {
+                let path = files.entries.get(row).map(|e| &e.path);
+                (entries.iter().position(|e| Some(&e.path) == path)).unwrap_or(row)
+            });
             // A rename in progress follows its entry to its new row, or ends if it's gone.
             files.rename = files.rename.take().and_then(|(row, input)| {
                 let path = &files.entries.get(row)?.path;

@@ -12,7 +12,8 @@
 ![spud's two panes: a home folder on the left with four files marked, a project folder on the right](docs/screenshot.png)
 
 spud aims for Total Commander's depth of features in a dense, quiet look, with every command on a key
-and every command one search away.
+and every command one search away. If your fingers think in vim, switch on the [vim mode](#vim-keys): it
+works like LazyVim, all the way through.
 
 It is early. [Download it](#download) for your system, or [build it from source](#build).
 
@@ -20,6 +21,9 @@ It is early. [Download it](#download) for your system, or [build it from source]
 
 - **Two panes, with tabs.** Each tab keeps its own back and forward history, and spud reopens with the
   window, tabs and folders as you left them.
+- **A full vim mode,** modelled on LazyVim: motions and counts, visual ranges, <kbd>/</kbd> to find, Space
+  menus with a key popup, and the explorer's file letters, in the panes and in the preview, pickers, jobs
+  drawer and settings too. See [Vim keys](#vim-keys).
 - **Copy and move in the background.** <kbd>Alt+C</kbd> and <kbd>Alt+M</kbd> copy or move the marked items to
   the other pane as jobs you can pause, cancel and follow in the jobs drawer (<kbd>Ctrl+J</kbd>). When names
   clash, a list lets you overwrite, overwrite if newer, keep both or skip, one by one or all at once.
@@ -70,6 +74,19 @@ The main ones:
 | Jobs | <kbd>Ctrl+J</kbd> | <kbd>⌘J</kbd> |
 | Settings | <kbd>Ctrl+,</kbd> | <kbd>⌘,</kbd> |
 
+### Vim keys
+
+Choose Vim under Keys in the settings (`keys = "vim"` under `[general]`) for a set that works like LazyVim:
+
+- <kbd>j</kbd> / <kbd>k</kbd>, <kbd>g</kbd><kbd>g</kbd> / <kbd>G</kbd>, <kbd>Ctrl+D</kbd> / <kbd>Ctrl+U</kbd> and counts
+  such as <kbd>5</kbd><kbd>j</kbd> to move; <kbd>h</kbd> and <kbd>l</kbd> to go up and in; <kbd>v</kbd> to mark a
+  range; <kbd>/</kbd> to find a name, then <kbd>n</kbd> / <kbd>N</kbd>.
+- The explorer's letters for files: <kbd>a</kbd> new folder, <kbd>r</kbd> rename, <kbd>d</kbd> delete,
+  <kbd>c</kbd> / <kbd>m</kbd> copy or move to the other pane, <kbd>y</kbd>, <kbd>x</kbd>, <kbd>p</kbd> copy, cut
+  and paste, <kbd>u</kbd> undo, <kbd>P</kbd> quick preview.
+- <kbd>Space</kbd> is the leader: a popup in the corner lists the keys that can follow it.
+- <kbd>Ctrl+W</kbd> keys, or <kbd>Ctrl+H</kbd> and <kbd>Ctrl+L</kbd>, pick a pane.
+
 ## Settings
 
 <kbd>Ctrl+,</kbd> (<kbd>⌘,</kbd>) opens the settings screen. Behind it is a plain TOML file that holds only what
@@ -78,7 +95,8 @@ differs from the defaults, and spud picks up edits to it while running:
 - Linux and macOS: `~/.config/spud/settings.toml` (under `$XDG_CONFIG_HOME` when it's set)
 - Windows: `%APPDATA%\spud\settings.toml`
 
-Every command's keys can be changed there. `Mod` is <kbd>Ctrl</kbd>, or <kbd>⌘</kbd> on a Mac:
+Every command's keys can be changed there (under `[vim_keys]` for the vim set), including sequences such as
+`"g r"`. `Mod` is <kbd>Ctrl</kbd>, or <kbd>⌘</kbd> on a Mac:
 
 ```toml
 [look]
