@@ -52,7 +52,8 @@ actions!(
         QuickView,
         GoToABookmark,
         GoToADrive,
-        FindAFile
+        FindAFile,
+        Quit
     ]
 );
 
@@ -107,6 +108,12 @@ pub fn bind_keys(cx: &mut App) {
     // Finder's key for moving what was copied.
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("cmd-alt-v", MoveHere, Some(pane::LIST))]);
+    }
+    // Windows closes a window on Alt+F4 by itself.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    } else if cfg!(target_os = "linux") {
+        cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
     }
 }
 
@@ -380,6 +387,10 @@ impl Workspace {
 
     /// Opens the settings screen over the whole window.
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        // The Mac's menu offers this from anywhere, the settings screen included.
+        if self.settings.is_some() {
+            return;
+        }
         let came_from = window
             .focused(cx)
             .unwrap_or_else(|| self.panes[self.focused].focus_handle(cx));
@@ -974,6 +985,14 @@ impl Workspace {
             .update(cx, |jobs, cx| jobs.allow_close(window, cx))
     }
 
+    /// Closes the window, and with it spud, as the system's close does.
+    pub fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.allow_close(window, cx) {
+            self.save(window, cx);
+            window.remove_window();
+        }
+    }
+
     fn toggle_jobs(&mut self, _: &ToggleJobs, window: &mut Window, cx: &mut Context<Self>) {
         // The drawer isn't drawn behind these, so it would take the keyboard unseen.
         if self.settings.is_some() || self.viewer.is_some() || self.rename_list.is_some() {
@@ -1045,6 +1064,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_settings_file))
             .on_action(cx.listener(Self::show_keys))
+            .on_action(cx.listener(Self::quit))
             .relative()
             .size_full()
             .bg(theme.background)

@@ -39,10 +39,20 @@ pub fn set_dock_icon(png: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     dock::set_dock_icon(png)
 }
 
+/// Shows macOS's own About window, with the name, version and icon of the
+/// app bundle spud runs from. Does nothing off the main thread.
+#[cfg(target_os = "macos")]
+pub fn show_about_panel() {
+    about::show_about_panel()
+}
+
 pub mod clipboard;
 
 #[cfg(target_os = "linux")]
 pub mod xdnd;
+
+#[cfg(target_os = "macos")]
+mod about;
 
 #[cfg(target_os = "macos")]
 mod dock;

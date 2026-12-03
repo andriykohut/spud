@@ -74,6 +74,7 @@ pub const LIST: &[Entry] = &[
     ("Settings", &settings_screen::OpenSettings),
     ("Show keys", &settings_screen::ShowKeys),
     ("Open the settings file", &settings_screen::OpenSettingsFile),
+    ("Quit", &workspace::Quit),
 ];
 
 /// What the palette also offers from a file list while tabs are on.

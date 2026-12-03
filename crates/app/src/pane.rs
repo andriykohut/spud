@@ -136,6 +136,16 @@ const BATCH: Duration = Duration::from_millis(250);
 const DRAG_THRESHOLD: f32 = 6.;
 
 pub fn bind_keys(cx: &mut App) {
+    // Other file managers' keys, beside spud's own. Bound first, so that the palette shows
+    // spud's.
+    bind_tab_key("f5", Refresh, cx);
+    bind_tab_key(secondary!("f"), workspace::FindAFile, cx);
+    if !cfg!(target_os = "macos") {
+        bind_tab_key("alt-up", Parent, cx);
+        bind_tab_key("ctrl-space", ToggleMark, cx);
+        bind_tab_key("ctrl-pageup", PreviousTab, cx);
+        bind_tab_key("ctrl-pagedown", NextTab, cx);
+    }
     cx.bind_keys([
         KeyBinding::new("enter", Open, Some(LIST)),
         KeyBinding::new("backspace", Parent, Some(LIST)),
@@ -237,6 +247,8 @@ pub fn bind_keys(cx: &mut App) {
         // Finder's Cmd+Shift+] and Cmd+Shift+[, which macOS reports as Cmd+} and Cmd+{.
         bind_tab_key("cmd-}", NextTab, cx);
         bind_tab_key("cmd-{", PreviousTab, cx);
+        // F2 needs fn on a Mac keyboard, and Return, Finder's rename, opens.
+        bind_tab_key("shift-enter", Rename, cx);
     }
 }
 
@@ -5151,6 +5163,15 @@ mod tests {
         assert_eq!(targets, ["dir", "b.txt"]);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[gpui_kit::test]
+    fn ctrl_space_marks_the_cursor_row_and_moves_down(cx: &mut TestAppContext) {
+        let targets = Ui::open(cx, "ctrl-space")
+            .press("ctrl-space down ctrl-space")
+            .targets();
+        assert_eq!(targets, ["dir", "b.txt"]);
+    }
+
     #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     fn shift_space_marks_the_cursor_row_and_moves_down(cx: &mut TestAppContext) {
@@ -5808,6 +5829,15 @@ mod tests {
         assert!(ui.names_on_disk().contains(&"A.TXT".to_string()));
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn shift_return_renames_on_a_mac(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "ren-shift-return");
+        ui.press("down shift-enter").type_text("z");
+        ui.press("enter");
+        assert!(ui.exists("z.txt"));
+    }
+
     #[gpui_kit::test]
     fn keys_pressed_in_the_rename_field_stay_in_it(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "ren-keys");
@@ -6109,6 +6139,17 @@ mod tests {
         assert!(ui.cx.update(|cx| cx.windows().is_empty()));
     }
 
+    #[cfg(not(windows))]
+    #[gpui_kit::test]
+    fn the_quit_key_asks_first_while_a_job_runs(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "job-quit-key");
+        ui.press_now("down alt-c enter").press_now("secondary-q");
+        assert!(ui.shows("quit-prompt"));
+        ui.press_now("escape");
+        ui.wait().press("secondary-q");
+        assert!(ui.cx.update(|cx| cx.windows().is_empty()));
+    }
+
     /// Test windows report a system frame, and on Linux spud then draws no bar of its own.
     #[gpui_kit::test]
     fn the_window_draws_its_own_title_bar_unless_linux_gives_a_frame(cx: &mut TestAppContext) {
@@ -6314,6 +6355,22 @@ mod tests {
         // Without the clock moving on, a change notice can't list the folder.
         ui.press("secondary-r");
         assert!(ui.left("pane-summary").starts_with("7 items"));
+    }
+
+    #[gpui_kit::test]
+    fn f5_lists_the_folder_again(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "refresh-f5");
+        fs::write(ui.dir.join("f.txt"), "").unwrap();
+        ui.press("f5");
+        assert!(ui.left("pane-summary").starts_with("7 items"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[gpui_kit::test]
+    fn alt_up_goes_to_the_parent_folder(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "alt-up");
+        ui.press("enter").press("alt-up");
+        assert_eq!(ui.left("pane-path"), ui.dir.display().to_string());
     }
 
     #[gpui_kit::test]
@@ -8068,6 +8125,19 @@ mod tests {
         assert_eq!(ui.tabs(), [name.as_str(), "dir", "dir (shown)"]);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[gpui_kit::test]
+    fn ctrl_page_up_and_down_step_through_the_tabs(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "tab-page-keys");
+        ui.press("secondary-t home enter").press("ctrl-pageup");
+        assert_eq!(ui.left("pane-path"), ui.dir.display().to_string());
+        ui.press("ctrl-pagedown");
+        assert_eq!(
+            ui.left("pane-path"),
+            ui.dir.join("dir").display().to_string()
+        );
+    }
+
     #[gpui_kit::test]
     fn numbered_keys_go_to_that_tab_and_9_to_the_last(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "tabs-numbers");
@@ -9298,6 +9368,13 @@ mod tests {
         assert_eq!(ui.note(), "Cut a.txt");
     }
 
+    /// Rename's default keys as the Keys page lists them.
+    const RENAME_KEYS: &str = if cfg!(target_os = "macos") {
+        "F2, \u{21e7}\u{23ce}"
+    } else {
+        "F2"
+    };
+
     /// `key`, in GPUI's spelling, as spud shows it.
     fn shown_key(key: &'static str) -> String {
         gpui_kit::component::kbd::Kbd::format(&Keystroke::parse(key).unwrap())
@@ -9309,14 +9386,14 @@ mod tests {
         ui.press("f1");
         let rows = ui.key_rows();
         assert!(rows[0].starts_with("Open: "), "{rows:?}");
-        assert!(rows.contains(&"Rename: F2".to_string()), "{rows:?}");
+        assert!(rows.contains(&format!("Rename: {RENAME_KEYS}")), "{rows:?}");
     }
 
     #[gpui_kit::test]
     fn a_question_mark_in_the_file_list_opens_the_keys_page(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "help-question");
         ui.press("?");
-        assert!(ui.key_rows().contains(&"Rename: F2".to_string()));
+        assert!(ui.key_rows().contains(&format!("Rename: {RENAME_KEYS}")));
     }
 
     #[gpui_kit::test]
@@ -9383,14 +9460,14 @@ mod tests {
     fn the_settings_search_finds_commands_by_name(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "help-search-name");
         ui.press("secondary-,").type_text("rename");
-        assert!(ui.key_rows().contains(&"Rename: F2".to_string()));
+        assert!(ui.key_rows().contains(&format!("Rename: {RENAME_KEYS}")));
     }
 
     #[gpui_kit::test]
     fn the_settings_search_finds_commands_by_key(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "help-search-key");
         ui.press("secondary-,").type_text("F2");
-        assert_eq!(ui.key_rows(), ["Rename: F2"]);
+        assert_eq!(ui.key_rows(), [format!("Rename: {RENAME_KEYS}")]);
         assert_eq!(ui.settings_rows(), Vec::<String>::new());
     }
 
@@ -9526,8 +9603,17 @@ mod tests {
             "Rename: press a key to add \u{b7} Esc cancels"
         );
         ui.press("f6");
-        assert_eq!(ui.key_row("Rename"), "Rename: F2, F6");
-        assert!(ui.settings_file().contains("rename = [\"F2\", \"F6\"]"));
+        assert_eq!(ui.key_row("Rename"), format!("Rename: {RENAME_KEYS}, F6"));
+        let written = if cfg!(target_os = "macos") {
+            r#"rename = ["F2", "Shift+Enter", "F6"]"#
+        } else {
+            r#"rename = ["F2", "F6"]"#
+        };
+        assert!(
+            ui.settings_file().contains(written),
+            "{}",
+            ui.settings_file()
+        );
     }
 
     #[gpui_kit::test]
@@ -9545,7 +9631,7 @@ mod tests {
     fn adding_a_key_the_command_has_changes_nothing(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "set-key-add-same");
         on_command(&mut ui, "Rename").press("shift-enter f2");
-        assert_eq!(ui.key_row("Rename"), "Rename: F2");
+        assert_eq!(ui.key_row("Rename"), format!("Rename: {RENAME_KEYS}"));
         assert_eq!(ui.settings_file(), "");
     }
 
@@ -9553,7 +9639,11 @@ mod tests {
     fn esc_while_waiting_leaves_the_keys_and_the_screen(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "set-key-esc");
         on_command(&mut ui, "Rename").press("enter escape");
-        assert_eq!(ui.key_rows(), ["Rename: F2"], "the search kept");
+        assert_eq!(
+            ui.key_rows(),
+            [format!("Rename: {RENAME_KEYS}")],
+            "the search kept"
+        );
         assert_eq!(ui.settings_file(), "");
     }
 
@@ -9573,7 +9663,7 @@ mod tests {
     fn delete_on_a_command_puts_its_default_keys_back(cx: &mut TestAppContext) {
         let mut ui = with_keys(cx, "set-key-default", r#"rename = "F6""#);
         on_command(&mut ui, "Rename").press("delete");
-        assert_eq!(ui.key_row("Rename"), "Rename: F2");
+        assert_eq!(ui.key_row("Rename"), format!("Rename: {RENAME_KEYS}"));
         assert!(
             !ui.settings_file().contains("rename"),
             "{}",
@@ -9627,7 +9717,7 @@ mod tests {
     fn esc_keeps_the_key_with_the_other_command(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "set-key-keep");
         on_command(&mut ui, "Rename").press("enter alt-c escape");
-        assert_eq!(ui.key_row("Rename"), "Rename: F2");
+        assert_eq!(ui.key_row("Rename"), format!("Rename: {RENAME_KEYS}"));
         assert_eq!(ui.settings_file(), "");
     }
 
@@ -9784,7 +9874,7 @@ mod tests {
         let search = ui.label_bounds("settings-search");
         ui.click_at(search.center());
         ui.type_text("ren");
-        assert_eq!(ui.key_rows(), ["Rename: F2"]);
+        assert_eq!(ui.key_rows(), [format!("Rename: {RENAME_KEYS}")]);
         assert_eq!(ui.settings_file(), "");
     }
 
@@ -11446,6 +11536,13 @@ mod tests {
         let mut rows = ui.found_rows();
         rows.sort();
         assert_eq!(rows, PROJECT_ROWS.map(os_path));
+    }
+
+    #[gpui_kit::test]
+    fn the_usual_search_key_finds_a_file_too(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "find-f");
+        ui.press("secondary-f");
+        assert!(ui.shows("finder"));
     }
 
     #[gpui_kit::test]
