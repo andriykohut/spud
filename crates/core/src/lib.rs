@@ -18,6 +18,7 @@ pub mod sort;
 pub mod state;
 pub mod transfer;
 pub mod undo;
+pub mod update;
 #[cfg(windows)]
 pub mod watch;
 

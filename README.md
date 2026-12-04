@@ -47,6 +47,7 @@ It is early. [Download it](#download) for your system, or [build it from source]
 - **Right-click** an item for a menu of what you can do with it, or the empty space below the items for the
   folder's.
 - **Live folders:** a pane updates by itself when files change.
+- **Update check:** the footer says when a newer spud is out, with a click to its release page.
 - **Looks:** 11 colour schemes (Ink, Graphite, Jade, Tokyo Night, Catppuccin Mocha, Rosé Pine, Kanagawa,
   Gruvbox, Everforest, Nord, and Paper for a light one), any installed font, and your own text size.
 
@@ -113,6 +114,13 @@ rename = ["F2", "Mod+R"]
 [bookmarks]
 home = "~"
 ```
+
+## Update check
+
+spud asks GitHub (`api.github.com`) for its latest release when it starts and once a day while it stays open. GitHub
+sees your IP address and spud's version; nothing else is sent. When a newer version is out, the footer says so: click
+it for the release page, or × to hide it until the next one. Turn the check off in Settings → General → Check for
+updates, or with `check_updates = false` under `[general]`. Check for updates in the command palette asks at once.
 
 ## Download
 

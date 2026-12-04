@@ -31,6 +31,7 @@ use spud_core::{
 use crate::layout::{content_width, text_width};
 use crate::pane::{Origin, Pane, folder_name};
 use crate::theme as ink;
+use crate::update::{self, Updates};
 use crate::{keys, settings_screen, workspace};
 
 actions!(
@@ -186,6 +187,8 @@ pub struct Jobs {
     hints_at: Option<FocusHandle>,
     /// The panes whose vim keys' words the footer shows, for the one with the keys.
     panes: Vec<WeakEntity<Pane>>,
+    /// What the footer's update notice tells of.
+    updates: Option<Entity<Updates>>,
 }
 
 /// The commands the footer hints at, each with the word it shows. A footer
@@ -217,7 +220,15 @@ impl Jobs {
             last: Last::Nothing,
             hints_at: None,
             panes: Vec::new(),
+            updates: None,
         }
+    }
+
+    /// Has the footer tell of a newer release `updates` knows of, after the
+    /// vim words and the jobs strip; the hints give way to it.
+    pub fn show_update(&mut self, updates: Entity<Updates>, cx: &mut Context<Self>) {
+        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+        self.updates = Some(updates);
     }
 
     /// Shows key hints in the footer, with the keys that run each command
@@ -1294,7 +1305,12 @@ impl Render for Jobs {
                 width(key) + scaled(5. * 2.) + scaled(5.) + width(word) + window.rem_size() * 0.75
             })
             .collect();
-        let room = content_width(window) - scaled(20. * 2.);
+        let notice_width = (self.updates.as_ref())
+            .and_then(|updates| update::notice_width(updates, width, window, cx))
+            // The left side's `gap_3` before the notice when the vim words or the jobs strip
+            // come first; counted with nothing before it too, which only drops a hint sooner.
+            .map(|notice| notice + window.rem_size() * 0.75);
+        let room = content_width(window) - scaled(20. * 2.) - notice_width.unwrap_or_default();
         let mut first = 0;
         while first < widths.len() && widths[first..].iter().fold(px(0.), |all, &w| all + w) > room
         {
@@ -1326,7 +1342,10 @@ impl Render for Jobs {
                     .overflow_hidden()
                     .gap_3()
                     .children(words)
-                    .child(left),
+                    .child(left)
+                    .children(
+                        (self.updates.as_ref()).and_then(|updates| update::notice(updates, cx)),
+                    ),
             )
             .children(hints);
         v_flex()

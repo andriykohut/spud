@@ -14,7 +14,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::{jobs, keys, pane, settings_screen, theme, workspace};
+use crate::{jobs, keys, pane, settings_screen, theme, update, workspace};
 
 /// A command as the palette lists it: its name and the action it runs.
 pub type Entry = (&'static str, &'static dyn Action);
@@ -68,6 +68,7 @@ pub const LIST: &[Entry] = &[
     ("Settings", &settings_screen::OpenSettings),
     ("Show keys", &settings_screen::ShowKeys),
     ("Open the settings file", &settings_screen::OpenSettingsFile),
+    ("Check for updates", &update::CheckForUpdates),
     ("Quit", &workspace::Quit),
 ];
 

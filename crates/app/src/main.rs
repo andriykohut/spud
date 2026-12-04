@@ -34,6 +34,7 @@ mod rename_list;
 mod settings;
 mod settings_screen;
 mod theme;
+mod update;
 mod viewer;
 mod vim_keys;
 mod watch;
@@ -70,6 +71,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             icon::show_in_dock();
             Store::init(spud_core::settings::dir(), cx);
+            update::init(cx);
             theme::follow_settings(cx);
             pane::bind_keys(cx);
             workspace::bind_keys(cx);

@@ -70,6 +70,9 @@ spud-platform.workspace = true
 gpui-kit.workspace = true
 futures.workspace = true
 image.workspace = true
+ureq.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
 
 # Watching folders on macOS and Linux; Windows has spud's own watcher.
 [target.'cfg(not(windows))'.dependencies]

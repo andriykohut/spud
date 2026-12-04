@@ -115,6 +115,15 @@ pub const KEY_SET: Setting = Setting {
     words: "vim lazyvim hjkl keymap bindings preset",
 };
 
+/// Whether spud asks GitHub for its latest release at launch and every day.
+pub const CHECK_UPDATES: Setting = Setting {
+    key: "check_updates",
+    page: Page::General,
+    label: "Check for updates",
+    kind: Kind::Switch { default: true },
+    words: "update version release new upgrade github",
+};
+
 pub const SHOW_HIDDEN: Setting = Setting {
     key: "show_hidden",
     page: Page::Files,
@@ -242,9 +251,10 @@ pub const SKIP: &str = "skip";
 pub const DEFAULT_SKIP: [&str; 4] = [".git", ".hg", ".svn", "node_modules"];
 
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 13] = [
+pub const ALL: [&Setting; 14] = [
     &REOPEN,
     &KEY_SET,
+    &CHECK_UPDATES,
     &SHOW_HIDDEN,
     &FOLDERS_ON_TOP,
     &DEFAULT_SORT,

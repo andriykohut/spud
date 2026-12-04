@@ -34,6 +34,7 @@ use crate::{
     rename_list::{self, RenameList},
     settings::Store,
     settings_screen::{Closed, OpenSettings, OpenSettingsFile, PickFont, SettingsScreen, ShowKeys},
+    update::{self, CheckForUpdates, Updates},
     viewer::{CloseViewer, Viewer},
 };
 
@@ -171,6 +172,10 @@ pub struct Workspace {
     state_file: Option<PathBuf>,
     /// The pane that last had the focus: 0 left, 1 right.
     focused: usize,
+    /// The releases the footer's update notice tells of.
+    updates: Entity<Updates>,
+    /// Whether a check for updates the palette asked for still runs.
+    checking: bool,
     /// Whether a write of what spud remembers is waiting to happen.
     saving: bool,
     /// What the panes were last told is wrong with the settings file.
@@ -202,6 +207,13 @@ impl Workspace {
         jobs.update(cx, |jobs, _| jobs.hint_keys_of(list));
         let words_of = panes.iter().map(Entity::downgrade).collect();
         jobs.update(cx, |jobs, cx| jobs.show_words_of(words_of, window, cx));
+        let updates = cx.new(|cx| Updates::new(start.hidden_update.as_deref(), cx));
+        jobs.update(cx, |jobs, cx| jobs.show_update(updates.clone(), cx));
+        // Hiding the notice is remembered with the rest.
+        cx.observe_in(&updates, window, |this, _, window, cx| {
+            this.save_soon(window, cx)
+        })
+        .detach();
         for pane in &panes {
             cx.subscribe(pane, Self::on_changed).detach();
             cx.observe_in(pane, window, |this, _, window, cx| {
@@ -261,6 +273,8 @@ impl Workspace {
             settings: None,
             state_file,
             focused,
+            updates,
+            checking: false,
             saving: false,
             told: None,
             key_menu: None,
@@ -352,7 +366,8 @@ impl Workspace {
     }
 
     /// Writes what spud remembers: the window's place, the focused pane,
-    /// and each pane's tabs, each with its folder, order and cursor item.
+    /// each pane's tabs, each with its folder, order and cursor item, and
+    /// the release whose update notice was hidden.
     fn save(&mut self, window: &Window, cx: &App) {
         self.saving = false;
         let [left, right] = &self.panes;
@@ -385,6 +400,7 @@ impl Workspace {
                 .panes
                 .each_ref()
                 .map(|p| Some(p.read(cx).remembered(cx))),
+            hidden_update: self.updates.read(cx).hidden().map(|v| v.to_string()),
         };
         // shortcut: a state file that can't be written isn't reported; the next launch
         // starts fresh.
@@ -392,6 +408,44 @@ impl Workspace {
             fs::create_dir_all(dir).ok();
         }
         fs::write(file, state.write()).ok();
+    }
+
+    /// Asks for the latest release now, whatever the setting, and says in the
+    /// focused pane's status line what came of it; opens the release's page
+    /// when it's newer than the running spud, even if its notice was hidden.
+    /// Does nothing while a check it started still runs.
+    fn check_for_updates(
+        &mut self,
+        _: &CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        let active = self.active_and_other(window, cx).0.clone();
+        active.update(cx, |pane, cx| {
+            pane.set_note("Checking for updates...".into(), cx)
+        });
+        let check = self.updates.update(cx, |updates, cx| updates.check(cx));
+        cx.spawn(async move |this, cx| {
+            let result = check.await;
+            this.update(cx, |this, cx| {
+                this.checking = false;
+                let note = match result {
+                    Ok(latest) if latest.version > update::running() => {
+                        cx.open_url(&latest.url);
+                        format!("spud {} is out", latest.version)
+                    }
+                    Ok(_) => format!("spud {} is the latest", update::running()),
+                    Err(reason) => format!("Couldn't check for updates: {reason}"),
+                };
+                active.update(cx, |pane, cx| pane.set_note(note, cx));
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Opens the viewer on the focused pane's cursor item, unless Space is
@@ -1184,6 +1238,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::list_names))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_settings_file))
+            .on_action(cx.listener(Self::check_for_updates))
             .on_action(cx.listener(Self::show_keys))
             .on_action(cx.listener(Self::quit))
             .relative()

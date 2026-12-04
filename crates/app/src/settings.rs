@@ -209,19 +209,23 @@ impl Store {
 
 /// How spud starts with the folders given on the command line, `args`: as
 /// it was left, from `state_file`, when the settings say to reopen, else in
-/// `cwd` with the default sort. A state file that's missing or can't be read
+/// `cwd` with the default sort. The hidden update notice comes from
+/// `state_file` either way. A state file that's missing or can't be read
 /// counts as nothing remembered.
 pub fn start(args: &[PathBuf], cwd: &Path, state_file: Option<&Path>, cx: &App) -> Start {
     let settings = Store::get(cx);
-    let remembered = settings
-        .switch(&REOPEN)
-        .then(|| fs::read_to_string(state_file?).ok())
-        .flatten()
+    let saved = state_file
+        .and_then(|file| fs::read_to_string(file).ok())
         .and_then(|text| State::read(&text));
+    let hidden_update = saved.as_ref().and_then(|state| state.hidden_update.clone());
+    let remembered = saved.filter(|_| settings.switch(&REOPEN));
     let default_sort = Sort::from_name(settings.choice(&DEFAULT_SORT))
         .unwrap_or_default()
         .with_folders_first(settings.switch(&FOLDERS_ON_TOP));
-    state::start(args, remembered, default_sort, cwd, settings.switch(&TABS))
+    Start {
+        hidden_update,
+        ..state::start(args, remembered, default_sort, cwd, settings.switch(&TABS))
+    }
 }
 
 #[cfg(test)]

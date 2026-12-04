@@ -1,6 +1,8 @@
 //! What spud remembers between launches, so it can reopen as it was left:
 //! the window's place, which pane had the focus, and each pane's tabs, each
-//! with its folder, order and cursor item. It lives in its own file, apart from the settings,
+//! with its folder, order and cursor item; and the release whose update
+//! notice the user hid, which holds even when spud doesn't reopen as it was
+//! left. It lives in its own file, apart from the settings,
 //! because it's spud's to write and nobody's to edit. A state file that
 //! can't be read counts as none: spud starts fresh.
 
@@ -18,6 +20,9 @@ pub struct State {
     /// 0 for the left pane, 1 for the right.
     pub focused: usize,
     pub panes: [Option<PaneTabs>; 2],
+    /// The release whose update notice the user hid (`0.3.0`, without the
+    /// tag's `v`); `None` when none is hidden.
+    pub hidden_update: Option<String>,
 }
 
 /// One pane's tabs as they were left: never empty, and `shown` is one of them.
@@ -117,10 +122,15 @@ impl State {
             Some(item) => usize::try_from(item.as_integer()?).ok()?.min(1),
             None => 0,
         };
+        // A value that isn't text hides nothing rather than losing the rest of the state.
+        let hidden_update = doc
+            .get("hidden_update")
+            .and_then(|item| Some(item.as_str()?.to_owned()));
         Some(State {
             window,
             focused,
             panes: [pane("left")?, pane("right")?],
+            hidden_update,
         })
     }
 
@@ -128,6 +138,9 @@ impl State {
     pub fn write(&self) -> String {
         let mut doc = DocumentMut::new();
         doc.insert("focused", toml_edit::value(self.focused as i64));
+        if let Some(version) = &self.hidden_update {
+            doc.insert("hidden_update", toml_edit::value(version.as_str()));
+        }
         if let Some(place) = &self.window {
             let mut table = Table::new();
             table.insert("x", toml_edit::value(f64::from(place.x)));
@@ -167,12 +180,15 @@ impl State {
 }
 
 /// How spud starts: each pane's tabs, each with its folder, order and cursor
-/// item, the pane with the focus and the window's place.
+/// item, the pane with the focus, the window's place and the release whose
+/// update notice is hidden.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Start {
     pub panes: [PaneTabs; 2],
     pub focused: usize,
     pub window: Option<Place>,
+    /// As [`State::hidden_update`].
+    pub hidden_update: Option<String>,
 }
 
 /// The folder spud counts as the one it was started in: `cwd`, or the home
@@ -277,6 +293,7 @@ pub fn start(
         panes,
         focused: state.focused,
         window: state.window,
+        hidden_update: state.hidden_update,
     }
 }
 
@@ -353,6 +370,7 @@ mod tests {
                 }),
                 Some(one(pane(Path::new("/right"), Sort::default(), None))),
             ],
+            hidden_update: None,
         }
     }
 
@@ -383,6 +401,7 @@ mod tests {
                     Some(("y.txt", 0)),
                 ))),
             ],
+            hidden_update: None,
         }
     }
 
@@ -402,9 +421,44 @@ mod tests {
                 Some(one(pane(Path::new("/x"), Sort::default(), None))),
                 None,
             ],
+            hidden_update: None,
         };
 
         assert_eq!(State::read(&state.write()), Some(state));
+    }
+
+    #[test]
+    fn a_hidden_update_reads_back_as_it_was_written() {
+        let state = State {
+            hidden_update: Some("0.3.0".into()),
+            ..remembered(Path::new("/some/where"))
+        };
+
+        assert!(state.write().contains("hidden_update = \"0.3.0\""));
+        assert_eq!(State::read(&state.write()), Some(state));
+    }
+
+    #[test]
+    fn a_hidden_update_that_isnt_text_hides_nothing() {
+        let state = remembered(Path::new("/some/where"));
+
+        // Top-level keys come before the tables.
+        assert_eq!(
+            State::read(&format!("hidden_update = 5\n{}", state.write())),
+            Some(state)
+        );
+    }
+
+    #[test]
+    fn start_carries_the_hidden_update() {
+        let state = State {
+            hidden_update: Some("0.3.0".into()),
+            ..remembered(Path::new("/some/where"))
+        };
+
+        let start = start(&[], Some(state), Sort::default(), Path::new("/"), true);
+
+        assert_eq!(start.hidden_update.as_deref(), Some("0.3.0"));
     }
 
     #[test]
@@ -584,6 +638,7 @@ mod tests {
                 }),
                 Some(one(pane(Path::new("/c"), Sort::default(), None))),
             ],
+            hidden_update: None,
         };
 
         assert_eq!(State::read(&state.write()), Some(state));

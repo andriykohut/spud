@@ -52,3 +52,11 @@ nucleo = "0.5.0"
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 # Spells each letter of a name one way, so a letter typed finds it however a name spells it.
 unicode-normalization = "0.1.26"
+# The update check's request to GitHub. Exact pin: spud hands rustls its crypto provider through
+# ureq's unstable `rustls-no-provider` feature and "unversioned" API, which can change in a minor release.
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# ureq's TLS, with ring for its crypto. ureq's own `rustls` feature would also bring webpki-roots,
+# whose licence (CDLA-Permissive-2.0) packaging/about.toml doesn't accept; the system's
+# certificates are used instead.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1.0.154"

@@ -4197,6 +4197,7 @@ mod tests {
     };
     use std::{collections::HashMap, fs};
 
+    mod update;
     mod vim;
 
     /// What the UI should call the place deleted items go to here.
@@ -4261,6 +4262,7 @@ mod tests {
             panes: [PaneTabs { tabs, shown: 0 }, one(tab_state(&other))],
             focused: 0,
             window: None,
+            hidden_update: None,
         };
         Ui::open_started(cx, dir, other, start, false, "")
     }
@@ -4439,6 +4441,7 @@ mod tests {
                 panes: [dir.clone(), other.clone()].map(|dir| one(tab_state(&dir))),
                 focused: 0,
                 window: None,
+                hidden_update: None,
             };
             Self::open_started(cx, dir, other, start, false, settings)
         }
@@ -7962,7 +7965,11 @@ mod tests {
         assert!(ui.shows("settings"));
         assert_eq!(
             ui.settings_rows(),
-            ["Reopen where I left off: on", "Keys: Default"]
+            [
+                "Reopen where I left off: on",
+                "Keys: Default",
+                "Check for updates: on"
+            ]
         );
         ui.press("escape");
         assert!(!ui.shows("settings"));
@@ -7988,7 +7995,11 @@ mod tests {
         ui.press("secondary-, down space");
         assert_eq!(
             ui.settings_rows(),
-            ["Reopen where I left off: off", "Keys: Default"]
+            [
+                "Reopen where I left off: off",
+                "Keys: Default",
+                "Check for updates: on"
+            ]
         );
         assert!(
             ui.settings_file().contains("[general]\nreopen = false\n"),
@@ -8016,7 +8027,11 @@ mod tests {
         ui.press("secondary-, down space delete");
         assert_eq!(
             ui.settings_rows(),
-            ["Reopen where I left off: on", "Keys: Default"]
+            [
+                "Reopen where I left off: on",
+                "Keys: Default",
+                "Check for updates: on"
+            ]
         );
         assert!(
             !ui.settings_file().contains("reopen"),
@@ -8037,7 +8052,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             ui.settings_rows(),
-            ["Reopen where I left off: off", "Keys: Default"]
+            [
+                "Reopen where I left off: off",
+                "Keys: Default",
+                "Check for updates: on"
+            ]
         );
     }
 
@@ -8051,7 +8070,11 @@ mod tests {
         ui.press("escape");
         assert_eq!(
             ui.settings_rows(),
-            ["Reopen where I left off: on", "Keys: Default"]
+            [
+                "Reopen where I left off: on",
+                "Keys: Default",
+                "Check for updates: on"
+            ]
         );
         assert!(!ui.press("escape").shows("settings"));
     }
@@ -8091,7 +8114,11 @@ mod tests {
         ui.press("secondary-, down up space");
         assert_eq!(
             ui.settings_rows(),
-            ["Reopen where I left off: on", "Keys: Default"]
+            [
+                "Reopen where I left off: on",
+                "Keys: Default",
+                "Check for updates: on"
+            ]
         );
         ui.type_text("default");
         assert_eq!(ui.settings_rows(), ["Default sort: Name A→Z"]);
@@ -8126,7 +8153,11 @@ mod tests {
         ui.press("secondary-, down space");
         assert_eq!(
             ui.settings_rows(),
-            ["Reopen where I left off: off", "Keys: Default"],
+            [
+                "Reopen where I left off: off",
+                "Keys: Default",
+                "Check for updates: on"
+            ],
             "applies unsaved"
         );
         assert!(ui.label_of("settings-warning").contains("aren't saved"));
@@ -8391,6 +8422,7 @@ mod tests {
             panes: [dir.clone(), other.clone()].map(|dir| one(tab_state(&dir))),
             focused: 0,
             window: None,
+            hidden_update: None,
         };
         let mut ui = Ui::open_started(cx, dir.clone(), other.clone(), start, true, "");
         ui.click_header(1).press("down down tab");
@@ -8430,6 +8462,7 @@ mod tests {
             ],
             focused: 1,
             window: None,
+            hidden_update: None,
         };
         let mut ui = Ui::open_started(cx, dir, other, start, false, "");
         assert_eq!(
@@ -8467,6 +8500,7 @@ mod tests {
             ],
             focused: 0,
             window: None,
+            hidden_update: None,
         };
         let mut ui = Ui::open_started(cx, dir, other, start, false, "");
         assert_eq!(ui.targets(), ["c.txt"]);
@@ -8489,6 +8523,7 @@ mod tests {
             ],
             focused: 0,
             window: None,
+            hidden_update: None,
         };
         let mut ui = Ui::open_started(cx, dir.clone(), other, start, true, "");
         assert_eq!(ui.left("pane-path"), dir.join("dir").display().to_string());

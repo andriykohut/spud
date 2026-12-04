@@ -10,7 +10,8 @@ use gpui_kit::{component::kbd::Kbd, *};
 use spud_core::settings::{CommandKeys, KeySet};
 
 use crate::{
-    jobs, palette, pane, settings::Store, settings_screen, theme, viewer, vim_keys, workspace,
+    jobs, palette, pane, settings::Store, settings_screen, theme, update, viewer, vim_keys,
+    workspace,
 };
 
 /// Every command keys can be given to, by its name in the settings file.
@@ -63,6 +64,7 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("settings", &settings_screen::OpenSettings),
     ("show_keys", &settings_screen::ShowKeys),
     ("open_the_settings_file", &settings_screen::OpenSettingsFile),
+    ("check_for_updates", &update::CheckForUpdates),
     ("quit", &workspace::Quit),
     ("new_tab", &pane::NewTab),
     ("open_in_a_new_tab", &pane::OpenInNewTab),
