@@ -1,7 +1,8 @@
 //! Opening a file in its default app, and learning whether it opened, which
-//! GPUI's `open_with_system` doesn't report. Tests get a stand-in per test
-//! thread that only notes what it was asked to open, since GPUI's test
-//! platform can't open anything.
+//! GPUI's `open_with_system` doesn't report; and showing a file in the
+//! system's file manager. Tests get a stand-in per test thread that only
+//! notes what it was asked to open or show, since GPUI's test platform can't
+//! do either.
 
 #[cfg(not(test))]
 use {
@@ -53,6 +54,13 @@ pub fn open(path: &Path, cx: &App) -> Task<bool> {
     })
 }
 
+/// Shows `path` selected in the system's file manager: Finder, Explorer, or
+/// whichever the desktop has on Linux.
+#[cfg(not(test))]
+pub fn reveal(path: &Path, cx: &App) {
+    cx.reveal_path(path);
+}
+
 #[cfg(test)]
 pub use stand_in::*;
 
@@ -67,6 +75,7 @@ mod stand_in {
     thread_local! {
         static OPENED: RefCell<Vec<PathBuf>> = RefCell::default();
         static REFUSED: RefCell<Vec<PathBuf>> = RefCell::default();
+        static REVEALED: RefCell<Vec<PathBuf>> = RefCell::default();
     }
 
     /// Notes that `path` was asked to be opened; the task gives false when
@@ -85,5 +94,15 @@ mod stand_in {
     /// What this thread was asked to open, in order.
     pub fn opened() -> Vec<PathBuf> {
         OPENED.with_borrow(Clone::clone)
+    }
+
+    /// Notes that `path` was asked to be shown in the file manager.
+    pub fn reveal(path: &Path, _: &App) {
+        REVEALED.with_borrow_mut(|revealed| revealed.push(path.to_path_buf()));
+    }
+
+    /// What this thread was asked to show in the file manager, in order.
+    pub fn revealed() -> Vec<PathBuf> {
+        REVEALED.with_borrow(Clone::clone)
     }
 }

@@ -43,6 +43,7 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     #[cfg(target_os = "macos")]
     ("move_copied_items_here", &workspace::MoveHere),
     ("copy_full_paths", &workspace::CopyPaths),
+    ("reveal_in_file_manager", &pane::RevealInFileManager),
     ("rename", &pane::Rename),
     ("new_folder", &pane::NewFolder),
     ("delete", &pane::Delete),
@@ -470,6 +471,11 @@ pub const FIXED: &[FixedKeys] = &[
         "File list",
         "Open with the mouse",
         Fixed::Words("double-click"),
+    ),
+    (
+        "File list",
+        "A menu of commands",
+        Fixed::Words("right-click"),
     ),
     ("Bars", "Confirm", Fixed::Actions(&[&pane::ConfirmField])),
     ("Bars", "Cancel", Fixed::Actions(&[&pane::CancelField])),
