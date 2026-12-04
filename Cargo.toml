@@ -33,6 +33,10 @@ libc = "0.2.191"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-app-kit = { version = "0.3.2", default-features = false }
+objc2-core-foundation = { version = "0.3.2", default-features = false }
+objc2-core-services = { version = "0.3.2", default-features = false }
+# A file's MIME type from its name, for Linux's records of which apps open it.
+mime_guess = "2.0.5"
 x11rb = "0.14.0"
 arboard = { version = "3.7.0", default-features = false }
 clipboard-win = { version = "5.4.3", features = ["std"] }

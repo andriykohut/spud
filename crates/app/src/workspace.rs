@@ -28,7 +28,7 @@ use crate::{
     finder::{self, Finder},
     fonts,
     jobs::{self, JobDone, Jobs, ToggleJobs},
-    key_menu, keys,
+    key_menu, keys, open_with,
     palette::{self, Palette},
     pane::{self, Changed, Moved, Pane},
     rename_list::{self, RenameList},
@@ -52,6 +52,7 @@ actions!(
         PasteFiles,
         MoveHere,
         CopyPaths,
+        OpenWith,
         QuickView,
         GoToABookmark,
         GoToADrive,
@@ -153,6 +154,7 @@ pub struct Workspace {
     _mounting: Task<()>,
     pub finder: Option<Finder>,
     pub fonts: Option<fonts::Picker>,
+    pub open_with: Option<open_with::Picker>,
     /// Names of the commands run from the palette, most recent first.
     recent: Vec<&'static str>,
     /// What spud last put on the clipboard, until it's moved or the
@@ -251,6 +253,7 @@ impl Workspace {
             _mounting: Task::ready(()),
             finder: None,
             fonts: None,
+            open_with: None,
             recent: Vec::new(),
             put: None,
             viewer: None,
@@ -720,6 +723,54 @@ impl Workspace {
         }
     }
 
+    /// Opens the Open with picker for what the focused pane's commands act on.
+    fn open_with(&mut self, _: &OpenWith, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_and_other(window, cx).0.clone();
+        let paths = active.read(cx).targets(cx);
+        if paths.is_empty() {
+            return;
+        }
+        self.open_with = Some(open_with::Picker::open(active, paths, window, cx));
+        cx.notify();
+    }
+
+    /// Closes the Open with picker and opens its items in the app in `row`,
+    /// or in the highlighted row with `None`; the pane's note says why when
+    /// the app couldn't be started. "Other app…" asks for the app first.
+    pub fn open_in_app(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(choice) = self.open_with.as_ref().and_then(|p| p.picked(row, cx)) else {
+            return;
+        };
+        let Some(picker) = self.open_with.take() else {
+            return;
+        };
+        picker.pane.focus_handle(cx).focus(window, cx);
+        cx.notify();
+        let (pane, paths) = (picker.pane.downgrade(), picker.paths);
+        let app = match choice {
+            open_with::Choice::App(app) => Task::ready(Some(app.id)),
+            open_with::Choice::Other => other_app(&paths, window, cx),
+        };
+        cx.spawn(async move |_, cx| {
+            let Some(app) = app.await else {
+                return;
+            };
+            let opened = cx.update(|cx| crate::opener::open_with(paths, app, cx));
+            if let Err(e) = opened.await {
+                let note = format!("Couldn't open with that app: {e}");
+                pane.update(cx, |pane, cx| pane.set_note(note, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Closes the Open with picker, leaving focus where it is.
+    pub fn close_open_with(&mut self, cx: &mut Context<Self>) {
+        if self.open_with.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Opens the drive picker for the focused pane.
     fn open_drives(&mut self, _: &GoToADrive, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_and_other(window, cx).0.clone();
@@ -1094,6 +1145,7 @@ impl Render for Workspace {
         let drives = (self.drives.as_mut()).map(|drives| drives.render(&ejecting, window, cx));
         let finder = self.finder.as_mut().map(|finder| finder.render(window, cx));
         let fonts = self.fonts.as_mut().map(|fonts| fonts.render(window, cx));
+        let open_with = (self.open_with.as_mut()).map(|picker| picker.render(window, cx));
         // Linux keeps the system frame where it couldn't get client decorations
         // (X11 without a compositor, or a compositor that insists on its own).
         let own_bar = !cfg!(target_os = "linux")
@@ -1121,6 +1173,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_bookmarks))
             .on_action(cx.listener(Self::open_drives))
             .on_action(cx.listener(Self::open_finder))
+            .on_action(cx.listener(Self::open_with))
             .on_action(cx.listener(Self::copy_files))
             .on_action(cx.listener(Self::cut_files))
             .on_action(cx.listener(Self::paste))
@@ -1199,6 +1252,7 @@ impl Render for Workspace {
             .children(drives)
             .children(finder)
             .children(fonts)
+            .children(open_with)
             .children(self.key_menu.as_ref().map(|(title, entries)| {
                 div()
                     .absolute()
@@ -1206,5 +1260,40 @@ impl Render for Workspace {
                     .bottom(ink::scaled(34.))
                     .child(key_menu::view(title, entries, cx))
             }))
+    }
+}
+
+/// Asks for an app the system doesn't list for `paths`: in a file dialog on
+/// macOS and Linux, where the task gives the app or program picked. On
+/// Windows, its own "Open with" dialog opens the first of `paths` in the app
+/// picked there, and the task gives nothing more to open.
+fn other_app(paths: &[PathBuf], window: &mut Window, cx: &mut App) -> Task<Option<String>> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else {
+            return Task::ready(None);
+        };
+        let path = paths[0].clone();
+        // The dialog is modal, so it opens from a task that runs after GPUI's
+        // dispatch returns rather than nested inside it, as a drag out does.
+        cx.spawn(async move |_| {
+            spud_platform::open_with::choose_and_open(&path, handle.hwnd.get()).ok();
+            None
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (paths, window);
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn(async move |_| {
+            let path = picked.await.ok()?.ok()??.into_iter().next()?;
+            Some(path.to_string_lossy().into_owned())
+        })
     }
 }

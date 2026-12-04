@@ -22,6 +22,7 @@ pub type Entry = (&'static str, &'static dyn Action);
 /// What the palette offers from a file list.
 pub const LIST: &[Entry] = &[
     ("Open", &pane::Open),
+    ("Open with…", &workspace::OpenWith),
     ("Quick preview", &workspace::QuickView),
     ("Go to the parent folder", &pane::Parent),
     ("Go back", &pane::GoBack),
@@ -48,16 +49,10 @@ pub const LIST: &[Entry] = &[
     #[cfg(target_os = "macos")]
     ("Move copied items here", &workspace::MoveHere),
     ("Copy full paths", &workspace::CopyPaths),
+    (pane::REVEAL, &pane::RevealInFileManager),
     ("Rename", &pane::Rename),
     ("New folder", &pane::NewFolder),
-    (
-        if cfg!(windows) {
-            "Delete to the Recycle Bin"
-        } else {
-            "Delete to the Trash"
-        },
-        &pane::Delete,
-    ),
+    (pane::DELETE, &pane::Delete),
     ("Delete permanently", &pane::DeletePermanently),
     ("Undo", &workspace::Undo),
     ("Mark or unmark", &pane::ToggleMark),

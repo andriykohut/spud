@@ -47,6 +47,7 @@ pub fn show_about_panel() {
 }
 
 pub mod clipboard;
+pub mod open_with;
 
 #[cfg(target_os = "linux")]
 pub mod xdnd;

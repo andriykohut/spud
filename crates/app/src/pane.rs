@@ -20,6 +20,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, FocusableExt as _, Icon, Sizable as _, h_flex,
         input::{InputEvent, InputState, MoveDown, MoveUp, Position},
+        menu::PopupMenu,
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_flex,
     },
@@ -100,9 +101,31 @@ actions!(
         GoToLastTab,
         GoBack,
         GoForward,
-        BookmarkThisFolder
+        BookmarkThisFolder,
+        RevealInFileManager
     ]
 );
+
+/// What deleting to the Trash, or the Recycle Bin, is called.
+pub(crate) const DELETE: &str = if cfg!(windows) {
+    "Delete to the Recycle Bin"
+} else {
+    "Delete to the Trash"
+};
+/// What the system's file manager is called where the command shows an item in it.
+pub(crate) const REVEAL: &str = if cfg!(target_os = "macos") {
+    "Reveal in Finder"
+} else if cfg!(windows) {
+    "Show in Explorer"
+} else {
+    "Show in the file manager"
+};
+/// The key for [`RevealInFileManager`]: VS Code's and Zed's.
+const REVEAL_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-alt-r"
+} else {
+    "alt-shift-r"
+};
 
 const CONTEXT: &str = "Pane";
 /// File-list keys apply only while the list itself has focus, not the pane's prompt.
@@ -171,6 +194,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("r"), Refresh, Some(LIST)),
         KeyBinding::new(secondary!("l"), GoToPath, Some(LIST)),
         KeyBinding::new("ctrl-h", ToggleHidden, Some(LIST)),
+        KeyBinding::new(REVEAL_KEY, RevealInFileManager, Some(LIST)),
         KeyBinding::new("enter", ConfirmField, Some(FIELD)),
         KeyBinding::new("escape", CancelField, Some(FIELD)),
         // The text field passes on keys it has no use for, such as Backspace at the start of the
@@ -187,6 +211,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("r"), NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("l"), NoAction, Some(FIELD)),
         KeyBinding::new("ctrl-h", NoAction, Some(FIELD)),
+        KeyBinding::new(REVEAL_KEY, NoAction, Some(FIELD)),
         KeyBinding::new("alt-c", NoAction, Some(FIELD)),
         KeyBinding::new("alt-m", NoAction, Some(FIELD)),
         KeyBinding::new(secondary!("j"), NoAction, Some(FIELD)),
@@ -305,6 +330,8 @@ struct Files {
     /// The pane, told when a header is clicked, when files are dragged over
     /// a folder row, and when a drag out of the window fails.
     pane: WeakEntity<Pane>,
+    /// The table's own focus, where the right-click menu's commands run.
+    focus: Option<FocusHandle>,
 }
 
 /// The rows' height, at the default text size.
@@ -431,6 +458,53 @@ impl TableDelegate for Files {
             .justify_center()
             .text_color(rgb(tones.faint))
             .child("Empty folder")
+    }
+
+    /// The right-click menu for `row_ix`, whose commands act on the marks or the
+    /// cursor row as their keys do; past the last row, the menu for the folder.
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        // An empty menu isn't shown; a right-click in the rename field gets the field's own.
+        let (Some(focus), None) = (&self.focus, &self.rename) else {
+            return menu;
+        };
+        let menu = menu.action_context(focus.clone());
+        // The table outlines the right-clicked row until this is cleared, over the cursor row that
+        // already shows it; the menu is built once, as it opens, so it no longer needs the row.
+        let table = cx.entity();
+        cx.defer(move |cx| table.update(cx, |table, cx| table.set_right_clicked_row(None, cx)));
+        if row_ix >= self.entries.len() {
+            return menu
+                .menu("New folder", Box::new(NewFolder))
+                .menu("Paste", Box::new(workspace::PasteFiles))
+                .separator()
+                .menu("Show or hide hidden files", Box::new(ToggleHidden))
+                .menu("Refresh", Box::new(Refresh));
+        }
+        menu.menu("Open", Box::new(Open))
+            .when(Store::get(cx).switch(&TABS), |menu| {
+                menu.menu("Open in a new tab", Box::new(OpenInNewTab))
+            })
+            .menu("Open with…", Box::new(workspace::OpenWith))
+            .menu("Quick preview", Box::new(workspace::QuickView))
+            .menu(REVEAL, Box::new(RevealInFileManager))
+            .separator()
+            .menu("Copy to the other pane", Box::new(workspace::CopyTo))
+            .menu("Move to the other pane", Box::new(workspace::MoveTo))
+            .separator()
+            .menu("Copy", Box::new(workspace::CopyFiles))
+            .menu("Cut", Box::new(workspace::CutFiles))
+            .menu("Paste", Box::new(workspace::PasteFiles))
+            .menu("Copy full paths", Box::new(workspace::CopyPaths))
+            .separator()
+            .menu("Rename", Box::new(Rename))
+            .menu(DELETE, Box::new(Delete))
+            .menu("Delete permanently", Box::new(DeletePermanently))
     }
 
     fn render_td(
@@ -744,6 +818,22 @@ impl TableDelegate for Files {
         #[cfg(not(windows))]
         let row = row.on_drag_move(cx.listener(claim_drop::<DraggedRows>(row_ix)));
         let row = row
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |table, _, window, cx| {
+                    // As in Explorer and Finder: a right-click on an unmarked row leaves only that
+                    // row chosen, and on a marked one the menu acts on all the marks.
+                    let files = table.delegate_mut();
+                    files.visual = None;
+                    if !files.marks.is_marked(row_ix) {
+                        files.marks.set_all(false);
+                    }
+                    table.set_selected_row(row_ix, cx);
+                    // Selecting forgets the right-clicked row, which the menu is built for.
+                    table.set_right_clicked_row(Some(row_ix), cx);
+                    table.focus_handle(cx).focus(window, cx);
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
@@ -1231,10 +1321,14 @@ impl Pane {
             visual: None,
             found: None,
             pane: cx.weak_entity(),
+            focus: None,
         };
         // A click on a header sorts by its column; selecting the column would take the cursor
         // row away.
         let table = cx.new(|cx| TableState::new(files, window, cx).col_selectable(false));
+        table.update(cx, |table, cx| {
+            table.delegate_mut().focus = Some(table.focus_handle(cx));
+        });
         cx.subscribe_in(
             &table,
             window,
@@ -2091,6 +2185,13 @@ impl Pane {
                 }
             })
             .detach();
+        }
+    }
+
+    /// Shows the first of the [`Pane::targets`] in the system's file manager.
+    fn reveal(&mut self, _: &RevealInFileManager, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.targets(cx).first() {
+            crate::opener::reveal(path, cx);
         }
     }
 
@@ -3120,6 +3221,7 @@ impl Render for Pane {
         v_flex()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::open))
+            .on_action(cx.listener(Self::reveal))
             .on_action(cx.listener(Self::parent))
             .map(|list| Self::vim_actions(list, cx))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.travel(Way::Back, cx)))
@@ -3347,14 +3449,29 @@ impl Render for Pane {
                     }),
             )
             .child(
-                div().flex_1().min_h_0().child(
-                    DataTable::new(&self.table)
-                        .with_size(gpui_kit::component::Size::Size(scaled(ROW_HEIGHT)))
-                        .header_row_height(scaled(ROW_HEIGHT))
-                        .bordered(false)
-                        // The cursor row and the pane's tone already show where the focus is.
-                        .focus_ring(false),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                        if ev.button != MouseButton::Right {
+                            return;
+                        }
+                        // A row the click lands on claims it after this; one no row claims
+                        // gets the folder's menu, which is the one past the last row.
+                        this.table.update(cx, |table, cx| {
+                            let past = table.delegate().entries.len();
+                            table.set_right_clicked_row(Some(past), cx);
+                            table.focus_handle(cx).focus(window, cx);
+                        });
+                    }))
+                    .child(
+                        DataTable::new(&self.table)
+                            .with_size(gpui_kit::component::Size::Size(scaled(ROW_HEIGHT)))
+                            .header_row_height(scaled(ROW_HEIGHT))
+                            .bordered(false)
+                            // The cursor row and the pane's tone already show where the focus is.
+                            .focus_ring(false),
+                    ),
             )
             .child(match &self.prompt {
                 Some(prompt) => {
@@ -4795,6 +4912,43 @@ mod tests {
             self.click_button_at(at, MouseButton::Middle)
         }
 
+        /// Right-clicks at `at` and gives the items of the menu that opens.
+        fn menu_at(&mut self, at: Point<Pixels>) -> Vec<String> {
+            self.click_button_at(at, MouseButton::Right);
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let items = window.within("popup-menu").find_all_by_role(Role::MenuItem);
+                    items
+                        .iter()
+                        .filter_map(|item| item.label().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap()
+        }
+
+        /// Right-clicks row `ix` and gives the items of the menu that opens.
+        fn menu_on(&mut self, ix: usize) -> Vec<String> {
+            let row = self.left_bounds(("row", ix)).unwrap();
+            self.menu_at(row.center())
+        }
+
+        /// Picks `label` in the open right-click menu.
+        fn pick(&mut self, label: &str) -> &mut Self {
+            let at = self
+                .cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .within("popup-menu")
+                        .find_by_label(label)
+                        .bounds()
+                        .center()
+                })
+                .unwrap();
+            self.click_at(at)
+        }
+
         /// Clicks `button` at `at`.
         fn click_button_at(&mut self, at: Point<Pixels>, button: MouseButton) -> &mut Self {
             self.cx
@@ -5542,6 +5696,99 @@ mod tests {
             .click(4, NONE)
             .targets();
         assert_eq!(targets, ["d.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn right_click_on_an_unmarked_row_leaves_only_it_chosen(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "right-click-unmarked");
+        ui.press("insert insert");
+        let menu = ui.menu_on(4);
+        assert_eq!(menu.first().map(String::as_str), Some("Open"));
+        assert!(menu.iter().any(|item| item == REVEAL));
+        assert_eq!(ui.targets(), ["d.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn right_click_on_a_marked_row_keeps_the_marks(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "right-click-marked");
+        ui.press("down insert insert");
+        ui.menu_on(1);
+        assert_eq!(ui.targets(), ["a.txt", "b.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn rename_from_the_right_click_menu_renames_the_row(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "right-click-rename");
+        ui.menu_on(2);
+        ui.pick("Rename").type_text("x").press("enter");
+        assert!(ui.exists("x.txt"));
+        assert!(!ui.exists("b.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn right_click_below_the_rows_offers_the_folders_commands(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "right-click-folder");
+        let last = ui.left_bounds(("row", 5usize)).unwrap();
+        let below = last.center() + point(px(0.), last.size.height * 3.);
+        assert_eq!(
+            ui.menu_at(below),
+            [
+                "New folder",
+                "Paste",
+                "Show or hide hidden files",
+                "Refresh"
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn reveal_shows_the_cursor_item_in_the_file_manager(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "reveal");
+        let (b, c) = (ui.dir.join("b.txt"), ui.dir.join("c.txt"));
+        ui.press(&format!("down down {REVEAL_KEY}"));
+        ui.menu_on(3);
+        ui.pick(REVEAL);
+        assert_eq!(crate::opener::revealed(), [b, c]);
+    }
+
+    fn program(name: &str, default: bool) -> spud_platform::open_with::App {
+        spud_platform::open_with::App {
+            name: name.into(),
+            id: format!("/Apps/{name}"),
+            default,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn open_with_lists_the_apps_default_first_then_any_other(cx: &mut TestAppContext) {
+        crate::opener::offer(vec![program("TextEdit", true), program("Zed", false)]);
+        let mut ui = Ui::open(cx, "open-with-list");
+        ui.menu_on(2);
+        ui.pick("Open with…");
+        assert_eq!(ui.label_of("open-with-picker"), "Open b.txt with");
+        assert_eq!(
+            ui.app_rows(),
+            ["TextEdit default", "Zed", crate::open_with::OTHER]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn picking_an_app_opens_the_marked_items_in_it(cx: &mut TestAppContext) {
+        crate::opener::offer(vec![program("TextEdit", true), program("Zed", false)]);
+        let mut ui = Ui::open(cx, "open-with-pick");
+        let (a, b) = (ui.dir.join("a.txt"), ui.dir.join("b.txt"));
+        ui.press("down insert insert");
+        ui.menu_on(1);
+        ui.pick("Open with…");
+        assert_eq!(ui.label_of("open-with-picker"), "Open 2 items with");
+        ui.type_text("zed");
+        assert_eq!(ui.app_rows(), ["Zed"]);
+        ui.press("enter");
+        assert_eq!(
+            crate::opener::opened_with(),
+            [(vec![a, b], "/Apps/Zed".to_owned())]
+        );
+        assert!(ui.app_rows().is_empty(), "the picker closes");
     }
 
     #[gpui_kit::test]
@@ -10471,6 +10718,19 @@ mod tests {
     }
 
     impl Ui<'_> {
+        /// The rows of the open Open with picker.
+        fn app_rows(&mut self) -> Vec<String> {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    (0usize..)
+                        .map_while(|ix| window.try_find(("app", ix)))
+                        .map(|row| row.label().unwrap_or_default().to_string())
+                        .collect()
+                })
+                .unwrap()
+        }
+
         /// What row `ix` of the open bookmark picker says, if it shows.
         fn bookmark(&mut self, ix: usize) -> Option<String> {
             self.cx

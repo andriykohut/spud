@@ -26,6 +26,7 @@ mod keys;
 mod layout;
 #[cfg(target_os = "macos")]
 mod menu;
+mod open_with;
 mod opener;
 mod palette;
 mod pane;
