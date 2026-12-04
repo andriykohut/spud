@@ -216,7 +216,8 @@ fn with_cancels(keys: Vec<(&'static str, Box<dyn Action>)>) -> Vec<(String, Box<
         .collect()
 }
 
-/// The whole vim set: the default bindings it keeps, then its own. A default
+/// The whole vim set: the default bindings it keeps, then its own, after the
+/// text-field guards that must rank below the defaults. A default
 /// binding goes where a vim binding has the same keys, or keys that start
 /// with it, in a place both work: Space stops previewing once Space starts
 /// the leader keys.
@@ -258,29 +259,31 @@ pub fn set(defaults: &[KeyBinding], cx: &App) -> Vec<KeyBinding> {
     }
     let everywhere = context(workspace::CONTEXT);
     let any_field = context(keys::TEXT_FIELD);
+    let mut before_defaults = Vec::new();
     for (key, action) in with_cancels(window()) {
         let Ok(binding) = KeyBinding::load(&key, action, everywhere.clone(), false, None, cx)
         else {
             continue;
         };
         // From a field the pane keys would leave it open with a pane typed
-        // into; a key the field binds itself, such as Ctrl+H on Windows and
-        // Linux, stays the field's.
+        // into. A key the field binds itself, such as Ctrl+H (find and replace)
+        // on Windows and Linux, gets its guard before the defaults: the field's
+        // binding outranks it at the same depth and keeps the key, while a
+        // field that can't search passes it on and the guard stops it there.
         let field_binds = defaults.iter().any(|d| {
             keys::same_strokes(d, &binding)
                 && d.predicate()
                     .is_some_and(|p| p.to_string() == keys::TEXT_FIELD)
         });
         let cancels = binding.action().as_any().is::<vim::CancelKeys>();
-        if !field_binds && !cancels {
-            guards.extend(KeyBinding::load(
-                &key,
-                Box::new(NoAction),
-                any_field.clone(),
-                false,
-                None,
-                cx,
-            ));
+        if !cancels {
+            let guard =
+                KeyBinding::load(&key, Box::new(NoAction), any_field.clone(), false, None, cx);
+            if field_binds {
+                before_defaults.extend(guard);
+            } else {
+                guards.extend(guard);
+            }
         }
         own.push(binding);
     }
@@ -312,11 +315,13 @@ pub fn set(defaults: &[KeyBinding], cx: &App) -> Vec<KeyBinding> {
             ));
         }
     }
-    let mut set: Vec<KeyBinding> = defaults
-        .iter()
-        .filter(|d| !own.iter().any(|v| keys::overrides(v, d)))
-        .cloned()
-        .collect();
+    let mut set = before_defaults;
+    set.extend(
+        defaults
+            .iter()
+            .filter(|d| !own.iter().any(|v| keys::overrides(v, d)))
+            .cloned(),
+    );
     set.extend(own);
     set.extend(guards);
     set
