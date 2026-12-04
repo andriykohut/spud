@@ -490,6 +490,7 @@ impl TableDelegate for Files {
             .when(Store::get(cx).switch(&TABS), |menu| {
                 menu.menu("Open in a new tab", Box::new(OpenInNewTab))
             })
+            .menu("Open with…", Box::new(workspace::OpenWith))
             .menu("Quick preview", Box::new(workspace::QuickView))
             .menu(REVEAL, Box::new(RevealInFileManager))
             .separator()
@@ -5750,6 +5751,46 @@ mod tests {
         assert_eq!(crate::opener::revealed(), [b, c]);
     }
 
+    fn program(name: &str, default: bool) -> spud_platform::open_with::App {
+        spud_platform::open_with::App {
+            name: name.into(),
+            id: format!("/Apps/{name}"),
+            default,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn open_with_lists_the_apps_default_first_then_any_other(cx: &mut TestAppContext) {
+        crate::opener::offer(vec![program("TextEdit", true), program("Zed", false)]);
+        let mut ui = Ui::open(cx, "open-with-list");
+        ui.menu_on(2);
+        ui.pick("Open with…");
+        assert_eq!(ui.label_of("open-with-picker"), "Open b.txt with");
+        assert_eq!(
+            ui.app_rows(),
+            ["TextEdit default", "Zed", crate::open_with::OTHER]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn picking_an_app_opens_the_marked_items_in_it(cx: &mut TestAppContext) {
+        crate::opener::offer(vec![program("TextEdit", true), program("Zed", false)]);
+        let mut ui = Ui::open(cx, "open-with-pick");
+        let (a, b) = (ui.dir.join("a.txt"), ui.dir.join("b.txt"));
+        ui.press("down insert insert");
+        ui.menu_on(1);
+        ui.pick("Open with…");
+        assert_eq!(ui.label_of("open-with-picker"), "Open 2 items with");
+        ui.type_text("zed");
+        assert_eq!(ui.app_rows(), ["Zed"]);
+        ui.press("enter");
+        assert_eq!(
+            crate::opener::opened_with(),
+            [(vec![a, b], "/Apps/Zed".to_owned())]
+        );
+        assert!(ui.app_rows().is_empty(), "the picker closes");
+    }
+
     #[gpui_kit::test]
     fn typing_selects_the_first_matching_name(cx: &mut TestAppContext) {
         assert_eq!(Ui::open(cx, "find").press("c").targets(), ["c.txt"]);
@@ -10677,6 +10718,19 @@ mod tests {
     }
 
     impl Ui<'_> {
+        /// The rows of the open Open with picker.
+        fn app_rows(&mut self) -> Vec<String> {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    (0usize..)
+                        .map_while(|ix| window.try_find(("app", ix)))
+                        .map(|row| row.label().unwrap_or_default().to_string())
+                        .collect()
+                })
+                .unwrap()
+        }
+
         /// What row `ix` of the open bookmark picker says, if it shows.
         fn bookmark(&mut self, ix: usize) -> Option<String> {
             self.cx

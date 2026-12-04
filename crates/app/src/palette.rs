@@ -22,6 +22,7 @@ pub type Entry = (&'static str, &'static dyn Action);
 /// What the palette offers from a file list.
 pub const LIST: &[Entry] = &[
     ("Open", &pane::Open),
+    ("Open with…", &workspace::OpenWith),
     ("Quick preview", &workspace::QuickView),
     ("Go to the parent folder", &pane::Parent),
     ("Go back", &pane::GoBack),

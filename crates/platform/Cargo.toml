@@ -7,6 +7,7 @@ publish.workspace = true
 
 # `drag` needs a GTK window on Linux, so it is only used where it works with any native window.
 [target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 drag.workspace = true
 raw-window-handle.workspace = true
 clipboard-win.workspace = true
@@ -18,7 +19,14 @@ arboard.workspace = true
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["std", "NSData"] }
 objc2-app-kit = { workspace = true, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFURL"] }
+objc2-core-services = { workspace = true, features = ["std", "LaunchServices", "LSInfo", "LSConstants"] }
 
 # GPUI drags files out on macOS and Wayland; on X11 spud speaks XDND itself.
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb.workspace = true
+mime_guess.workspace = true
+
+# Linux's open-with records are read and tested on every system.
+[dev-dependencies]
+mime_guess.workspace = true

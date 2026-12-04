@@ -17,6 +17,7 @@ use crate::{
 /// The names stay as they are: people's files use them.
 pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("open", &pane::Open),
+    ("open_with", &workspace::OpenWith),
     ("quick_preview", &workspace::QuickView),
     ("go_to_the_parent_folder", &pane::Parent),
     ("go_back", &pane::GoBack),

@@ -42,6 +42,8 @@ It is early. [Download it](#download) for your system, or [build it from source]
   <kbd>Ctrl+B</kbd> to go), or pick a drive (<kbd>Ctrl+Shift+D</kbd>).
 - **Other apps:** copy, cut and paste files to and from Explorer, Finder and Linux file managers, drag
   files out to other apps, and show an item in Finder or Explorer (<kbd>Alt+Shift+R</kbd>, <kbd>⌥⌘R</kbd> on a Mac).
+- **Open with** another app: a list of the apps your system has for the marked items, the default first, or any
+  other app.
 - **Right-click** an item for a menu of what you can do with it, or the empty space below the items for the
   folder's.
 - **Live folders:** a pane updates by itself when files change.
