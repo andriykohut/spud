@@ -74,6 +74,9 @@ impl MenuBar {
                         ..
                     } => menu.item(
                         PopupMenuItem::new(name)
+                            .when(action.partial_eq(&crate::pane::DeletePermanently), |item| {
+                                item.danger()
+                            })
                             .action(action)
                             .checked(checked)
                             .disabled(disabled),

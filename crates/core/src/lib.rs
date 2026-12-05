@@ -3,6 +3,7 @@
 //! it directly testable and lets it survive a toolkit change.
 
 pub mod bulk;
+pub mod compare;
 pub mod drives;
 pub mod find;
 pub mod goto;

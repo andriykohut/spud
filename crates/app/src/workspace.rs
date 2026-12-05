@@ -1,5 +1,5 @@
 //! The window's root view: spud's own title bar, then two panes side by side
-//! above the jobs strip, or the viewer over the whole window. It owns what
+//! above the jobs strip, or the viewer or the compare view over the whole window. It owns what
 //! spans both panes: moving focus between them, copying and moving from one
 //! to the other, the clipboard, undoing the last operation, the command
 //! palette, the bookmark picker, the drive picker and the finder, keeping each pane up to date with
@@ -24,7 +24,9 @@ use spud_core::{
 use crate::theme as ink;
 use crate::{
     bookmarks::{self, Picker},
-    clipboard, drives,
+    clipboard,
+    compare::{CloseCompare, Compare},
+    drives,
     finder::{self, Finder},
     fonts,
     jobs::{self, JobDone, Jobs, ToggleJobs},
@@ -57,6 +59,7 @@ actions!(
         CopyPaths,
         OpenWith,
         QuickView,
+        CompareFiles,
         GoToABookmark,
         GoToADrive,
         FindAFile,
@@ -165,6 +168,8 @@ pub struct Workspace {
     put: Option<Put>,
     /// The open viewer and the pane it was opened from.
     viewer: Option<(Entity<Viewer>, Entity<Pane>)>,
+    /// The open compare view and the pane it was opened from.
+    compare: Option<(Entity<Compare>, Entity<Pane>)>,
     /// The open rename list and the pane whose items it names.
     rename_list: Option<(Entity<RenameList>, Entity<Pane>)>,
     /// The open settings screen and where the focus was before it opened.
@@ -281,6 +286,7 @@ impl Workspace {
             recent: Vec::new(),
             put: None,
             viewer: None,
+            compare: None,
             rename_list: None,
             settings: None,
             state_file,
@@ -485,6 +491,41 @@ impl Workspace {
         if let Some((viewer, pane)) = self.viewer.take() {
             let shown = viewer.read(cx).path().to_path_buf();
             pane.update(cx, |pane, cx| pane.put_cursor_on(&shown, cx));
+            pane.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Compares the focused pane's two marked files, or else the file under
+    /// each pane's cursor, the left one with the right; says what to do in the
+    /// focused pane when those aren't two files.
+    fn compare_files(&mut self, _: &CompareFiles, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_and_other(window, cx).0.clone();
+        let mut pair = active.read(cx).targets(cx);
+        if pair.len() != 2 {
+            pair = (self.panes.iter())
+                .filter_map(|pane| {
+                    let (items, row) = pane.read(cx).viewable(cx)?;
+                    items.into_iter().nth(row)
+                })
+                .collect();
+        }
+        match <[PathBuf; 2]>::try_from(pair) {
+            Ok([a, b]) if a.is_file() && b.is_file() => {
+                let compare = cx.new(|cx| Compare::new(a, b, window, cx));
+                self.compare = Some((compare, active));
+                cx.notify();
+            }
+            _ => active.update(cx, |pane, cx| {
+                let note = "Mark two files to compare, or put each pane's cursor on one";
+                pane.set_note(note.into(), cx);
+            }),
+        }
+    }
+
+    /// Back to the pane the compare view was opened from.
+    fn close_compare(&mut self, _: &CloseCompare, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, pane)) = self.compare.take() {
             pane.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
@@ -1185,6 +1226,7 @@ impl Workspace {
                 came_from.focus(window, cx);
             }
             self.close_viewer(&CloseViewer, window, cx);
+            self.close_compare(&CloseCompare, window, cx);
             if let Some((_, pane)) = self.rename_list.take() {
                 pane.focus_handle(cx).focus(window, cx);
             }
@@ -1204,7 +1246,11 @@ impl Workspace {
 
     fn toggle_jobs(&mut self, _: &ToggleJobs, window: &mut Window, cx: &mut Context<Self>) {
         // The drawer isn't drawn behind these, so it would take the keyboard unseen.
-        if self.settings.is_some() || self.viewer.is_some() || self.rename_list.is_some() {
+        if self.settings.is_some()
+            || self.viewer.is_some()
+            || self.compare.is_some()
+            || self.rename_list.is_some()
+        {
             return;
         }
         self.jobs.update(cx, |jobs, cx| jobs.toggle(window, cx));
@@ -1273,6 +1319,7 @@ impl Render for Workspace {
             .filter(|_| self.fonts.is_none())
             .map(|(screen, _)| AnyView::from(screen.clone()))
             .or_else(|| Some(self.viewer.as_ref()?.0.clone().into()))
+            .or_else(|| Some(self.compare.as_ref()?.0.clone().into()))
             .or_else(|| Some(self.rename_list.as_ref()?.0.clone().into()));
         v_flex()
             .key_context(CONTEXT)
@@ -1295,6 +1342,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_paths))
             .on_action(cx.listener(Self::quick_view))
             .on_action(cx.listener(Self::close_viewer))
+            .on_action(cx.listener(Self::compare_files))
+            .on_action(cx.listener(Self::close_compare))
             .on_action(cx.listener(Self::list_names))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_settings_file))

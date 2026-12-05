@@ -109,7 +109,7 @@ struct Card {
 }
 
 /// Sets its flag when dropped.
-struct Stop(Arc<AtomicBool>);
+pub(crate) struct Stop(pub(crate) Arc<AtomicBool>);
 
 impl Drop for Stop {
     fn drop(&mut self) {
@@ -629,7 +629,7 @@ fn count(path: &Path, stop: &AtomicBool) -> Option<(u64, u64)> {
     Some((items, bytes))
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),

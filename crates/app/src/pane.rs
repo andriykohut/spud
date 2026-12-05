@@ -20,7 +20,8 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, FocusableExt as _, Icon, Sizable as _, h_flex,
         input::{InputEvent, InputState, MoveDown, MoveUp, Position},
-        menu::PopupMenu,
+        live_region::LiveRegion,
+        menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem, ShowContextMenu},
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_flex,
     },
@@ -332,6 +333,9 @@ struct Files {
     pane: WeakEntity<Pane>,
     /// The table's own focus, where the right-click menu's commands run.
     focus: Option<FocusHandle>,
+    /// The row menu Shift+F10 opened, drawn under the cursor row, and what
+    /// forgets it as it closes.
+    key_menu: Option<(Entity<PopupMenu>, Subscription)>,
 }
 
 /// The rows' height, at the default text size.
@@ -460,51 +464,20 @@ impl TableDelegate for Files {
             .child("Empty folder")
     }
 
-    /// The right-click menu for `row_ix`, whose commands act on the marks or the
-    /// cursor row as their keys do; past the last row, the menu for the folder.
+    /// The right-click menu for a row: [`row_menu`]. The folder's menu, past
+    /// the last row, is [`folder_menu`].
     fn context_menu(
         &mut self,
-        row_ix: usize,
+        _: usize,
         menu: PopupMenu,
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        // An empty menu isn't shown; a right-click in the rename field gets the field's own.
-        let (Some(focus), None) = (&self.focus, &self.rename) else {
-            return menu;
-        };
-        let menu = menu.action_context(focus.clone());
         // The table outlines the right-clicked row until this is cleared, over the cursor row that
         // already shows it; the menu is built once, as it opens, so it no longer needs the row.
         let table = cx.entity();
         cx.defer(move |cx| table.update(cx, |table, cx| table.set_right_clicked_row(None, cx)));
-        if row_ix >= self.entries.len() {
-            return menu
-                .menu("New folder", Box::new(NewFolder))
-                .menu("Paste", Box::new(workspace::PasteFiles))
-                .separator()
-                .menu("Show or hide hidden files", Box::new(ToggleHidden))
-                .menu("Refresh", Box::new(Refresh));
-        }
-        menu.menu("Open", Box::new(Open))
-            .when(Store::get(cx).switch(&TABS), |menu| {
-                menu.menu("Open in a new tab", Box::new(OpenInNewTab))
-            })
-            .menu("Open with…", Box::new(workspace::OpenWith))
-            .menu("Quick preview", Box::new(workspace::QuickView))
-            .menu(REVEAL, Box::new(RevealInFileManager))
-            .separator()
-            .menu("Copy to the other pane", Box::new(workspace::CopyTo))
-            .menu("Move to the other pane", Box::new(workspace::MoveTo))
-            .separator()
-            .menu("Copy", Box::new(workspace::CopyFiles))
-            .menu("Cut", Box::new(workspace::CutFiles))
-            .menu("Paste", Box::new(workspace::PasteFiles))
-            .menu("Copy full paths", Box::new(workspace::CopyPaths))
-            .separator()
-            .menu("Rename", Box::new(Rename))
-            .menu(DELETE, Box::new(Delete))
-            .menu("Delete permanently", Box::new(DeletePermanently))
+        row_menu(self, menu, cx)
     }
 
     fn render_td(
@@ -720,7 +693,18 @@ impl TableDelegate for Files {
                 |row| row.opacity(0.5),
             )
             .when(self.cursor == Some(row_ix), |row| {
-                row.child(div().absolute().inset_0().bg(rgb(fill))).child(
+                row.children(self.key_menu.as_ref().map(|(menu, _)| {
+                    div().absolute().left_0().bottom_0().child(
+                        deferred(
+                            anchored()
+                                .snap_to_window_with_margin(px(8.))
+                                .child(menu.clone()),
+                        )
+                        .with_priority(1),
+                    )
+                }))
+                .child(div().absolute().inset_0().bg(rgb(fill)))
+                .child(
                     div()
                         .absolute()
                         .left_0()
@@ -933,6 +917,53 @@ impl TableDelegate for Files {
     fn loading(&self, _: &App) -> bool {
         self.loading
     }
+}
+
+/// The right-click menu for the rows of `files`, whose commands act on the
+/// marks or the cursor row as their keys do: empty (so not shown) while a name
+/// is being edited, when a right-click in the name field gets the field's own.
+fn row_menu(files: &Files, menu: PopupMenu, cx: &App) -> PopupMenu {
+    let (Some(focus), None) = (&files.focus, &files.rename) else {
+        return menu;
+    };
+    menu.action_context(focus.clone())
+        .menu("Open", Box::new(Open))
+        .when(Store::get(cx).switch(&TABS), |menu| {
+            menu.menu("Open in a new tab", Box::new(OpenInNewTab))
+        })
+        .menu("Open with…", Box::new(workspace::OpenWith))
+        .menu("Quick preview", Box::new(workspace::QuickView))
+        .menu(REVEAL, Box::new(RevealInFileManager))
+        .separator()
+        .menu("Copy to the other pane", Box::new(workspace::CopyTo))
+        .menu("Move to the other pane", Box::new(workspace::MoveTo))
+        .separator()
+        .menu("Copy", Box::new(workspace::CopyFiles))
+        .menu("Cut", Box::new(workspace::CutFiles))
+        .menu("Paste", Box::new(workspace::PasteFiles))
+        .menu("Copy full paths", Box::new(workspace::CopyPaths))
+        .separator()
+        .menu("Rename", Box::new(Rename))
+        .menu(DELETE, Box::new(Delete))
+        .item(
+            PopupMenuItem::new("Delete permanently")
+                .action(Box::new(DeletePermanently))
+                .danger(),
+        )
+}
+
+/// The right-click menu for the folder `files` shows, past its last row: empty
+/// (so not shown) while a name is being edited.
+fn folder_menu(files: &Files, menu: PopupMenu) -> PopupMenu {
+    let (Some(focus), None) = (&files.focus, &files.rename) else {
+        return menu;
+    };
+    menu.action_context(focus.clone())
+        .menu("New folder", Box::new(NewFolder))
+        .menu("Paste", Box::new(workspace::PasteFiles))
+        .separator()
+        .menu("Show or hide hidden files", Box::new(ToggleHidden))
+        .menu("Refresh", Box::new(Refresh))
 }
 
 /// A kind's icon as an SVG, what the icon is called for those who can't see
@@ -1233,6 +1264,9 @@ pub struct Pane {
     /// A word on the last thing done, such as an undo, shown in the status
     /// bar until the next file operation starts.
     note: Option<SharedString>,
+    /// How many notes were set: each is a new live region, so the same note
+    /// twice is read out twice.
+    notes: usize,
     find: String,
     last_key: Instant,
     /// The count typed before a vim key, such as the 5 of `5j`.
@@ -1322,6 +1356,7 @@ impl Pane {
             found: None,
             pane: cx.weak_entity(),
             focus: None,
+            key_menu: None,
         };
         // A click on a header sorts by its column; selecting the column would take the cursor
         // row away.
@@ -1415,6 +1450,7 @@ impl Pane {
             op_error: None,
             busy: None,
             note: None,
+            notes: 0,
             find: String::new(),
             last_key: Instant::now(),
             count: None,
@@ -2278,6 +2314,39 @@ impl Pane {
         self.update_marks(cx, |marks| marks.set_all(false));
     }
 
+    /// Opens the right-click menu of the marks or the cursor row under the
+    /// cursor row, scrolled into view, as Shift+F10 asks. With no cursor row,
+    /// or while a name is being edited, the key goes on to the folder's menu.
+    fn show_row_menu(&mut self, _: &ShowContextMenu, window: &mut Window, cx: &mut Context<Self>) {
+        let table = self.table.clone();
+        let Some(cursor) = table.read(cx).delegate().cursor else {
+            cx.propagate();
+            return;
+        };
+        let menu = PopupMenu::build(window, cx, |menu, _, cx| {
+            row_menu(table.read(cx).delegate(), menu, cx)
+        });
+        if menu.read(cx).is_empty() {
+            cx.propagate();
+            return;
+        }
+        menu.focus_handle(cx).focus(window, cx);
+        let closed = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.table.update(cx, |table, cx| {
+                table.delegate_mut().key_menu = None;
+                cx.notify();
+            });
+        });
+        table.update(cx, |table, cx| {
+            if !table.visible_range().rows().contains(&cursor) {
+                table.scroll_to_row(cursor, cx);
+            }
+            table.delegate_mut().key_menu = Some((menu, closed));
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.targets(cx);
         self.run_delete(paths, ops::Delete::ToTrash, false, window, cx);
@@ -2517,6 +2586,7 @@ impl Pane {
     /// Shows `note` in the status bar until the next file operation starts.
     pub fn set_note(&mut self, note: String, cx: &mut Context<Self>) {
         self.note = Some(note.into());
+        self.notes += 1;
         cx.notify();
     }
 
@@ -3450,20 +3520,35 @@ impl Render for Pane {
             )
             .child(
                 div()
+                    .id("folder-menu")
                     .flex_1()
                     .min_h_0()
                     .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                        if ev.button != MouseButton::Right {
-                            return;
+                        if ev.button == MouseButton::Right {
+                            this.table.focus_handle(cx).focus(window, cx);
                         }
-                        // A row the click lands on claims it after this; one no row claims
-                        // gets the folder's menu, which is the one past the last row.
-                        this.table.update(cx, |table, cx| {
-                            let past = table.delegate().entries.len();
-                            table.set_right_clicked_row(Some(past), cx);
-                            table.focus_handle(cx).focus(window, cx);
-                        });
                     }))
+                    // Runs before the folder menu's own Shift+F10, which opens only when this
+                    // passes the key on.
+                    .on_action(cx.listener(Self::show_row_menu))
+                    // Holds the rows still under the Shift+F10 menu, as a right-click menu does.
+                    .when(self.table.read(cx).delegate().key_menu.is_some(), |list| {
+                        list.child(deferred(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .on_scroll(|_, _, cx| cx.stop_propagation()),
+                        ))
+                    })
+                    // The table's menu is empty past the last row and in an empty folder, which
+                    // hands the right-click out to this one.
+                    .context_menu({
+                        let table = self.table.downgrade();
+                        move |menu, _, cx| match table.upgrade() {
+                            Some(table) => folder_menu(table.read(cx).delegate(), menu),
+                            None => menu,
+                        }
+                    })
                     .child(
                         DataTable::new(&self.table)
                             .with_size(gpui_kit::component::Size::Size(scaled(ROW_HEIGHT)))
@@ -3592,13 +3677,19 @@ impl Render for Pane {
                                                     .test_support()
                                             }))
                                             .children(self.note.clone().map(|note| {
+                                                // No role, so no accessibility node of its
+                                                // own: the region is the one a screen
+                                                // reader meets, and it reads the note out.
                                                 div()
                                                     .id("pane-note")
                                                     .min_w_0()
                                                     .truncate()
                                                     .aria_label(note.clone())
                                                     .text_color(theme.foreground)
-                                                    .child(note)
+                                                    .child(
+                                                        LiveRegion::new(("said", self.notes), note)
+                                                            .truncate(),
+                                                    )
                                                     .test_support()
                                             }))
                                     }))
@@ -4490,6 +4581,7 @@ mod tests {
                 crate::workspace::bind_keys(cx);
                 crate::jobs::bind_keys(cx);
                 crate::viewer::bind_keys(cx);
+                crate::compare::bind_keys(cx);
                 crate::rename_list::bind_keys(cx);
                 crate::keys::follow(cx);
                 let options = WindowOptions {
@@ -4739,6 +4831,32 @@ mod tests {
             self
         }
 
+        /// Runs Compare files from the palette: it has no key.
+        fn compare(&mut self) -> &mut Self {
+            self.press("secondary-shift-p")
+                .type_text("compare files")
+                .press("enter")
+        }
+
+        /// The line of the second file at the top of the compare view.
+        fn top_compared_line(&mut self) -> Option<usize> {
+            let top = self.bounds_of("compare-title")?.bottom();
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let elements = window.elements();
+                    let lines = elements.iter().filter_map(|e| {
+                        let line = e.label()?.strip_prefix("Select Modified line ")?;
+                        Some((e.bounds().top(), line.parse().ok()?))
+                    });
+                    let shown = lines.filter(|(y, _)| *y >= top);
+                    shown
+                        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+                        .map(|(_, line)| line)
+                })
+                .unwrap()
+        }
+
         /// What the viewer's header says; empty while it's closed.
         fn viewer_title(&mut self) -> String {
             self.label_of("viewer-title")
@@ -4929,6 +5047,11 @@ mod tests {
         /// Right-clicks at `at` and gives the items of the menu that opens.
         fn menu_at(&mut self, at: Point<Pixels>) -> Vec<String> {
             self.click_button_at(at, MouseButton::Right);
+            self.menu_items()
+        }
+
+        /// The items of the open menu.
+        fn menu_items(&mut self) -> Vec<String> {
             self.cx
                 .update_window(self.window, |_, window, cx| {
                     window.render_frame(cx);
@@ -5740,6 +5863,26 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn shift_f10_opens_the_marks_menu_under_the_cursor_row(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "shift-f10");
+        // Tall enough for the whole menu under the row.
+        VisualTestContext::from_window(ui.window, ui.cx).simulate_resize(size(px(1000.), px(800.)));
+        ui.press("down insert insert shift-f10");
+        assert_eq!(ui.menu_items().first().map(String::as_str), Some("Open"));
+        let row = ui.left_bounds(("row", 3usize)).unwrap();
+        let menu = ui.bounds_of("popup-menu").unwrap();
+        assert_eq!(menu.left(), row.left());
+        let gap = row.bottom() - menu.top();
+        assert!(
+            px(0.) <= gap && gap <= px(1.),
+            "{menu:?} hangs from {row:?}"
+        );
+        assert_eq!(ui.targets(), ["a.txt", "b.txt"]);
+        ui.press("escape");
+        assert_eq!(ui.bounds_of("popup-menu"), None);
+    }
+
+    #[gpui_kit::test]
     fn right_click_below_the_rows_offers_the_folders_commands(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "right-click-folder");
         let last = ui.left_bounds(("row", 5usize)).unwrap();
@@ -6483,6 +6626,8 @@ mod tests {
         ui.press("down alt-c enter");
         assert!(ui.other.join("a.txt").is_file());
         assert!(!ui.shows("jobs-strip"));
+        let to = ui.other.display().to_string();
+        assert_eq!(ui.label_of("job-said"), format!("copy a.txt to {to}: done"));
     }
 
     #[gpui_kit::test]
@@ -6491,6 +6636,11 @@ mod tests {
         fs::write(ui.other.join("a.txt"), "").unwrap();
         ui.press("down alt-c enter");
         assert!(ui.shows("jobs-strip"));
+        let to = ui.other.display().to_string();
+        assert_eq!(
+            ui.label_of("job-said"),
+            format!("copy a.txt to {to}: 1 conflict")
+        );
         ui.press("secondary-j delete");
         assert!(!ui.shows("jobs-strip"));
     }
@@ -7394,6 +7544,102 @@ mod tests {
         );
         ui.press("escape");
         assert!(!ui.shows("viewer"));
+    }
+
+    #[gpui_kit::test]
+    fn two_marked_files_are_compared_and_escape_goes_back(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "compare-marks");
+        fs::write(
+            ui.dir.join("a.txt"),
+            "one
+two
+three
+",
+        )
+        .unwrap();
+        fs::write(
+            ui.dir.join("b.txt"),
+            "one
+2
+three
+",
+        )
+        .unwrap();
+        ui.press("down insert insert").compare();
+        assert_eq!(
+            ui.label_of("compare-title"),
+            "a.txt ↔ b.txt · 14 B ↔ 12 B · +1 −1"
+        );
+        ui.press("escape");
+        assert!(!ui.shows("compare"));
+        ui.press("insert");
+        assert_eq!(ui.targets(), ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn without_two_marks_the_files_under_both_cursors_are_compared(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "compare-cursors");
+        fs::write(
+            ui.dir.join("b.txt"),
+            "same
+",
+        )
+        .unwrap();
+        fs::write(
+            ui.other.join("x.txt"),
+            "same
+",
+        )
+        .unwrap();
+        ui.other_pane.update(ui.cx, Pane::reload);
+        ui.wait().press("down down tab").compare();
+        assert_eq!(ui.label_of("compare-title"), "b.txt ↔ x.txt · 5 B ↔ 5 B");
+        assert_eq!(ui.label_of("compare-said"), "The files are identical");
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_under_a_cursor_is_not_compared(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "compare-folder");
+        fs::write(ui.other.join("x.txt"), "").unwrap();
+        ui.other_pane.update(ui.cx, Pane::reload);
+        ui.wait().compare();
+        assert!(!ui.shows("compare"));
+        assert_eq!(
+            ui.note(),
+            "Mark two files to compare, or put each pane's cursor on one"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn f7_and_shift_f7_go_to_the_next_and_previous_change(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "compare-changes");
+        let old: String = (1..=1000)
+            .map(|n| {
+                format!(
+                    "line {n}
+"
+                )
+            })
+            .collect();
+        let new = (1..=9).fold(old.clone(), |text, n| {
+            text.replace(
+                &format!(
+                    "line {}
+",
+                    n * 100
+                ),
+                "changed
+",
+            )
+        });
+        fs::write(ui.dir.join("a.txt"), old).unwrap();
+        fs::write(ui.dir.join("b.txt"), new).unwrap();
+        ui.press("down insert insert").compare().press("f7");
+        assert_eq!(ui.top_compared_line(), Some(100));
+        ui.press("f7");
+        assert_eq!(ui.top_compared_line(), Some(200));
+        ui.press("shift-f7");
+        assert_eq!(ui.top_compared_line(), Some(100));
     }
 
     #[gpui_kit::test]

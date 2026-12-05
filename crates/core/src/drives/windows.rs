@@ -448,7 +448,7 @@ fn eject_media(path: &[u16], access: u32) -> Result<(), String> {
         return detach_image(&image);
     }
     let allowed = PREVENT_MEDIA_REMOVAL {
-        PreventMediaRemoval: false,
+        PreventMediaRemoval: 0,
     };
     drive
         .control(IOCTL_STORAGE_MEDIA_REMOVAL, Some(&allowed), &mut [])

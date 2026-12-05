@@ -13,16 +13,16 @@ spud-core = { path = "crates/core" }
 spud-platform = { path = "crates/platform" }
 # Exact pin: GPUI Kit ships breaking minor releases most weeks, so upgrades are deliberate.
 # syntect colors the viewer's text in ~200 languages.
-gpui-kit = { version = "=0.11.0", features = ["syntect"] }
+gpui-kit = { version = "=0.12.0", features = ["syntect"] }
 drag = "2.1.1"
 raw-window-handle = "0.6.2"
 trash = "5.4.0"
-jiff = "1.0.0"
+jiff = "1.1.0"
 # 0.25, the version GPUI's window icon type (`RgbaImage`) comes from.
 image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }
 futures = "0.3.34"
 notify = "9.0.0"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 # `windows` and windows-core must stay on one version: the #[implement] macro in `windows` names windows_core.
 windows = "0.101.0"
 windows-core = "0.101.0"
@@ -39,9 +39,9 @@ objc2-core-services = { version = "0.3.2", default-features = false }
 mime_guess = "2.0.5"
 x11rb = "0.14.0"
 arboard = { version = "3.7.0", default-features = false }
-clipboard-win = { version = "5.4.3", features = ["std"] }
+clipboard-win = { version = "5.5.0", features = ["std"] }
 # Edits the settings file in place, keeping the user's comments and layout.
-toml_edit = "0.25.19"
+toml_edit = "0.25.21"
 dirs = "7.0.0"
 # The finder: ripgrep's folder walker, which reads .gitignore files.
 ignore = "0.4.35"
@@ -50,11 +50,13 @@ nucleo = "0.5.0"
 # The code viewer's syntax definitions, for packaging/syntax-licences to list their licences. Keep it
 # on the version GPUI Kit's gpui-component uses, with the same features, so the lockfile shares one copy.
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+# Compare two files: the line differences the compare view shows.
+similar = "3.2.1"
 # Spells each letter of a name one way, so a letter typed finds it however a name spells it.
 unicode-normalization = "0.1.26"
 # The update check's request to GitHub. Exact pin: spud hands rustls its crypto provider through
 # ureq's unstable `rustls-no-provider` feature and "unversioned" API, which can change in a minor release.
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 # ureq's TLS, with ring for its crypto. ureq's own `rustls` feature would also bring webpki-roots,
 # whose licence (CDLA-Permissive-2.0) packaging/about.toml doesn't accept; the system's
 # certificates are used instead.

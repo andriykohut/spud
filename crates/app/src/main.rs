@@ -16,6 +16,7 @@ macro_rules! secondary {
 
 mod bookmarks;
 mod clipboard;
+mod compare;
 mod drives;
 mod finder;
 mod fonts;
@@ -77,6 +78,7 @@ fn main() {
             workspace::bind_keys(cx);
             jobs::bind_keys(cx);
             viewer::bind_keys(cx);
+            compare::bind_keys(cx);
             rename_list::bind_keys(cx);
             settings_screen::bind_keys(cx);
             #[cfg(target_os = "macos")]

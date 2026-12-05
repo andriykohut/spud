@@ -58,6 +58,7 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
         item(&pane::Open),
         item(&workspace::OpenWith),
         item(&workspace::QuickView),
+        item(&workspace::CompareFiles),
         item(&pane::RevealInFileManager),
         MenuItem::separator(),
         item(&pane::NewFolder),

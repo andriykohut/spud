@@ -10,8 +10,8 @@ use gpui_kit::{component::kbd::Kbd, *};
 use spud_core::settings::{CommandKeys, KeySet};
 
 use crate::{
-    jobs, palette, pane, settings::Store, settings_screen, theme, update, viewer, vim_keys,
-    workspace,
+    compare, jobs, palette, pane, settings::Store, settings_screen, theme, update, viewer,
+    vim_keys, workspace,
 };
 
 /// Every command keys can be given to, by its name in the settings file.
@@ -20,6 +20,7 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("open", &pane::Open),
     ("open_with", &workspace::OpenWith),
     ("quick_preview", &workspace::QuickView),
+    ("compare_files", &workspace::CompareFiles),
     ("go_to_the_parent_folder", &pane::Parent),
     ("go_back", &pane::GoBack),
     ("go_forward", &pane::GoForward),
@@ -533,6 +534,16 @@ pub const FIXED: &[FixedKeys] = &[
         "Preview",
         "Top or bottom",
         Fixed::Actions(&[&viewer::Top, &viewer::Bottom]),
+    ),
+    (
+        "Compare",
+        "Close the comparison",
+        Fixed::Actions(&[&compare::CloseCompare]),
+    ),
+    (
+        "Compare",
+        "Next or previous change",
+        Fixed::Actions(&[&compare::NextChange, &compare::PreviousChange]),
     ),
     ("Rename list", "Rename the items", Fixed::Keys(&["enter"])),
     (

@@ -18,7 +18,7 @@ use std::{
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    component::{ActiveTheme as _, h_flex, v_flex},
+    component::{ActiveTheme as _, h_flex, live_region::LiveRegion, v_flex},
     *,
 };
 use spud_core::{
@@ -189,6 +189,10 @@ pub struct Jobs {
     panes: Vec<WeakEntity<Pane>>,
     /// What the footer's update notice tells of.
     updates: Option<Entity<Updates>>,
+    /// What a screen reader was last told of a job ending, and how many times
+    /// it has been told: each telling is a new live region, so the same words
+    /// twice are read out twice.
+    said: (usize, SharedString),
 }
 
 /// The commands the footer hints at, each with the word it shows. A footer
@@ -221,6 +225,7 @@ impl Jobs {
             hints_at: None,
             panes: Vec::new(),
             updates: None,
+            said: (0, SharedString::default()),
         }
     }
 
@@ -526,6 +531,15 @@ impl Jobs {
             let undo = key.map_or_else(String::new, |key| format!(" \u{b7} {key} undoes"));
             message = Some(format!("Copied {what} to {to}{undo}"));
         }
+        // An undo, and a copy that says it's done, tell of it in a pane's note instead.
+        if message.is_none() && (clean || report.has_problems()) {
+            let status = if clean {
+                "done".to_string()
+            } else {
+                report.to_string()
+            };
+            self.said = (self.said.0 + 1, job.described(&status).into());
+        }
         cx.emit(JobDone {
             origin: job.origin.clone(),
             finished: report.finished.clone(),
@@ -793,10 +807,7 @@ impl Jobs {
         };
         let row = h_flex()
             .id(("job", ix))
-            .aria_label(match to.as_str() {
-                "" => format!("{verb} {what}: {status}"),
-                to => format!("{verb} {what} to {to}: {status}"),
-            })
+            .aria_label(job.described(&status))
             .h(ink::scaled(CONFLICT_ROW))
             .px(ink::scaled(14.))
             .gap_3()
@@ -1148,6 +1159,16 @@ impl Job {
         (verb, what, to)
     }
 
+    /// The job in words with `status` after it, as a screen reader says it:
+    /// "copy 3 items to D:ackup: 42%".
+    fn described(&self, status: &str) -> String {
+        let (verb, what, to) = self.parts();
+        match to.as_str() {
+            "" => format!("{verb} {what}: {status}"),
+            to => format!("{verb} {what} to {to}: {status}"),
+        }
+    }
+
     /// Items it left for the user to decide on, once finished.
     fn conflicts(&self) -> &[Conflict] {
         match &self.state {
@@ -1347,7 +1368,19 @@ impl Render for Jobs {
                         (self.updates.as_ref()).and_then(|updates| update::notice(updates, cx)),
                     ),
             )
-            .children(hints);
+            .children(hints)
+            // No role, so no accessibility node of its own: the region inside is the one a
+            // screen reader meets.
+            .child(
+                div()
+                    .id("job-said")
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden()
+                    .aria_label(self.said.1.clone())
+                    .test_support()
+                    .child(LiveRegion::new(("said", self.said.0), self.said.1.clone())),
+            );
         v_flex()
             .when(self.open, |this| {
                 // As wide as the panes above it.

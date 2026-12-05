@@ -12,6 +12,7 @@ dirs.workspace = true
 ignore.workspace = true
 nucleo.workspace = true
 unicode-normalization.workspace = true
+similar.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 trash.workspace = true
