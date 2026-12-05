@@ -17,8 +17,10 @@ use std::{
 };
 
 use crate::{
+    i18n::error_text,
     ops::{invalid_name, remove},
-    recycle::{self, BIN, NotBinned},
+    recycle::{self, NotBinned},
+    t,
 };
 
 pub(crate) use os::rename_no_replace;
@@ -136,23 +138,28 @@ impl fmt::Display for Report {
         let mut parts = Vec::new();
         match self.conflicts.len() {
             0 => {}
-            1 => parts.push("1 conflict".into()),
-            n => parts.push(format!("{n} conflicts")),
+            n => parts.push(t!("report-conflicts", count = n)),
         }
         if let Some((path, reason)) = self.failed.first() {
-            parts.push(format!(
-                "{} failed, {}: {reason}",
-                self.failed.len(),
-                name(path)
+            parts.push(t!(
+                "report-failed",
+                count = self.failed.len(),
+                name = name(path),
+                reason = reason.as_str()
             ));
         }
         match self.details_lost.as_slice() {
             [] => {}
-            [(path, what)] => parts.push(format!("{} copied, but {what}", name(path))),
-            [(path, what), ..] => parts.push(format!(
-                "{} copied without everything kept, {}: {what}",
-                self.details_lost.len(),
-                name(path)
+            [(path, what)] => parts.push(t!(
+                "report-detail-lost",
+                name = name(path),
+                what = what.as_str()
+            )),
+            [(path, what), ..] => parts.push(t!(
+                "report-details-lost",
+                count = self.details_lost.len(),
+                name = name(path),
+                what = what.as_str()
             )),
         }
         f.write_str(&parts.join(" · "))
@@ -195,7 +202,7 @@ pub fn check(sources: &[PathBuf], dests: &[PathBuf]) -> Result<Option<String>, S
     );
     for (src, dst) in sources.iter().zip(dests) {
         let (Some(src_name), Some(dst_name)) = (src.file_name(), dst.file_name()) else {
-            return Err("Type a name".into());
+            return Err(t!("transfer-type-name"));
         };
         if let Some(problem) = invalid_name(&dst_name.to_string_lossy()) {
             return Err(problem);
@@ -203,22 +210,23 @@ pub fn check(sources: &[PathBuf], dests: &[PathBuf]) -> Result<Option<String>, S
         let (src, dst) = (from.join(src_name), into.join(dst_name));
         if dst == src {
             return Err(match sources.len() {
-                1 => "It's already there; type a new name".into(),
-                _ => "They're already in that folder".into(),
+                1 => t!("transfer-already-there"),
+                _ => t!("transfer-already-there-many"),
             });
         }
         if dst.starts_with(&src) {
-            return Err("Can't put a folder inside itself".into());
+            return Err(t!("transfer-into-itself"));
         }
     }
     if folder.symlink_metadata().is_err() {
-        return Ok(Some(format!("Will create {}", folder.display())));
+        let folder = folder.display().to_string();
+        return Ok(Some(t!("transfer-will-create", folder = folder)));
     }
     if let ([src], [dst]) = (sources, dests)
         && dst.symlink_metadata().is_ok()
         && !(is_dir(src) && is_dir(dst))
     {
-        return Ok(Some(format!("\"{}\" already exists", name(dst))));
+        return Ok(Some(t!("name-exists", name = name(dst))));
     }
     Ok(None)
 }
@@ -279,7 +287,7 @@ pub fn run(
                 .map(Path::to_path_buf)
                 .collect();
             if let Err(e) = fs::create_dir_all(parent) {
-                copier.fail(src, e.to_string());
+                copier.fail(src, error_text(&e));
                 continue;
             }
             copier.report.made.extend(missing.into_iter().rev());
@@ -378,7 +386,7 @@ impl Copier<'_> {
                 existing,
                 no_bin,
             }),
-            (Err(e), _) | (_, Err(e)) => self.fail(src, e.to_string()),
+            (Err(e), _) | (_, Err(e)) => self.fail(src, error_text(&e)),
         }
     }
 
@@ -418,7 +426,8 @@ impl Copier<'_> {
             Some(NotBinned::CantGo) if self.for_good => {
                 if let Err(e) = remove(dst) {
                     put_back();
-                    return self.fail(src, format!("can't delete the old one: {e}"));
+                    let error = error_text(&e);
+                    return self.fail(src, t!("transfer-cant-delete-old", error = error));
                 }
             }
             Some(NotBinned::CantGo) => {
@@ -427,18 +436,20 @@ impl Copier<'_> {
             }
             Some(NotBinned::Failed(e)) => {
                 put_back();
-                return self.fail(src, format!("can't put the old one in the {BIN}: {e}"));
+                let error = e.to_string();
+                return self.fail(src, t!("transfer-cant-bin-old", error = error));
             }
         }
         if let Err(e) = os::rename_no_replace(&temp, dst) {
-            return self.fail(src, format!("{e}; the new one is at {}", temp.display()));
+            let (error, path) = (error_text(&e), temp.display().to_string());
+            return self.fail(src, t!("transfer-new-one-at", error = error, path = path));
         }
         if self.how == Transfer::Move && !renamed {
             if tree_size(dst) != tree_size(src) {
-                return self.fail(src, "the copy came out a different size".into());
+                return self.fail(src, t!("transfer-size-differs"));
             }
             if let Err(e) = remove(src) {
-                return self.fail(src, e.to_string());
+                return self.fail(src, error_text(&e));
             }
         }
         self.place(src, dst, refused.is_none());
@@ -473,12 +484,12 @@ impl Copier<'_> {
                     // Anything skipped inside keeps the folder.
                     let _ = fs::remove_dir(src);
                 }
-                Err(e) => self.fail(src, e.to_string()),
+                Err(e) => self.fail(src, error_text(&e)),
             }
         } else if dst.symlink_metadata().is_ok() {
             self.clash(src, dst);
         } else {
-            self.fail(src, e.to_string());
+            self.fail(src, error_text(&e));
         }
     }
 
@@ -490,7 +501,7 @@ impl Copier<'_> {
         }
         let meta = match src.symlink_metadata() {
             Ok(meta) => meta,
-            Err(e) => return self.fail(src, e.to_string()),
+            Err(e) => return self.fail(src, error_text(&e)),
         };
         if dst.symlink_metadata().is_ok() && !(meta.is_dir() && is_dir(dst)) {
             if !self.clash(src, dst) {
@@ -502,7 +513,7 @@ impl Copier<'_> {
             let new = match fs::create_dir(dst) {
                 Ok(()) => true,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_dir(dst) => false,
-                Err(e) => return self.fail(src, e.to_string()),
+                Err(e) => return self.fail(src, error_text(&e)),
             };
             if new {
                 self.place(src, dst, false);
@@ -517,7 +528,7 @@ impl Copier<'_> {
                     }
                     self.inside_new = inside_new;
                 }
-                Err(e) => return self.fail(src, e.to_string()),
+                Err(e) => return self.fail(src, error_text(&e)),
             }
             // Once its contents are in, as adding them changes a folder's dates.
             if new && let Some(what) = os::keep_folder(src, dst) {
@@ -540,9 +551,9 @@ impl Copier<'_> {
                 if self.how == Transfer::Copy {
                     self.place(src, dst, false);
                 } else if !dst.symlink_metadata().is_ok_and(|m| m.len() == meta.len()) {
-                    self.fail(src, "the copy came out a different size".into());
+                    self.fail(src, t!("transfer-size-differs"));
                 } else if let Err(e) = remove(src) {
-                    self.fail(src, e.to_string());
+                    self.fail(src, error_text(&e));
                 } else {
                     self.place(src, dst, false);
                 }
@@ -554,7 +565,7 @@ impl Copier<'_> {
                 }
             }
             Err(_) if self.progress.cancelled.load(Relaxed) => self.interrupted = true,
-            Err(e) => self.fail(src, e.to_string()),
+            Err(e) => self.fail(src, error_text(&e)),
         }
         self.advance(meta.len());
     }
@@ -980,19 +991,20 @@ mod os {
         }
         let mode = Permissions::from_mode(meta.mode() & 0o1777);
         [
-            ("its extended attributes weren't kept", xattrs(from, to)),
+            ("transfer-lost-xattrs", xattrs(from, to)),
             #[cfg(target_os = "macos")]
-            (
-                "its access list wasn't kept",
-                fcopyfile(from, to, libc::COPYFILE_ACL),
-            ),
-            ("its permissions weren't kept", to.set_permissions(mode)),
+            ("transfer-lost-acl", fcopyfile(from, to, libc::COPYFILE_ACL)),
+            ("transfer-lost-permissions", to.set_permissions(mode)),
             // Last, so that nothing set after it changes the dates again.
-            ("its dates weren't kept", to.set_times(times)),
+            ("transfer-lost-dates", to.set_times(times)),
         ]
         .into_iter()
         .find_map(|(what, kept)| match kept {
-            Err(e) if !unstorable(&e) => Some(format!("{what} ({e})")),
+            Err(e) if !unstorable(&e) => Some(format!(
+                "{} ({})",
+                crate::t!(what),
+                crate::i18n::error_text(&e)
+            )),
             _ => None,
         })
     }
@@ -1230,6 +1242,17 @@ mod tests {
         assert_eq!(fs::read_to_string(to.join("pics")).unwrap(), "old");
         assert_eq!(fs::read_dir(&to).unwrap().count(), 1, "no temp copy left");
         drop(locked);
+        fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_missing_source_reads_in_spuds_words() {
+        let (from, to) = scratch("missing-source");
+        let report = copy_into(&from, &to, &["gone.txt"]);
+        let (_, reason) = report.failed.first().expect("the copy fails");
+        let wanted = crate::i18n::text(crate::i18n::Language::English, "error-not-found", None);
+        assert!(reason.contains(&wanted), "{reason}");
+        assert!(!reason.contains("os error"), "{reason}");
         fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 

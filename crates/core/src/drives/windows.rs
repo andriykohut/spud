@@ -59,6 +59,7 @@ use windows_sys::{
 };
 
 use super::{Details, Kind, Space, Volume, share_name, veto_reason, windows_kind};
+use crate::t;
 
 /// `GetDriveTypeW`'s answers that matter here.
 const DRIVE_NO_ROOT_DIR: u32 = 1;
@@ -228,7 +229,7 @@ fn volume_path(letter: char) -> Vec<u16> {
 /// mapped drive there.
 pub fn eject(volume: &Volume) -> Result<(), String> {
     let Some(letter) = volume.letter else {
-        return Err("it has no drive letter".into());
+        return Err(t!("drive-no-letter"));
     };
     quietly(|| match volume.kind {
         Kind::Network => disconnect(letter),
@@ -412,7 +413,7 @@ fn eject_node(node: u32) -> Result<(), String> {
             CR_SUCCESS | CR_REMOVE_VETOED => {
                 reason = veto_reason(veto, &text(&name).unwrap_or_default())
             }
-            other => reason = format!("Windows refused (error {other})"),
+            other => reason = t!("drive-refused", code = other),
         }
     }
     Err(reason)
@@ -441,7 +442,7 @@ fn eject_media(path: &[u16], access: u32) -> Result<(), String> {
                 .map_err(os_message)?;
         }
         Err(ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE) => {}
-        Err(_) => return Err("a program has a file open on it".into()),
+        Err(_) => return Err(t!("drive-file-open")),
     }
     // Ejecting an image's media would leave its drive behind, empty.
     if let Some(image) = image {

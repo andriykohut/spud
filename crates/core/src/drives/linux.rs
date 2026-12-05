@@ -11,6 +11,8 @@ use std::{
     sync::OnceLock,
 };
 
+use crate::t;
+
 use super::{
     Block, Details, Kind, Space, Volume, disk_name, gvfs_name, linux_kind, mounted_at, os_reason,
     shown_mounts, unhex, unmounted,
@@ -90,11 +92,11 @@ pub fn eject(volume: &Volume) -> Result<(), String> {
         };
     }
     let Some(disk) = volume.device.as_deref() else {
-        return Err("spud can't tell which device it's on".into());
+        return Err(t!("drive-no-device"));
     };
     let mounted = mounted_on(disk);
     if mounted.is_empty() && !disk.starts_with("sr") && !on_usb(disk) {
-        return Err("it isn't mounted".into());
+        return Err(t!("drive-not-mounted-reason"));
     }
     let mut unmounted = Vec::new();
     let ejected = mounted
@@ -135,9 +137,7 @@ pub fn mount(volume: &Volume) -> Result<PathBuf, String> {
     let mounted = run("udisksctl", &["mount", "-b", &source]);
     match mountinfo().and_then(|m| mounted_at(&m, &source)) {
         Some(root) => Ok(root),
-        None => Err(mounted
-            .err()
-            .unwrap_or_else(|| "it mounted somewhere spud can't see".into())),
+        None => Err(mounted.err().unwrap_or_else(|| t!("drive-mounted-unseen"))),
     }
 }
 
@@ -154,7 +154,7 @@ fn run(tool: &str, args: &[&str]) -> Result<(), String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => format!("{tool} isn't installed"),
+            std::io::ErrorKind::NotFound => t!("drive-tool-missing", tool = tool),
             _ => e.to_string(),
         })?;
     if output.status.success() {

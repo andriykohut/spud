@@ -65,7 +65,7 @@ pub fn open(paths: &[PathBuf], id: &str) -> Result<(), String> {
     let program = Path::new(id);
     let runs = match fs::read_to_string(program) {
         Ok(text) if id.ends_with(".desktop") => {
-            let entry = Entry::parse(&text).ok_or("That app's desktop entry can't be read")?;
+            let entry = Entry::parse(&text).ok_or_else(|| spud_core::t!("open-with-unreadable"))?;
             entry.commands(program, paths)
         }
         _ => vec![
@@ -81,7 +81,7 @@ pub fn open(paths: &[PathBuf], id: &str) -> Result<(), String> {
         let mut child = Command::new(program)
             .args(args)
             .spawn()
-            .map_err(|e| format!("{program}: {e}"))?;
+            .map_err(|e| format!("{program}: {}", spud_core::i18n::error_text(&e)))?;
         // Waited for, so it doesn't linger as a zombie once it exits.
         std::thread::spawn(move || child.wait());
     }

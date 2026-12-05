@@ -16,8 +16,10 @@ use gpui_kit::{
 
 use spud_core::{
     drives::{Details, Kind, Volume},
+    i18n::error_text,
     settings::{MENU_BAR, SHOW_HIDDEN, TABS},
     state::{Place, Start, State},
+    t,
     transfer::Transfer,
 };
 
@@ -161,7 +163,7 @@ pub struct Workspace {
     pub finder: Option<Finder>,
     pub fonts: Option<fonts::Picker>,
     pub open_with: Option<open_with::Picker>,
-    /// Names of the commands run from the palette, most recent first.
+    /// The commands run from the palette, by their message ids, most recent first.
     recent: Vec<&'static str>,
     /// What spud last put on the clipboard, until it's moved or the
     /// clipboard holds something else; cut items show dimmed.
@@ -173,7 +175,7 @@ pub struct Workspace {
     /// The open rename list and the pane whose items it names.
     rename_list: Option<(Entity<RenameList>, Entity<Pane>)>,
     /// The open settings screen and where the focus was before it opened.
-    settings: Option<(Entity<SettingsScreen>, FocusHandle)>,
+    pub(crate) settings: Option<(Entity<SettingsScreen>, FocusHandle)>,
     /// Where what spud remembers between launches goes; `None` when the OS
     /// has no place for it.
     state_file: Option<PathBuf>,
@@ -451,7 +453,7 @@ impl Workspace {
         self.checking = true;
         let active = self.active_and_other(window, cx).0.clone();
         active.update(cx, |pane, cx| {
-            pane.set_note("Checking for updates...".into(), cx)
+            pane.set_note(t!("note-checking-updates"), cx)
         });
         let check = self.updates.update(cx, |updates, cx| updates.check(cx));
         cx.spawn(async move |this, cx| {
@@ -461,10 +463,13 @@ impl Workspace {
                 let note = match result {
                     Ok(latest) if latest.version > update::running() => {
                         cx.open_url(&latest.url);
-                        format!("spud {} is out", latest.version)
+                        t!("note-update-out", version = latest.version.to_string())
                     }
-                    Ok(_) => format!("spud {} is the latest", update::running()),
-                    Err(reason) => format!("Couldn't check for updates: {reason}"),
+                    Ok(_) => t!(
+                        "note-update-latest",
+                        version = update::running().to_string()
+                    ),
+                    Err(reason) => t!("note-update-failed", reason = reason.to_string()),
                 };
                 active.update(cx, |pane, cx| pane.set_note(note, cx));
             })
@@ -517,8 +522,7 @@ impl Workspace {
                 cx.notify();
             }
             _ => active.update(cx, |pane, cx| {
-                let note = "Mark two files to compare, or put each pane's cursor on one";
-                pane.set_note(note.into(), cx);
+                pane.set_note(t!("note-compare-pick"), cx);
             }),
         }
     }
@@ -623,7 +627,7 @@ impl Workspace {
             Err(e) => {
                 let active = self.active_and_other(window, cx).0.clone();
                 active.update(cx, |pane, cx| {
-                    pane.set_note(format!("Couldn't make the settings file: {e}"), cx)
+                    pane.set_note(t!("note-settings-file-failed", error = error_text(&e)), cx)
                 });
             }
         }
@@ -656,7 +660,7 @@ impl Workspace {
             return;
         }
         let what = pane::what(&paths);
-        let them = if paths.len() == 1 { "it" } else { "them" };
+        let count = paths.len();
         let put = clipboard::put_files(&paths, cut).map(|()| Put {
             listed: clipboard::files()
                 .map(|(listed, _)| listed)
@@ -665,12 +669,12 @@ impl Workspace {
             cut,
         });
         let note = match &put {
-            Err(e) => format!("Couldn't use the clipboard: {e}"),
+            Err(e) => t!("note-clipboard-failed", error = e.to_string()),
             Ok(_) if cut => match crate::keys::shown(&PasteFiles, cx) {
-                Some(paste) => format!("Cut {what} · {paste} in another folder moves {them}"),
-                None => format!("Cut {what}"),
+                Some(paste) => t!("note-cut-key", what = what, paste = paste, count = count),
+                None => t!("note-cut", what = what),
             },
-            Ok(_) => format!("Copied {what}"),
+            Ok(_) => t!("note-copied", what = what),
         };
         self.set_put(put.ok(), cx);
         active.update(cx, |pane, cx| pane.set_note(note, cx));
@@ -690,7 +694,7 @@ impl Workspace {
         let active = self.active_and_other(window, cx).0.clone();
         let Some((listed, cut)) = clipboard::files() else {
             active.update(cx, |pane, cx| {
-                pane.set_note("Nothing to paste: the clipboard holds no files".into(), cx);
+                pane.set_note(t!("note-nothing-to-paste"), cx);
             });
             self.set_put(None, cx);
             return;
@@ -727,12 +731,12 @@ impl Workspace {
         let line = if cfg!(windows) { "\r\n" } else { "\n" };
         let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         let note = match clipboard::put_text(&text.join(line)) {
-            Err(e) => format!("Couldn't use the clipboard: {e}"),
+            Err(e) => t!("note-clipboard-failed", error = e.to_string()),
             Ok(()) => {
                 self.set_put(None, cx);
                 match paths.len() {
-                    1 => format!("Copied the path of {}", pane::what(&paths)),
-                    count => format!("Copied {count} paths"),
+                    1 => t!("note-copied-path", what = pane::what(&paths)),
+                    count => t!("note-copied-paths", count = count),
                 }
             }
         };
@@ -871,7 +875,7 @@ impl Workspace {
             };
             let opened = cx.update(|cx| crate::opener::open_with(paths, app, cx));
             if let Err(e) = opened.await {
-                let note = format!("Couldn't open with that app: {e}");
+                let note = t!("note-open-with-failed", error = e.to_string());
                 pane.update(cx, |pane, cx| pane.set_note(note, cx)).ok();
             }
         })
@@ -920,7 +924,11 @@ impl Workspace {
         };
         picker.pane.focus_handle(cx).focus(window, cx);
         if !volume.mounted || volume.offline {
-            let verb = if volume.offline { "connect" } else { "mount" };
+            let failed = if volume.offline {
+                "note-connect-failed"
+            } else {
+                "note-mount-failed"
+            };
             let names = drives::named(&[(volume.clone(), details)]);
             let mounting = drives::source::mount(&volume, cx);
             let pane = picker.pane;
@@ -928,7 +936,9 @@ impl Workspace {
                 let mounted = mounting.await;
                 pane.update(cx, |pane, cx| match mounted {
                     Ok(root) => pane.go_to_place(root, new_tab, cx),
-                    Err(reason) => pane.set_note(format!("Couldn't {verb} {names}: {reason}"), cx),
+                    Err(reason) => {
+                        pane.set_note(t!(failed, names = names.as_str(), reason = reason), cx)
+                    }
                 });
             });
             cx.notify();
@@ -937,7 +947,7 @@ impl Workspace {
         picker.pane.update(cx, |pane, cx| {
             if details == Some(Details::NoMedia) {
                 let title = drives::row(&volume, details.as_ref()).title;
-                pane.set_note(format!("No disc in {title}"), cx);
+                pane.set_note(t!("note-no-disc", title = title), cx);
             } else {
                 pane.go_to_place(volume.root, new_tab, cx);
             }
@@ -969,29 +979,36 @@ impl Workspace {
             && volume.letter.is_some()
             && details == Some(Details::Unreachable);
         let refusal = if volume.kind == Kind::Internal || holds_home {
-            Some("can't be ejected")
+            Some("note-cant-eject")
         } else if volume.offline || dead_mapping {
-            Some("isn't connected")
+            Some("note-not-connected")
         } else {
             None
         };
         if let Some(why) = refusal {
-            let note = format!("{} {why}", drives::named(&[(volume, details)]));
+            let note = t!(why, names = drives::named(&[(volume, details)]));
             pane.update(cx, |pane, cx| pane.set_note(note, cx));
             return;
         }
         let names = drives::named(&group);
         let jobs = self.jobs.read(cx).using(&roots);
         if jobs > 0 {
-            let are = if group.len() == 1 { "is" } else { "are" };
-            let by = if jobs == 1 {
-                "1 job".into()
-            } else {
-                format!("{jobs} jobs")
+            let drives = group.len();
+            let note = match crate::keys::shown(&ToggleJobs, cx) {
+                Some(key) => t!(
+                    "note-drive-in-use-key",
+                    names = names,
+                    drives = drives,
+                    jobs = jobs,
+                    key = key
+                ),
+                None => t!(
+                    "note-drive-in-use",
+                    names = names,
+                    drives = drives,
+                    jobs = jobs
+                ),
             };
-            let key = crate::keys::shown(&ToggleJobs, cx)
-                .map_or_else(String::new, |key| format!(" ({key})"));
-            let note = format!("{names} {are} in use by {by}{key}");
             pane.update(cx, |pane, cx| pane.set_note(note, cx));
             return;
         }
@@ -1030,13 +1047,17 @@ impl Workspace {
                 if let Some(picker) = &mut self.drives {
                     picker.forget(roots, cx);
                 }
-                format!("Ejected {}", eject.names)
+                t!("note-ejected", names = eject.names.as_str())
             }
             Err(reason) => {
                 for (pane, moved) in self.panes.clone().into_iter().zip(eject.moved) {
                     pane.update(cx, |pane, cx| pane.move_back(moved, cx));
                 }
-                format!("Couldn't eject {}: {reason}", eject.names)
+                t!(
+                    "note-eject-failed",
+                    names = eject.names.as_str(),
+                    reason = reason
+                )
             }
         };
         eject.pane.update(cx, |pane, cx| pane.set_note(note, cx));
@@ -1282,6 +1303,7 @@ impl Render for Workspace {
             vim: keys::vim(cx),
             sort: self.panes[self.focused].read(cx).sort(cx),
             hidden: Store::get(cx).switch(&SHOW_HIDDEN),
+            language: spud_core::i18n::language(),
         };
         if self.menus != Some(shown) {
             self.menus = Some(shown);
@@ -1469,7 +1491,7 @@ fn other_app(paths: &[PathBuf], window: &mut Window, cx: &mut App) -> Task<Optio
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open".into()),
+            prompt: Some(t!("open-with-choose").into()),
         });
         cx.spawn(async move |_| {
             let path = picked.await.ok()?.ok()??.into_iter().next()?;

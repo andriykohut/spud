@@ -1,7 +1,8 @@
-; The Inno Setup script for spud's Windows installer, which installs for the current user only, with
+﻿; The Inno Setup script for spud's Windows installer, which installs for the current user only, with
 ; no admin prompt. packaging/windows/package.ps1 compiles it with AppVersion (such as 0.1.0) and
 ; StageDir (the folder holding spud.exe and the licence files) defined. It keeps to syntax that
 ; Inno Setup 6.7 and 7 both accept, as the release workflow uses the copy on GitHub's runner image.
+; It's saved as UTF-8 with a byte order mark, which Inno Setup needs to read the Ukrainian.
 
 #ifndef AppVersion
   #error AppVersion must be defined, as /DAppVersion=0.1.0
@@ -29,6 +30,17 @@ OutputBaseFilename=spud-{#AppVersion}-windows-x64-setup
 SetupIconFile=..\..\crates\app\icons\app-icon.ico
 UninstallDisplayIcon={app}\spud.exe
 WizardStyle=modern
+; The installer speaks the language of Windows' own UI, English when it's neither of these.
+ShowLanguageDialog=no
+LanguageDetectionMethod=uilanguage
+
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "uk"; MessagesFile: "compiler:Languages\Ukrainian.isl"
+
+[CustomMessages]
+en.LaunchSpud=Launch spud
+uk.LaunchSpud=Запустити spud
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion
@@ -40,4 +52,4 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\spud"; Filename: "{app}\spud.exe"; WorkingDir: "{%USERPROFILE}"
 
 [Run]
-Filename: "{app}\spud.exe"; Description: "Launch spud"; WorkingDir: "{%USERPROFILE}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\spud.exe"; Description: "{cm:LaunchSpud}"; WorkingDir: "{%USERPROFILE}"; Flags: nowait postinstall skipifsilent

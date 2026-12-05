@@ -8,6 +8,11 @@
 	<string>spud</string>
 	<key>CFBundleExecutable</key>
 	<string>spud</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>uk</string>
+	</array>
 	<key>CFBundleIconFile</key>
 	<string>spud</string>
 	<key>CFBundleIconName</key>

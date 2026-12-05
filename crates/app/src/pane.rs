@@ -34,11 +34,12 @@ use spud_core::{
     drives::space,
     find_prefix, format_modified, format_size, goto,
     history::{History, Step, Way},
+    i18n::error_text,
     kind::{Kind, extension_start},
     list_dir, ops,
-    recycle::BIN,
     settings::{COLOUR_BY_KIND, FOLDERS_ON_TOP, ICONS, SHOW_HIDDEN, TABS, Value, short_path},
     state::{Cursor, PaneState, PaneTabs},
+    t,
     transfer::{self, Clash, Transfer},
     undo::Done,
 };
@@ -107,20 +108,6 @@ actions!(
     ]
 );
 
-/// What deleting to the Trash, or the Recycle Bin, is called.
-pub(crate) const DELETE: &str = if cfg!(windows) {
-    "Delete to the Recycle Bin"
-} else {
-    "Delete to the Trash"
-};
-/// What the system's file manager is called where the command shows an item in it.
-pub(crate) const REVEAL: &str = if cfg!(target_os = "macos") {
-    "Reveal in Finder"
-} else if cfg!(windows) {
-    "Show in Explorer"
-} else {
-    "Show in the file manager"
-};
 /// The key for [`RevealInFileManager`]: VS Code's and Zed's.
 const REVEAL_KEY: &str = if cfg!(target_os = "macos") {
     "cmd-alt-r"
@@ -372,15 +359,15 @@ impl TableDelegate for Files {
             0 => {
                 let mut paddings = edges(14., 8.);
                 paddings.left += self.gutter.unwrap_or_default();
-                Column::new("name", "NAME")
+                Column::new("name", t!("pane-column-name").to_uppercase())
                     .width(self.name_width)
                     .paddings(paddings)
             }
-            1 => Column::new("size", "SIZE")
+            1 => Column::new("size", t!("pane-column-size").to_uppercase())
                 .width(self.size_width)
                 .paddings(edges(0., 8.))
                 .text_right(),
-            _ => Column::new("modified", "MODIFIED")
+            _ => Column::new("modified", t!("pane-column-modified").to_uppercase())
                 .width(self.modified_width)
                 .paddings(edges(6., 14.))
                 .text_right(),
@@ -397,16 +384,24 @@ impl TableDelegate for Files {
         let tones = ink::tones(cx);
         // What the header is called, and each way round as its accessible name says it.
         let (by, name, ways) = match col_ix {
-            0 => (SortBy::Name, "Name", ["A to Z", "Z to A"]),
-            1 => (SortBy::Size, "Size", ["smallest first", "largest first"]),
+            0 => (
+                SortBy::Name,
+                "pane-column-name",
+                ["pane-sort-a-to-z", "pane-sort-z-to-a"],
+            ),
+            1 => (
+                SortBy::Size,
+                "pane-column-size",
+                ["pane-sort-smallest-first", "pane-sort-largest-first"],
+            ),
             _ => (
                 SortBy::Modified,
-                "Modified",
-                ["oldest first", "newest first"],
+                "pane-column-modified",
+                ["pane-sort-oldest-first", "pane-sort-newest-first"],
             ),
         };
         let sorted = self.sort.by == by;
-        let way = ways[usize::from(self.sort.descending)];
+        let (name, way) = (t!(name), t!(ways[usize::from(self.sort.descending)]));
         let arrow = || {
             div()
                 .text_size(ink::scaled(ARROW_TEXT))
@@ -418,7 +413,7 @@ impl TableDelegate for Files {
             .aria_label(if sorted {
                 format!("{name}, {way}")
             } else {
-                name.to_owned()
+                name
             })
             .test_support()
             .w_full()
@@ -461,7 +456,7 @@ impl TableDelegate for Files {
             .size_full()
             .justify_center()
             .text_color(rgb(tones.faint))
-            .child("Empty folder")
+            .child(t!("pane-empty-folder"))
     }
 
     /// The right-click menu for a row: [`row_menu`]. The folder's menu, past
@@ -547,7 +542,7 @@ impl TableDelegate for Files {
         let icon = self.icons.then(|| {
             div()
                 .id(("icon", row_ix))
-                .aria_label(kind_name)
+                .aria_label(t!(kind_name))
                 .test_support()
                 .flex_none()
                 .mr(ink::scaled(7.))
@@ -644,7 +639,7 @@ impl TableDelegate for Files {
         let name = if e.hidden {
             div()
                 .id(("hidden", row_ix))
-                .aria_label(format!("{} (hidden)", e.name))
+                .aria_label(t!("pane-hidden", name = e.name.as_str()))
                 .test_support()
                 .child(name)
                 .into_any_element()
@@ -654,7 +649,7 @@ impl TableDelegate for Files {
         if self.cut.contains(&e.path) {
             return div()
                 .id(("cut", row_ix))
-                .aria_label(format!("{} (cut)", e.name))
+                .aria_label(t!("pane-cut", name = e.name.as_str()))
                 .test_support()
                 .child(name)
                 .into_any_element();
@@ -893,7 +888,7 @@ impl TableDelegate for Files {
                                 let files = table.read(cx).delegate();
                                 match files.dragged(dragged.row).collect::<Vec<_>>().as_slice() {
                                     [one] => one.name.clone().into(),
-                                    many => format!("{} items", many.len()).into(),
+                                    many => t!("pane-items", count = many.len()).into(),
                                 }
                             });
                     // Once dragging, releasing the button leaves the marks as they were.
@@ -927,26 +922,35 @@ fn row_menu(files: &Files, menu: PopupMenu, cx: &App) -> PopupMenu {
         return menu;
     };
     menu.action_context(focus.clone())
-        .menu("Open", Box::new(Open))
+        .menu(t!("cmd-open"), Box::new(Open))
         .when(Store::get(cx).switch(&TABS), |menu| {
-            menu.menu("Open in a new tab", Box::new(OpenInNewTab))
+            menu.menu(t!("cmd-open-in-a-new-tab"), Box::new(OpenInNewTab))
         })
-        .menu("Open with…", Box::new(workspace::OpenWith))
-        .menu("Quick preview", Box::new(workspace::QuickView))
-        .menu(REVEAL, Box::new(RevealInFileManager))
+        .menu(t!("cmd-open-with"), Box::new(workspace::OpenWith))
+        .menu(t!("cmd-quick-preview"), Box::new(workspace::QuickView))
+        .menu(
+            t!("cmd-reveal-in-file-manager"),
+            Box::new(RevealInFileManager),
+        )
         .separator()
-        .menu("Copy to the other pane", Box::new(workspace::CopyTo))
-        .menu("Move to the other pane", Box::new(workspace::MoveTo))
+        .menu(
+            t!("cmd-copy-to-the-other-pane"),
+            Box::new(workspace::CopyTo),
+        )
+        .menu(
+            t!("cmd-move-to-the-other-pane"),
+            Box::new(workspace::MoveTo),
+        )
         .separator()
-        .menu("Copy", Box::new(workspace::CopyFiles))
-        .menu("Cut", Box::new(workspace::CutFiles))
-        .menu("Paste", Box::new(workspace::PasteFiles))
-        .menu("Copy full paths", Box::new(workspace::CopyPaths))
+        .menu(t!("cmd-copy"), Box::new(workspace::CopyFiles))
+        .menu(t!("cmd-cut"), Box::new(workspace::CutFiles))
+        .menu(t!("cmd-paste"), Box::new(workspace::PasteFiles))
+        .menu(t!("cmd-copy-full-paths"), Box::new(workspace::CopyPaths))
         .separator()
-        .menu("Rename", Box::new(Rename))
-        .menu(DELETE, Box::new(Delete))
+        .menu(t!("cmd-rename"), Box::new(Rename))
+        .menu(t!("cmd-delete"), Box::new(Delete))
         .item(
-            PopupMenuItem::new("Delete permanently")
+            PopupMenuItem::new(t!("cmd-delete-permanently"))
                 .action(Box::new(DeletePermanently))
                 .danger(),
         )
@@ -959,11 +963,11 @@ fn folder_menu(files: &Files, menu: PopupMenu) -> PopupMenu {
         return menu;
     };
     menu.action_context(focus.clone())
-        .menu("New folder", Box::new(NewFolder))
-        .menu("Paste", Box::new(workspace::PasteFiles))
+        .menu(t!("cmd-new-folder"), Box::new(NewFolder))
+        .menu(t!("cmd-paste"), Box::new(workspace::PasteFiles))
         .separator()
-        .menu("Show or hide hidden files", Box::new(ToggleHidden))
-        .menu("Refresh", Box::new(Refresh))
+        .menu(t!("cmd-show-or-hide-hidden-files"), Box::new(ToggleHidden))
+        .menu(t!("cmd-refresh"), Box::new(Refresh))
 }
 
 /// A kind's icon as an SVG, what the icon is called for those who can't see
@@ -977,14 +981,14 @@ fn kind_look(kind: Kind, cx: &App) -> (&'static [u8], &'static str, Option<Hsla>
     }
     let tint = |color: u32| Some(rgb(color).into());
     match kind {
-        Kind::Folder => (icon!("folder"), "folder", Some(cx.theme().blue)),
-        Kind::Code => (icon!("file-code"), "code", tint(tones.code)),
-        Kind::Document => (icon!("file-text"), "document", None),
-        Kind::Picture => (icon!("image"), "picture", tint(tones.picture)),
-        Kind::Video => (icon!("film"), "video", tint(tones.media)),
-        Kind::Audio => (icon!("music"), "audio", tint(tones.media)),
-        Kind::Archive => (icon!("package"), "archive", tint(tones.archive)),
-        Kind::Other => (icon!("file"), "file", None),
+        Kind::Folder => (icon!("folder"), "kind-folder", Some(cx.theme().blue)),
+        Kind::Code => (icon!("file-code"), "kind-code", tint(tones.code)),
+        Kind::Document => (icon!("file-text"), "kind-document", None),
+        Kind::Picture => (icon!("image"), "kind-picture", tint(tones.picture)),
+        Kind::Video => (icon!("film"), "kind-video", tint(tones.media)),
+        Kind::Audio => (icon!("music"), "kind-audio", tint(tones.media)),
+        Kind::Archive => (icon!("package"), "kind-archive", tint(tones.archive)),
+        Kind::Other => (icon!("file"), "kind-file", None),
     }
 }
 
@@ -1119,7 +1123,7 @@ fn start_drag_out(
 /// The note shown when a drag out of the window fails.
 #[cfg(any(windows, target_os = "linux"))]
 fn drag_failed(e: impl std::fmt::Display) -> String {
-    format!("Couldn't drag out: {e}")
+    t!("note-drag-failed", error = e.to_string())
 }
 
 /// A question in the bar at the bottom of the pane, answered with Enter or Esc.
@@ -1200,7 +1204,7 @@ impl Outcome {
             },
             Err(e) => Self {
                 select: fallback,
-                error: Some(e.to_string()),
+                error: Some(error_text(&e)),
                 ..Self::default()
             },
         }
@@ -1722,7 +1726,7 @@ impl Pane {
                 if let Some(up) = up.filter(|_| this.error.is_none()) {
                     let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
                     this.navigate(up, None, HashSet::new(), cx);
-                    this.set_note(format!("{name} was removed"), cx);
+                    this.set_note(t!("note-folder-removed", name = &*name), cx);
                     return;
                 }
                 // A copy that fills the drive changes nothing else here.
@@ -1971,8 +1975,8 @@ impl Pane {
                 }
                 match skip {
                     0 => {}
-                    1 => this.set_note(format!("Skipped {}: it's gone", folder_name(&dirs[0])), cx),
-                    _ => this.set_note(format!("Skipped {skip} folders that are gone"), cx),
+                    1 => this.set_note(t!("note-skipped-gone", name = folder_name(&dirs[0])), cx),
+                    _ => this.set_note(t!("note-skipped-gone-many", count = skip), cx),
                 }
             })
             .ok();
@@ -1997,7 +2001,7 @@ impl Pane {
                     return;
                 }
                 if !there {
-                    this.set_note(format!("{} isn't there", short_path(&dir)), cx);
+                    this.set_note(t!("note-not-there", path = short_path(&dir)), cx);
                 } else if new_tab && Store::get(cx).switch(&TABS) {
                     this.open_tab(dir, None, cx);
                 } else {
@@ -2037,7 +2041,7 @@ impl Pane {
                     return;
                 }
                 if !there {
-                    this.set_note(format!("{shown} isn't there anymore"), cx);
+                    this.set_note(t!("note-not-there-anymore", path = shown.as_str()), cx);
                 } else if is_dir && !show {
                     this.navigate(path, None, HashSet::new(), cx);
                 } else {
@@ -2047,7 +2051,7 @@ impl Pane {
                     let name = file_name(&path);
                     this.navigate(dir.to_path_buf(), Some(path), HashSet::new(), cx);
                     if hidden && !this.show_hidden {
-                        this.set_note(format!("{name} is hidden"), cx);
+                        this.set_note(t!("note-hidden", name = name), cx);
                     }
                 }
             })
@@ -2065,14 +2069,14 @@ impl Pane {
     ) {
         let settings = Store::get(cx);
         let note = if let Some(bookmark) = settings.bookmarked(&self.dir) {
-            format!("Already bookmarked as {}", bookmark.name)
+            t!("note-already-bookmarked", name = bookmark.name.as_str())
         } else {
             let name = settings.free_bookmark_name(&tab_name(&self.dir));
             let saved = Store::set_bookmark(&name, Some(&self.dir), cx);
             match (saved, crate::keys::shown(&workspace::GoToABookmark, cx)) {
-                (false, _) => format!("Bookmarked {name} (not saved: {FILE} has a problem)"),
-                (true, Some(key)) => format!("Bookmarked {name} · {key} lists bookmarks"),
-                (true, None) => format!("Bookmarked {name}"),
+                (false, _) => t!("note-bookmarked-not-saved", name = name, file = FILE),
+                (true, Some(key)) => t!("note-bookmarked-key", name = name, key = key),
+                (true, None) => t!("note-bookmarked", name = name),
             }
         };
         self.set_note(note, cx);
@@ -2127,7 +2131,7 @@ impl Pane {
             this.update(cx, |this, cx| {
                 if let Some(up) = up {
                     this.navigate(up, None, HashSet::new(), cx);
-                    this.set_note(format!("{name} was removed"), cx);
+                    this.set_note(t!("note-folder-removed", name = &*name), cx);
                     return;
                 }
                 this.free = free;
@@ -2157,7 +2161,7 @@ impl Pane {
                 entries
             }
             Err(e) => {
-                self.error = Some(e.to_string().into());
+                self.error = Some(error_text(&e).into());
                 Vec::new()
             }
         };
@@ -2216,7 +2220,7 @@ impl Pane {
             let opened = crate::opener::open(&path, cx);
             cx.spawn(async move |this, cx| {
                 if !opened.await {
-                    let note = format!("No app opened {}", file_name(&path));
+                    let note = t!("note-no-app-opened", name = file_name(&path));
                     this.update(cx, |this, cx| this.set_note(note, cx)).ok();
                 }
             })
@@ -2404,8 +2408,7 @@ impl Pane {
             return;
         }
         let next = self.nearest_survivor(&paths, cx);
-        let items = if paths.len() == 1 { "item" } else { "items" };
-        let busy = format!("Deleting {} {items}...", paths.len());
+        let busy = t!("note-deleting", count = paths.len());
         self.run_op(busy, Vec::new(), window, cx, move || {
             let (failed, no_bin) = match ops::delete(&paths, how) {
                 Ok(()) => (None, Vec::new()),
@@ -2421,8 +2424,8 @@ impl Pane {
                 .collect();
             let binned_some = !binned.is_empty();
             let what = match binned.as_slice() {
-                [one] => format!("delete of {}", file_name(one)),
-                many => format!("delete of {} items", many.len()),
+                [one] => t!("done-delete", name = file_name(one)),
+                many => t!("done-delete-many", count = many.len()),
             };
             let last = match how {
                 _ if keep_last => None,
@@ -2484,7 +2487,7 @@ impl Pane {
                         .flatten();
                     this.navigate(this.dir.clone(), outcome.select, outcome.mark, cx);
                     if let Some(name) = unlisted {
-                        this.set_note(format!("{name} is hidden"), cx);
+                        this.set_note(t!("note-hidden", name = name), cx);
                     }
                 } else {
                     // The tab it ran in finds the cursor on its result when shown again; a
@@ -2820,8 +2823,7 @@ impl Pane {
             .selected_row()
             .and_then(|ix| Some(table.delegate().entries.get(ix)?.path.clone()));
         let count = pairs.len();
-        let items = if count == 1 { "item" } else { "items" };
-        let busy = format!("Renaming {count} {items}...");
+        let busy = t!("note-renaming-many", count = count);
         self.run_op(busy, Vec::new(), window, cx, move || {
             let renamed = bulk::rename(&pairs);
             let select = cursor.map(|path| {
@@ -2829,18 +2831,23 @@ impl Pane {
                 new.map_or(path, |(_, to)| to.clone())
             });
             let failed = renamed.failed.len();
-            let error = renamed
-                .failed
-                .first()
-                .map(|(_, why)| format!("Couldn't rename {failed} of {count} {items}: {why}"));
+            let error = renamed.failed.first().map(|(_, why)| {
+                let why = error_text(why);
+                t!(
+                    "note-rename-failed",
+                    failed = failed,
+                    count = count,
+                    why = why
+                )
+            });
             let last = match &renamed.done[..] {
                 [] => None,
-                [(from, to)] => Some(format!(
-                    "rename of {} to {}",
-                    file_name(from),
-                    file_name(to)
+                [(from, to)] => Some(t!(
+                    "done-rename",
+                    from = file_name(from),
+                    to = file_name(to)
                 )),
-                done => Some(format!("rename of {} items", done.len())),
+                done => Some(t!("done-rename-many", count = done.len())),
             };
             Outcome {
                 select,
@@ -2898,7 +2905,7 @@ impl Pane {
                 };
                 self.cancel_field(&CancelField, window, cx);
                 self.run_op(
-                    "Creating folder...".into(),
+                    t!("note-creating-folder"),
                     Vec::new(),
                     window,
                     cx,
@@ -2907,7 +2914,7 @@ impl Pane {
                         let last = made.as_ref().ok().map(|(_, made)| {
                             Last::Did(
                                 Done::MadeFolders(made.clone()),
-                                format!("new folder {name}"),
+                                t!("done-new-folder", name = name.as_str()),
                             )
                         });
                         Outcome {
@@ -2950,10 +2957,10 @@ impl Pane {
             return;
         };
         self.cancel_field(&CancelField, window, cx);
-        self.run_op("Renaming...".into(), Vec::new(), window, cx, move || {
+        self.run_op(t!("note-renaming"), Vec::new(), window, cx, move || {
             let renamed = ops::rename(&path, &name);
             let last = renamed.as_ref().ok().map(|to| {
-                let what = format!("rename of {} to {name}", file_name(&path));
+                let what = t!("done-rename", from = file_name(&path), to = name.as_str());
                 Last::Did(Done::Renamed(vec![(path.clone(), to.clone())]), what)
             });
             Outcome {
@@ -3132,20 +3139,18 @@ impl Render for Pane {
             (Some(range), _) => {
                 let size = range.clone().map(|ix| files.entries[ix].size).sum();
                 let n = range.count();
-                (format!("{n} in range \u{b7} {}", format_size(size)), true)
+                let size = format_size(size);
+                (t!("pane-in-range", count = n, size = size), true)
             }
             (None, 0) => {
                 let files = files.entries.iter().filter(|e| !e.is_dir);
-                let items = if count == 1 { "item" } else { "items" };
                 let size = format_size(files.map(|e| e.size).sum());
-                (format!("{count} {items} \u{b7} {size}"), false)
+                (t!("pane-listed", count = count, size = size), false)
             }
             (None, marked) => {
                 let size = files.marks.marked().map(|ix| files.entries[ix].size).sum();
-                (
-                    format!("{marked} marked \u{b7} {}", format_size(size)),
-                    true,
-                )
+                let size = format_size(size);
+                (t!("pane-marked", count = marked, size = size), true)
             }
         };
         let position = match table.selected_row() {
@@ -3165,9 +3170,9 @@ impl Render for Pane {
         let hint = drop_to.as_ref().map(|to| {
             let name = folder_name(&to.folder);
             if to.going.is_empty() {
-                format!("Already in {name}")
+                t!("pane-drop-already-in", name = name)
             } else {
-                format!("Copy {} to {name}", what(&to.going))
+                t!("pane-drop-copy", what = what(&to.going), name = name)
             }
         });
         let settings = Store::get(cx);
@@ -3272,7 +3277,7 @@ impl Render for Pane {
             .child(summary)
             .test_support();
         let free = self.free.map(|free| {
-            let free = format!("{} free", format_size(free));
+            let free = t!("pane-free", size = format_size(free));
             div()
                 .id("pane-free")
                 .min_w_0()
@@ -3444,7 +3449,7 @@ impl Render for Pane {
                         Some(go_to) => {
                             let nowhere = go_to.missing && go_to.suggestions.is_empty();
                             let problem =
-                                nowhere.then(|| Message::Problem("no such folder".into()));
+                                nowhere.then(|| Message::Problem(t!("pane-no-such-folder")));
                             bar.flex_1()
                                 .text_color(theme.foreground)
                                 .key_context(PATH_BAR)
@@ -3590,7 +3595,7 @@ impl Render for Pane {
                     Some((bar, input)) => {
                         let (label, message, on_clash) = match bar {
                             Bar::NewFolder => (
-                                "New folder".to_string(),
+                                t!("cmd-new-folder"),
                                 problem(input, cx, |name| ops::new_folder_problem(&self.dir, name))
                                     .map(Message::Problem),
                                 None,
@@ -3621,7 +3626,7 @@ impl Render for Pane {
                                         .flex_none()
                                         .gap_1()
                                         .text_color(theme.muted_foreground)
-                                        .child("on clash:")
+                                        .child(t!("pane-on-clash"))
                                         .child(
                                             div()
                                                 .text_color(theme.foreground)
@@ -3667,7 +3672,8 @@ impl Render for Pane {
                                                 div().min_w_0().truncate().child(busy.to_string())
                                             }))
                                             .children(self.finding().then(|| {
-                                                let find = format!("find: {}", self.find);
+                                                let find =
+                                                    t!("pane-find", text = self.find.as_str());
                                                 div()
                                                     .id("pane-find")
                                                     .min_w_0()
@@ -3850,7 +3856,7 @@ impl Pane {
             .map(|(ix, (name, width))| {
                 let shown = ix == self.shown;
                 let label = if shown {
-                    format!("{name} (shown)")
+                    t!("pane-tab-shown", name = name.as_str())
                 } else {
                     name.clone()
                 };
@@ -3985,7 +3991,7 @@ impl Pane {
                     list.child(
                         row()
                             .text_color(rgb(tones.faint))
-                            .child(format!("{more} more")),
+                            .child(t!("pane-more", count = more)),
                     )
                 }),
         )
@@ -4162,16 +4168,13 @@ fn name_field(input: &Entity<InputState>, message: Option<Message>, cx: &App) ->
 
 /// The label in front of the copy or move bar, such as "Copy 3 items to".
 fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
-    let verb = match how {
-        Transfer::Copy => "Copy",
-        Transfer::Move => "Move",
+    let what = match sources {
+        [one] => file_name(one),
+        many => t!("pane-items", count = many.len()),
     };
-    match sources {
-        [one] => format!(
-            "{verb} {} to",
-            one.file_name().unwrap_or_default().to_string_lossy()
-        ),
-        many => format!("{verb} {} items to", many.len()),
+    match how {
+        Transfer::Copy => t!("pane-copy-to", what = what),
+        Transfer::Move => t!("pane-move-to", what = what),
     }
 }
 
@@ -4182,14 +4185,14 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-fn clash_name(on_clash: Clash) -> &'static str {
-    match on_clash {
-        Clash::Ask => "ask",
-        Clash::Skip => "skip",
-        Clash::Overwrite => "overwrite",
-        Clash::OverwriteOlder => "overwrite older",
-        Clash::KeepBoth => "keep both",
-    }
+fn clash_name(on_clash: Clash) -> String {
+    t!(match on_clash {
+        Clash::Ask => "pane-clash-ask",
+        Clash::Skip => "pane-clash-skip",
+        Clash::Overwrite => "pane-clash-overwrite",
+        Clash::OverwriteOlder => "pane-clash-overwrite-older",
+        Clash::KeepBoth => "pane-clash-keep-both",
+    })
 }
 
 /// What the copy or move bar says about the path typed in `input`.
@@ -4212,10 +4215,11 @@ fn transfer_message(
 /// How messages name `paths`: the item's name, or how many there are.
 pub fn what(paths: &[PathBuf]) -> String {
     match paths {
-        [one] => one
-            .file_name()
-            .map_or("1 item".into(), |n| n.to_string_lossy().into_owned()),
-        many => format!("{} items", many.len()),
+        [one] => one.file_name().map_or_else(
+            || t!("pane-items", count = 1),
+            |n| n.to_string_lossy().into_owned(),
+        ),
+        many => t!("pane-items", count = many.len()),
     }
 }
 
@@ -4256,19 +4260,15 @@ fn gone(e: &io::Error) -> bool {
         || cfg!(windows) && matches!(e.raw_os_error(), Some(15 | 21))
 }
 
-fn prompt_text(prompt: &Prompt) -> (String, &'static str) {
+fn prompt_text(prompt: &Prompt) -> (String, String) {
     match prompt {
         Prompt::DeletePermanently(paths) => (
-            format!(
-                "Permanently delete {}? It won't go to the {BIN}.",
-                what(paths)
-            ),
-            "Enter delete · Esc cancel",
+            t!("ask-delete-permanently", what = what(paths)),
+            t!("ask-delete-permanently-keys"),
         ),
-        Prompt::NoBin { paths, .. } => (
-            format!("{} can't go to the {BIN}. Delete for good?", what(paths)),
-            "Enter delete · Esc keep",
-        ),
+        Prompt::NoBin { paths, .. } => {
+            (t!("ask-no-bin", what = what(paths)), t!("ask-no-bin-keys"))
+        }
     }
 }
 
@@ -4288,17 +4288,20 @@ mod tests {
     };
     use std::{collections::HashMap, fs};
 
+    mod language;
     mod menu;
     mod update;
     mod vim;
 
     /// The General page's rows: `rows`, then the menu bar's switch where the
-    /// window draws the menu bar (not on the Mac, whose menu bar is the system's).
+    /// window draws the menu bar (not on the Mac, whose menu bar is the system's),
+    /// then the language.
     fn general(rows: [&'static str; 3]) -> Vec<&'static str> {
         let mut rows = rows.to_vec();
         if !cfg!(target_os = "macos") {
             rows.push("Show the menu bar: on");
         }
+        rows.push("Language: System");
         rows
     }
 
@@ -4381,6 +4384,7 @@ mod tests {
         other: PathBuf,
         /// The settings folder, a scratch one next to `dir`.
         config: PathBuf,
+        workspace: Entity<crate::workspace::Workspace>,
     }
 
     impl Drop for Ui<'_> {
@@ -4575,6 +4579,7 @@ mod tests {
                 gpui_kit::init(cx);
                 crate::theme::init(cx);
                 Store::init(Some(config.clone()), cx);
+                crate::language::follow(cx);
                 crate::theme::follow_settings(cx);
                 crate::settings_screen::bind_keys(cx);
                 bind_keys(cx);
@@ -4606,6 +4611,7 @@ mod tests {
                 other_pane,
                 other,
                 config,
+                workspace,
             }
         }
 
@@ -5841,7 +5847,10 @@ mod tests {
         ui.press("insert insert");
         let menu = ui.menu_on(4);
         assert_eq!(menu.first().map(String::as_str), Some("Open"));
-        assert!(menu.iter().any(|item| item == REVEAL));
+        assert!(
+            menu.iter()
+                .any(|item| *item == t!("cmd-reveal-in-file-manager"))
+        );
         assert_eq!(ui.targets(), ["d.txt"]);
     }
 
@@ -5904,7 +5913,7 @@ mod tests {
         let (b, c) = (ui.dir.join("b.txt"), ui.dir.join("c.txt"));
         ui.press(&format!("down down {REVEAL_KEY}"));
         ui.menu_on(3);
-        ui.pick(REVEAL);
+        ui.pick(&t!("cmd-reveal-in-file-manager"));
         assert_eq!(crate::opener::revealed(), [b, c]);
     }
 
@@ -5925,7 +5934,7 @@ mod tests {
         assert_eq!(ui.label_of("open-with-picker"), "Open b.txt with");
         assert_eq!(
             ui.app_rows(),
-            ["TextEdit default", "Zed", crate::open_with::OTHER]
+            ["TextEdit default", "Zed", &t!(crate::open_with::OTHER)]
         );
     }
 
@@ -8194,7 +8203,7 @@ three
     fn sorting_a_folder_that_could_not_be_listed_keeps_saying_why(cx: &mut TestAppContext) {
         let missing =
             std::env::temp_dir().join(format!("spud-pane-{}-sort-missing", std::process::id()));
-        let why = fs::read_dir(&missing).unwrap_err().to_string();
+        let why = error_text(&fs::read_dir(&missing).unwrap_err());
         let mut ui = Ui::open_in(cx, missing);
         assert_eq!(ui.left("pane-error"), why, "shows why to begin with");
         ui.click_header(1);
@@ -12796,7 +12805,7 @@ three
         for scheme in &spud_core::scheme::ALL {
             assert_eq!(
                 ui.settings_rows(),
-                [format!("Colour scheme: {}", scheme.label)]
+                [format!("Colour scheme: {}", spud_core::t!(scheme.label))]
             );
             let wanted: Hsla = rgb(scheme.palette.background).into();
             assert_eq!(ui.background(), [wanted; 2], "{}", scheme.label);

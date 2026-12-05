@@ -11,6 +11,8 @@ use gpui_kit::{
     *,
 };
 
+use spud_core::t;
+
 use crate::{keys, theme as ink, vim_keys::GROUPS};
 
 /// How long keys wait before the popup shows what can follow them.
@@ -46,14 +48,14 @@ pub fn entries(pending: &[Keystroke], bindings: &[KeyBinding]) -> Vec<Entry> {
             };
             Entry {
                 key: shown(next),
-                label: label.to_owned(),
+                label,
                 group: false,
             }
         } else {
             let start: Vec<&Keystroke> = pending.iter().chain([next]).collect();
             Entry {
                 key: shown(next),
-                label: group_name(&start).unwrap_or("+more").to_owned(),
+                label: t!(group_name(&start).unwrap_or("keys-group-more")),
                 group: true,
             }
         };
@@ -73,7 +75,7 @@ pub fn entries(pending: &[Keystroke], bindings: &[KeyBinding]) -> Vec<Entry> {
     found
 }
 
-/// The name [`GROUPS`] gives the keys `start`.
+/// The message [`GROUPS`] names the keys `start` by.
 fn group_name(start: &[&Keystroke]) -> Option<&'static str> {
     let same = |keys: &'static str| {
         let keys: Vec<Keystroke> = (keys.split_whitespace())

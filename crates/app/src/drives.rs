@@ -22,6 +22,7 @@ use spud_core::{
     drives::{Details, Kind, Volume, ejected_with},
     format_size,
     settings::{TABS, short_path},
+    t,
 };
 
 use crate::{palette, pane::Pane, settings::Store, theme as ink, workspace::Workspace};
@@ -209,17 +210,13 @@ impl Picker {
         let items = self.shown.iter().enumerate().map(|(i, volume)| {
             let mut row = row(volume, self.details.get(&volume.root));
             if ejecting.contains(&volume.root) {
-                row.state = "ejecting…";
+                row.state = t!("drive-ejecting");
             }
             CommandItem::new()
                 .label(row.title.clone())
                 .child(move |_, cx| row.element(i, cx))
         });
-        let [go, new_tab, eject] = if cfg!(target_os = "macos") {
-            ["⏎ go", "⌘⏎ new tab", "⌘E eject"]
-        } else {
-            ["Enter go", "Ctrl+Enter new tab", "Ctrl+E eject"]
-        };
+        let [go, new_tab, eject] = ["hint-go", "hint-new-tab", "drive-hint-eject"].map(|id| t!(id));
         let hint = if Store::get(cx).switch(&TABS) {
             [go, new_tab, eject].join(" · ")
         } else {
@@ -229,7 +226,7 @@ impl Picker {
         let (on_query, on_confirm, on_cancel, on_new_tab, on_eject) =
             (this.clone(), this.clone(), this.clone(), this.clone(), this);
         let origin = self.pane.focus_handle(cx);
-        let placeholder = format!("Go to a drive in the {} pane", self.side);
+        let placeholder = t!("drive-search", side = self.side);
         ink::popup_layer(
             div()
                 .id("drive-picker")
@@ -247,7 +244,7 @@ impl Picker {
                 .w(ink::scaled(640.))
                 // Narrower than its longest line in a small window; the lines wrap.
                 .min_w_0()
-                .map(|picker| ink::popup(picker, "Drives", cx))
+                .map(|picker| ink::popup(picker, t!("drive-title"), cx))
                 .child(
                     ink::popup_list(Command::new(&self.state), window, cx)
                         .filterable(false)
@@ -322,9 +319,9 @@ pub(crate) struct Row {
     pub place: String,
     pub file_system: String,
     pub space: String,
-    /// `offline`, `not mounted`, `no disc` or `ejecting…`.
-    pub state: &'static str,
-    pub tag: &'static str,
+    /// `offline`, `not mounted`, `no disc` or `ejecting…`, in the current language.
+    pub state: String,
+    pub tag: String,
 }
 
 impl Row {
@@ -335,8 +332,8 @@ impl Row {
             &self.place,
             &self.file_system,
             &self.space,
-            self.state,
-            self.tag,
+            &self.state,
+            &self.tag,
         ]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -381,8 +378,8 @@ impl Row {
                 quiet(&self.space)
                     .map(|space| space.font_family(cx.theme().mono_font_family.clone())),
             )
-            .children(faint(self.state))
-            .children(faint(self.tag))
+            .children(faint(&self.state))
+            .children(faint(&self.tag))
             .test_support()
     }
 }
@@ -405,7 +402,11 @@ pub(crate) fn named(volumes: &[(Volume, Option<Details>)]) -> String {
     match names.as_slice() {
         [] => String::new(),
         [one] => one.clone(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+        [first @ .., last] => t!(
+            "drive-names",
+            first = first.join(", "),
+            last = last.as_str()
+        ),
     }
 }
 
@@ -440,13 +441,13 @@ pub(crate) fn row(volume: &Volume, details: Option<&Details>) -> Row {
     };
     let silent = volume.kind == Kind::Network && details == Some(&Details::Unreachable);
     let state = if volume.offline || silent {
-        "offline"
+        t!("drive-offline")
     } else if !volume.mounted {
-        "not mounted"
+        t!("drive-not-mounted")
     } else if details == Some(&Details::NoMedia) {
-        "no disc"
+        t!("drive-no-disc")
     } else {
-        ""
+        String::new()
     };
     Row {
         title,
@@ -456,7 +457,11 @@ pub(crate) fn row(volume: &Volume, details: Option<&Details>) -> Row {
             .unwrap_or_default()
             .to_string(),
         space: space.map_or_else(String::new, |s| {
-            format!("{} free of {}", format_size(s.free), format_size(s.total))
+            t!(
+                "drive-space",
+                free = format_size(s.free),
+                total = format_size(s.total)
+            )
         }),
         state,
         tag: volume.kind.tag(),
@@ -468,6 +473,7 @@ pub(crate) fn row(volume: &Volume, details: Option<&Details>) -> Row {
 pub mod source {
     use gpui_kit::{App, Task};
     use spud_core::drives::{self, Details, Volume};
+    use spud_core::t;
     use std::path::PathBuf;
 
     /// The volumes the OS has now.
@@ -485,14 +491,14 @@ pub mod source {
     /// OS's reason.
     pub fn eject(volume: &Volume, cx: &App) -> Task<Result<(), String>> {
         let volume = volume.clone();
-        on_own_thread(move || drives::eject(&volume), Err("it failed".into()), cx)
+        on_own_thread(move || drives::eject(&volume), Err(t!("drive-failed")), cx)
     }
 
     /// Mounts `volume`, however long the OS takes; gives where it went, or
     /// `Err` with the OS's reason.
     pub fn mount(volume: &Volume, cx: &App) -> Task<Result<PathBuf, String>> {
         let volume = volume.clone();
-        on_own_thread(move || drives::mount(&volume), Err("it failed".into()), cx)
+        on_own_thread(move || drives::mount(&volume), Err(t!("drive-failed")), cx)
     }
 
     /// Runs `work` on a thread of its own; gives `lost` if that dies. What

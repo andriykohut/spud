@@ -2,10 +2,13 @@
 Type=Application
 Name=spud
 GenericName=File Manager
+GenericName[uk]=Файловий менеджер
 Comment=A dual-pane file manager for people who live on the keyboard
+Comment[uk]=Двопанельний файловий менеджер для тих, хто живе на клавіатурі
 Exec=spud %F
 Icon=io.github.andriykohut.spud
 Terminal=false
 Categories=System;FileTools;FileManager;
 Keywords=files;folders;manager;commander;
+Keywords[uk]=файли;папки;менеджер;командир;commander;
 StartupWMClass=io.github.andriykohut.spud

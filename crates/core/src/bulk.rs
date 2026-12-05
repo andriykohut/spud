@@ -11,7 +11,7 @@ use std::{
 use unicode_normalization::UnicodeNormalization as _;
 
 use crate::{
-    ops,
+    ops, t,
     transfer::{free_name, rename_no_replace},
 };
 
@@ -71,8 +71,7 @@ impl Batch {
         let lines = self.lines(text);
         let (count, items) = (lines.len(), self.paths.len());
         if count != items {
-            let s = if count == 1 { "" } else { "s" };
-            let problem = format!("{count} name{s} for {items} items");
+            let problem = t!("bulk-names-for-items", count = count, items = items);
             return Checked {
                 changed: Vec::new(),
                 problems: vec![(items.min(count - 1), problem)],
@@ -91,13 +90,13 @@ impl Batch {
             checked.changed.push(ix);
             let key = key(OsStr::new(line));
             let problem = if !whole {
-                Some("This name can only be changed by itself".into())
+                Some(t!("bulk-whole-only"))
             } else if let Some(problem) = ops::invalid_name(line) {
                 Some(problem)
             } else if uses[&key] > 1 {
-                Some(format!("\"{line}\" is here twice"))
+                Some(t!("bulk-twice", name = line))
             } else if self.taken.contains(&key) {
-                Some(format!("\"{line}\" already exists"))
+                Some(t!("name-exists", name = line))
             } else {
                 None
             };
@@ -197,10 +196,11 @@ impl Renamed {
             let Err(e) = rename_no_replace(from, to) else {
                 continue;
             };
-            let mut why = e.to_string();
+            let mut why = crate::i18n::error_text(&e);
             for (from, to) in steps[..ix].iter().rev() {
                 if let Err(e) = rename_no_replace(to, from) {
-                    why = format!("{why}; one is now {}: {e}", to.display());
+                    let (path, error) = (to.display().to_string(), crate::i18n::error_text(&e));
+                    why = t!("bulk-one-is-now", why = why, path = path, error = error);
                 }
             }
             let failed = |(from, _): &&(PathBuf, PathBuf)| {

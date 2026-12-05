@@ -22,8 +22,7 @@ use gpui_kit::{
     *,
 };
 use spud_core::{
-    format_size, format_time,
-    recycle::BIN,
+    format_size, format_time, t,
     transfer::{self, Clash, Conflict, Progress, Report, Transfer},
     undo::{self, Done},
 };
@@ -68,12 +67,10 @@ const CONFLICT_ROW: f32 = 22.;
 const CONFLICT_ROWS: usize = 8;
 /// Conflict rows start under the job's name, past its verb column.
 const CONFLICT_INDENT: f32 = 65.;
-/// The keys that settle the conflict under the cursor, for the drawer's top line.
-const CONFLICT_KEYS: &str =
-    "o overwrite \u{b7} u overwrite older \u{b7} k keep both \u{b7} s skip \u{b7} Shift+key all";
+/// The message of the keys that settle the conflict under the cursor, for the drawer's top line.
+const CONFLICT_KEYS: &str = "jobs-conflict-keys";
 /// [`CONFLICT_KEYS`] with the vim keys on, where `k` moves up and `b` keeps both.
-const VIM_CONFLICT_KEYS: &str =
-    "o overwrite \u{b7} u overwrite older \u{b7} b keep both \u{b7} s skip \u{b7} Shift+key all";
+const VIM_CONFLICT_KEYS: &str = "jobs-conflict-keys-vim";
 /// Width of the size and date of one side of a conflict.
 const CONFLICT_SIDE: f32 = 190.;
 
@@ -199,11 +196,11 @@ pub struct Jobs {
 /// without room for them all gives up the first ones first: the last two
 /// lead to every key and command.
 const HINTS: [(&str, &dyn Action); 5] = [
-    ("preview", &workspace::QuickView),
-    ("copy", &workspace::CopyTo),
-    ("move", &workspace::MoveTo),
-    ("commands", &workspace::OpenPalette),
-    ("keys", &settings_screen::ShowKeys),
+    ("jobs-hint-preview", &workspace::QuickView),
+    ("jobs-hint-copy", &workspace::CopyTo),
+    ("jobs-hint-move", &workspace::MoveTo),
+    ("jobs-hint-commands", &workspace::OpenPalette),
+    ("jobs-hint-keys", &settings_screen::ShowKeys),
 ];
 
 impl EventEmitter<JobDone> for Jobs {}
@@ -361,14 +358,14 @@ impl Jobs {
                 self.queue(job, cx);
                 None
             }
-            Last::Nothing => Some("Nothing to undo".into()),
+            Last::Nothing => Some(t!("note-nothing-to-undo")),
             Last::Running(progress) => {
                 self.last = Last::Running(progress);
-                Some("The last operation is still running".into())
+                Some(t!("note-undo-still-running"))
             }
             Last::Permanent => {
                 self.last = Last::Permanent;
-                Some("Can't undo a permanent delete".into())
+                Some(t!("note-cant-undo-permanent"))
             }
         }
     }
@@ -508,7 +505,7 @@ impl Jobs {
             let placed = std::mem::take(&mut report.placed);
             let made = std::mem::take(&mut report.made);
             self.last = if job.undo.is_none() && !(placed.is_empty() && made.is_empty()) {
-                let (verb, what, to) = job.parts();
+                let what = job.done_what();
                 let done = Done::Transferred {
                     how: job.how,
                     placed,
@@ -516,25 +513,27 @@ impl Jobs {
                     at,
                 };
                 undoable = true;
-                Last::Did(done, format!("{verb} of {what} to {to}"))
+                Last::Did(done, what)
             } else {
                 Last::Nothing
             };
         }
         if job.says_done && clean {
-            let (_, what, _) = job.parts();
+            let what = crate::pane::what(&job.sources);
             let to = job.dests.first().and_then(|d| d.parent());
             let to = to.map(folder_name).unwrap_or_default();
             let key = undoable
                 .then(|| crate::keys::shown(&workspace::Undo, cx))
                 .flatten();
-            let undo = key.map_or_else(String::new, |key| format!(" \u{b7} {key} undoes"));
-            message = Some(format!("Copied {what} to {to}{undo}"));
+            message = Some(match key {
+                Some(key) => t!("note-copied-to-undo", what = what, to = to, key = key),
+                None => t!("note-copied-to", what = what, to = to),
+            });
         }
         // An undo, and a copy that says it's done, tell of it in a pane's note instead.
         if message.is_none() && (clean || report.has_problems()) {
             let status = if clean {
-                "done".to_string()
+                t!("job-done")
             } else {
                 report.to_string()
             };
@@ -817,7 +816,9 @@ impl Jobs {
             )
             .child(
                 div()
-                    .w(ink::scaled(36.))
+                    .flex_none()
+                    .min_w(ink::scaled(36.))
+                    .whitespace_nowrap()
                     .text_color(theme.muted_foreground)
                     .child(verb),
             )
@@ -898,13 +899,13 @@ impl Jobs {
                         div()
                             .w(ink::scaled(CONFLICT_SIDE))
                             .text_right()
-                            .child("new"),
+                            .child(t!("jobs-conflict-new")),
                     )
                     .child(
                         div()
                             .w(ink::scaled(CONFLICT_SIDE))
                             .text_right()
-                            .child("existing"),
+                            .child(t!("jobs-conflict-existing")),
                     );
                 let shown = conflicts.min(CONFLICT_ROWS) as f32;
                 this.child(header).child(
@@ -951,21 +952,21 @@ impl Jobs {
                         .child(size)
                         .child(date)
                 };
-                let no_bin = c
-                    .no_bin
-                    .then(|| format!("no {BIN}: o deletes the old one for good"));
+                let no_bin = c.no_bin.then(|| t!("jobs-no-bin"));
+                let label = t!(
+                    "jobs-conflict",
+                    name = name.as_str(),
+                    new_size = new.0.as_str(),
+                    new_date = new.1.as_str(),
+                    old_size = existing.0.as_str(),
+                    old_date = existing.1.as_str()
+                );
                 h_flex()
                     .id(("conflict", i))
-                    .aria_label(format!(
-                        "{name}: new {} {}, existing {} {}{}",
-                        new.0,
-                        new.1,
-                        existing.0,
-                        existing.1,
-                        no_bin
-                            .as_ref()
-                            .map_or(String::new(), |tag| format!(" ({tag})"))
-                    ))
+                    .aria_label(match &no_bin {
+                        Some(tag) => format!("{label} ({tag})"),
+                        None => label,
+                    })
                     .w_full()
                     .h(ink::scaled(CONFLICT_ROW))
                     .pl(ink::scaled(CONFLICT_INDENT))
@@ -1009,22 +1010,20 @@ impl Jobs {
                 total += job.progress.total.load(Relaxed);
                 speed += job.speed();
             }
-            let jobs = if active == 1 { "job" } else { "jobs" };
-            parts.push(format!("⇅ {active} {jobs}"));
+            parts.push(t!("jobs-running", count = active));
             if let Some(percent) = (done * 100).checked_div(total) {
                 parts.push(format!("{percent}%"));
             }
             if speed > 0. {
-                parts.push(format!("{}/s", format_size(speed as u64)));
+                parts.push(t!("jobs-speed", speed = format_size(speed as u64)));
                 let left = (total.saturating_sub(done)) as f64 / speed;
-                parts.push(format!("{} left", clock(left)));
+                parts.push(t!("jobs-left", time = clock(left)));
             }
         }
         let conflicts: usize = self.list.iter().map(|j| j.conflicts().len()).sum();
         match conflicts {
             0 => {}
-            1 => parts.push("! 1 conflict".into()),
-            n => parts.push(format!("! {n} conflicts")),
+            n => parts.push(t!("jobs-conflicts", count = n)),
         }
         let failing = self
             .list
@@ -1034,12 +1033,11 @@ impl Jobs {
             })
             .count();
         if failing > 0 {
-            let with = if active > 0 {
-                "with problems"
+            parts.push(if active > 0 {
+                t!("jobs-with-problems", count = failing)
             } else {
-                "finished with problems"
-            };
-            parts.push(format!("! {failing} {with}"));
+                t!("jobs-finished-with-problems", count = failing)
+            });
         }
         parts.join(" · ")
     }
@@ -1056,12 +1054,11 @@ fn picked_in(sources: &[PathBuf]) -> PathBuf {
 
 /// What the status line says after undoing `what`, naming the items left alone.
 fn undone(what: &str, report: &Report) -> String {
-    let verb = if report.cancelled {
-        "Stopped undoing"
+    let mut message = if report.cancelled {
+        t!("note-stopped-undoing", what = what)
     } else {
-        "Undid"
+        t!("note-undid", what = what)
     };
-    let mut message = format!("{verb} {what}");
     if !report.left.is_empty() {
         let mut names: Vec<String> = report
             .left
@@ -1078,10 +1075,13 @@ fn undone(what: &str, report: &Report) -> String {
             names.push("...".into());
         }
         let count = report.left.len();
-        message.push_str(&format!(
-            " · {count} changed since, left alone: {}",
-            names.join(", ")
-        ));
+        let names = names.join(", ");
+        message = t!(
+            "note-undo-left",
+            said = message,
+            count = count,
+            names = names
+        );
     }
     message
 }
@@ -1089,7 +1089,7 @@ fn undone(what: &str, report: &Report) -> String {
 /// The size and the modification time of an item in a conflict list.
 fn describe(meta: &Metadata) -> (String, String) {
     let size = if meta.is_dir() {
-        "folder".into()
+        t!("job-folder")
     } else {
         format_size(meta.len())
     };
@@ -1135,13 +1135,13 @@ impl Job {
 
     /// The job in words for its row: a verb, what it acts on, and the folder
     /// it puts things in; for an undo, the operation it undoes and no folder.
-    fn parts(&self) -> (&'static str, String, String) {
+    fn parts(&self) -> (String, String, String) {
         if let Some((_, what)) = &self.undo {
-            return ("undo", what.clone(), String::new());
+            return (t!("job-undo"), what.clone(), String::new());
         }
         let verb = match self.how {
-            Transfer::Copy => "copy",
-            Transfer::Move => "move",
+            Transfer::Copy => t!("job-copy"),
+            Transfer::Move => t!("job-move"),
         };
         let what = match self.sources.as_slice() {
             [one] => one
@@ -1149,7 +1149,7 @@ impl Job {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            many => format!("{} items", many.len()),
+            many => t!("job-items", count = many.len()),
         };
         let to = self
             .dests
@@ -1165,8 +1165,32 @@ impl Job {
         let (verb, what, to) = self.parts();
         match to.as_str() {
             "" => format!("{verb} {what}: {status}"),
-            to => format!("{verb} {what} to {to}: {status}"),
+            to => t!(
+                "job-described",
+                verb = verb,
+                what = what,
+                to = to,
+                status = status
+            ),
         }
+    }
+
+    /// What a copy or move did, as undoing names it: "copy of a.txt to D:\backup".
+    fn done_what(&self) -> String {
+        let to = self
+            .dests
+            .first()
+            .and_then(|d| d.parent())
+            .map_or(String::new(), |d| d.display().to_string());
+        let id = match (self.how, self.sources.len()) {
+            (Transfer::Copy, 1) => "done-copy",
+            (Transfer::Copy, _) => "done-copy-many",
+            (Transfer::Move, 1) => "done-move",
+            (Transfer::Move, _) => "done-move-many",
+        };
+        let name = self.sources.first().and_then(|s| s.file_name());
+        let name = name.unwrap_or_default().to_string_lossy();
+        t!(id, name = name, count = self.sources.len(), to = to)
     }
 
     /// Items it left for the user to decide on, once finished.
@@ -1191,20 +1215,21 @@ impl Job {
         let paused = self.progress.paused.load(Relaxed);
         let status = match &self.state {
             State::Finished(report) => format!("! {report}"),
-            State::Queued if paused => "paused".into(),
-            State::Queued => "waiting for the disk".into(),
-            State::Running if self.progress.cancelled.load(Relaxed) => "cancelling...".into(),
+            State::Queued if paused => t!("job-paused"),
+            State::Queued => t!("job-waiting"),
+            State::Running if self.progress.cancelled.load(Relaxed) => t!("job-cancelling"),
             State::Running => {
                 let percent = (fraction * 100.) as u32;
                 let speed = self.speed();
                 if paused {
-                    format!("paused · {percent}%")
+                    t!("job-paused-at", percent = percent)
                 } else if speed > 0. {
                     let left = total.saturating_sub(done) as f64 / speed;
-                    format!(
-                        "{percent}% · {}/s · {}",
-                        format_size(speed as u64),
-                        clock(left)
+                    t!(
+                        "job-progress",
+                        percent = percent,
+                        speed = format_size(speed as u64),
+                        left = clock(left)
                     )
                 } else {
                     format!("{percent}%")
@@ -1272,19 +1297,13 @@ impl Render for Jobs {
                 .on_action(cx.listener(Self::confirm_quit))
                 .on_action(cx.listener(Self::stay_open))
                 .text_color(theme.danger)
-                .child(format!(
-                    "{} still running. Quit and cancel them?   Enter quit \u{b7} Esc stay",
-                    match self.active() {
-                        1 => "1 job is".to_string(),
-                        n => format!("{n} jobs are"),
-                    }
-                ))
+                .child(t!("jobs-quit", count = self.active()))
                 .test_support()
                 .into_any_element(),
             _ if self.list.is_empty() => Empty.into_any_element(),
             Quit::Closing(_) => div()
                 .id("jobs-strip")
-                .child("Cancelling jobs before closing...")
+                .child(t!("jobs-closing"))
                 .test_support()
                 .into_any_element(),
             Quit::No => h_flex()
@@ -1323,7 +1342,11 @@ impl Render for Jobs {
         let widths: Vec<Pixels> = hints
             .iter()
             .map(|(_, word, key, _)| {
-                width(key) + scaled(5. * 2.) + scaled(5.) + width(word) + window.rem_size() * 0.75
+                width(key)
+                    + scaled(5. * 2.)
+                    + scaled(5.)
+                    + width(&t!(word))
+                    + window.rem_size() * 0.75
             })
             .collect();
         let notice_width = (self.updates.as_ref())
@@ -1338,6 +1361,7 @@ impl Render for Jobs {
             first += 1;
         }
         let hints = hints.into_iter().skip(first).map(|(ix, word, key, cap)| {
+            let word = t!(word);
             h_flex()
                 .id(("hint", ix))
                 .aria_label(format!("{word} {key}"))
@@ -1430,20 +1454,20 @@ impl Render for Jobs {
                                             } else {
                                                 rgb(tones.quiet).into()
                                             })
-                                            .child("Jobs"),
+                                            .child(t!("jobs-title")),
                                     )
                                     .child(div().flex_1())
                                     .children(conflicts.then(|| {
-                                        let keys = if keys::vim(cx) {
+                                        let keys = t!(if keys::vim(cx) {
                                             VIM_CONFLICT_KEYS
                                         } else {
                                             CONFLICT_KEYS
-                                        };
+                                        });
                                         ink::legend(cx)
                                             .id("conflict-keys")
-                                            .aria_label(keys)
+                                            .aria_label(keys.clone())
                                             .overflow_hidden()
-                                            .child(ink::hints(keys, cx).flex_nowrap())
+                                            .child(ink::hints(&keys, cx).flex_nowrap())
                                             .test_support()
                                     })),
                             )
@@ -1453,7 +1477,7 @@ impl Render for Jobs {
                                         .px(ink::scaled(14.))
                                         .py_1()
                                         .text_color(theme.muted_foreground)
-                                        .child("No jobs"),
+                                        .child(t!("jobs-none")),
                                 )
                             })
                             .children(rows)

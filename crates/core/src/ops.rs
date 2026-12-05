@@ -8,6 +8,7 @@ use std::{
 
 use crate::{
     recycle::{self, NotBinned},
+    t,
     transfer::rename_no_replace,
 };
 
@@ -33,9 +34,8 @@ pub struct DeleteFailed {
 
 impl fmt::Display for DeleteFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self.paths.len();
-        let items = if count == 1 { "item" } else { "items" };
-        write!(f, "Couldn't delete {count} {items}: {}", self.reason)
+        let (count, reason) = (self.paths.len(), self.reason.as_str());
+        f.write_str(&t!("note-delete-failed", count = count, reason = reason))
     }
 }
 
@@ -62,7 +62,7 @@ pub fn delete(paths: &[PathBuf], how: Delete) -> Result<(), DeleteFailed> {
         Delete::Permanently => {
             for path in paths {
                 if let Err(e) = remove(path) {
-                    reason.get_or_insert_with(|| e.to_string());
+                    reason.get_or_insert_with(|| crate::i18n::error_text(&e));
                 }
             }
         }
@@ -77,7 +77,7 @@ pub fn delete(paths: &[PathBuf], how: Delete) -> Result<(), DeleteFailed> {
     } else {
         Err(DeleteFailed {
             paths: left,
-            reason: reason.unwrap_or_else(|| "the files are still there".into()),
+            reason: reason.unwrap_or_else(|| t!("delete-still-there")),
             no_bin,
         })
     }
@@ -89,7 +89,7 @@ pub fn rename_problem(path: &Path, name: &str) -> Option<String> {
     invalid_name(name).or_else(|| {
         let target = path.with_file_name(name);
         (target.symlink_metadata().is_ok() && !same_item(path, &target))
-            .then(|| format!("\"{name}\" already exists"))
+            .then(|| t!("name-exists", name = name))
     })
 }
 
@@ -117,11 +117,11 @@ pub fn new_folder_problem(dir: &Path, folders: &str) -> Option<String> {
         path.push(name);
     }
     if path == dir {
-        return Some("Name is empty".into());
+        return Some(t!("name-empty"));
     }
     path.symlink_metadata()
         .is_ok()
-        .then(|| format!("\"{folders}\" already exists"))
+        .then(|| t!("name-exists", name = folders))
 }
 
 /// Creates `folders` in `dir`, including any missing folders on the way (see
@@ -153,10 +153,10 @@ fn folder_names(folders: &str) -> impl Iterator<Item = &str> {
 /// whether something already has it.
 pub(crate) fn invalid_name(name: &str) -> Option<String> {
     if name.is_empty() {
-        return Some("Name is empty".into());
+        return Some(t!("name-empty"));
     }
     if name == "." || name == ".." {
-        return Some(format!("\"{name}\" is reserved"));
+        return Some(t!("name-reserved", name = name));
     }
     let forbidden = |c: char| match c {
         '/' | '\0' => true,
@@ -164,11 +164,11 @@ pub(crate) fn invalid_name(name: &str) -> Option<String> {
         _ => cfg!(windows) && c.is_control(),
     };
     if let Some(c) = name.chars().find(|&c| forbidden(c)) {
-        return Some(format!("Can't contain {c:?}"));
+        return Some(t!("name-cant-contain", char = format!("{c:?}")));
     }
     if cfg!(windows) {
         if name.ends_with([' ', '.']) {
-            return Some("Can't end with a space or a dot".into());
+            return Some(t!("name-cant-end"));
         }
         // Windows keeps these device names even with an extension added, as in "con.txt".
         let stem = name.split('.').next().unwrap_or(name).trim_end();
@@ -181,7 +181,7 @@ pub(crate) fn invalid_name(name: &str) -> Option<String> {
                     .iter()
                     .any(|d| stem[..3].eq_ignore_ascii_case(d)));
         if device {
-            return Some(format!("\"{stem}\" is reserved by Windows"));
+            return Some(t!("name-reserved-windows", name = stem));
         }
     }
     None

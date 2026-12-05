@@ -31,6 +31,7 @@ pub struct Palette {
 /// A scheme, by its name in the settings file and on the settings screen.
 pub struct Scheme {
     pub name: &'static str,
+    /// The message naming it on the settings screen.
     pub label: &'static str,
     pub palette: Palette,
 }
@@ -113,7 +114,7 @@ pub const DEFAULT: &str = "ink";
 pub const ALL: [Scheme; 11] = [
     Scheme {
         name: DEFAULT,
-        label: "Ink",
+        label: "scheme-ink",
         palette: Palette {
             background: INK.background,
             foreground: INK.foreground,
@@ -130,7 +131,7 @@ pub const ALL: [Scheme; 11] = [
     },
     Scheme {
         name: "graphite",
-        label: "Graphite",
+        label: "scheme-graphite",
         palette: Palette {
             background: 0x0a0a0b,
             foreground: 0xe6e6e6,
@@ -147,7 +148,7 @@ pub const ALL: [Scheme; 11] = [
     },
     Scheme {
         name: "jade",
-        label: "Jade",
+        label: "scheme-jade",
         palette: Palette {
             background: 0x080a0a,
             foreground: 0xe3e8e6,
@@ -164,7 +165,7 @@ pub const ALL: [Scheme; 11] = [
     },
     Scheme {
         name: "tokyo-night",
-        label: "Tokyo Night",
+        label: "scheme-tokyo-night",
         palette: Palette {
             background: 0x1a1b26,
             foreground: 0xc0caf5,
@@ -181,7 +182,7 @@ pub const ALL: [Scheme; 11] = [
     },
     Scheme {
         name: "catppuccin-mocha",
-        label: "Catppuccin Mocha",
+        label: "scheme-catppuccin-mocha",
         palette: Palette {
             background: 0x1e1e2e,
             foreground: 0xcdd6f4,
@@ -198,7 +199,7 @@ pub const ALL: [Scheme; 11] = [
     },
     Scheme {
         name: "rose-pine",
-        label: "Rosé Pine",
+        label: "scheme-rose-pine",
         palette: Palette {
             background: 0x191724,
             foreground: 0xe0def4,
@@ -215,7 +216,7 @@ pub const ALL: [Scheme; 11] = [
     },
     Scheme {
         name: "kanagawa",
-        label: "Kanagawa",
+        label: "scheme-kanagawa",
         palette: Palette {
             background: 0x1f1f28,
             foreground: 0xdcd7ba,
@@ -232,7 +233,7 @@ pub const ALL: [Scheme; 11] = [
     },
     Scheme {
         name: "gruvbox",
-        label: "Gruvbox",
+        label: "scheme-gruvbox",
         palette: Palette {
             background: 0x1d2021,
             foreground: 0xebdbb2,
@@ -249,7 +250,7 @@ pub const ALL: [Scheme; 11] = [
     },
     Scheme {
         name: "everforest",
-        label: "Everforest",
+        label: "scheme-everforest",
         palette: Palette {
             background: 0x272e33,
             foreground: 0xd3c6aa,
@@ -266,7 +267,7 @@ pub const ALL: [Scheme; 11] = [
     },
     Scheme {
         name: "nord",
-        label: "Nord",
+        label: "scheme-nord",
         palette: Palette {
             background: 0x2e3440,
             foreground: 0xe5e9f0,
@@ -283,7 +284,7 @@ pub const ALL: [Scheme; 11] = [
     },
     Scheme {
         name: "paper",
-        label: "Paper (light)",
+        label: "scheme-paper",
         palette: Palette {
             background: 0xf6f4ef,
             foreground: 0x24262b,

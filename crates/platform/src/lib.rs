@@ -46,6 +46,27 @@ pub fn show_about_panel() {
     about::show_about_panel()
 }
 
+/// Makes `code`, such as `uk`, the language macOS shows the app's own parts in from its next
+/// start: the About panel, the menus' system items, the permission prompts. `None` gives them
+/// back to the system's language. Does nothing on other systems, which take no language from
+/// an app.
+pub fn set_app_language(code: Option<&str>) {
+    #[cfg(target_os = "macos")]
+    language::set_app_language(code);
+    #[cfg(not(target_os = "macos"))]
+    let _ = code;
+}
+
+/// Makes the main menu's item titled `title` the menu macOS lists the app's windows in. GPUI
+/// does this only for a menu titled "Window", so a menu bar in another language needs it after
+/// each install. Does nothing on other systems, or off the main thread.
+pub fn set_windows_menu(title: &str) {
+    #[cfg(target_os = "macos")]
+    language::set_windows_menu(title);
+    #[cfg(not(target_os = "macos"))]
+    let _ = title;
+}
+
 pub mod clipboard;
 pub mod open_with;
 
@@ -57,6 +78,9 @@ mod about;
 
 #[cfg(target_os = "macos")]
 mod dock;
+
+#[cfg(target_os = "macos")]
+mod language;
 
 #[cfg(windows)]
 mod windows_drag {

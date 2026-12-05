@@ -182,7 +182,11 @@ fn dim(cx: &App) -> Hsla {
 
 /// Gives a popup's box spud's look: a frame in the accent with `title` on its
 /// top line. Called before the box is given its content, as [`framed`] is.
-pub(crate) fn popup(popup: Stateful<Div>, title: &'static str, cx: &App) -> Stateful<Div> {
+pub(crate) fn popup(
+    popup: Stateful<Div>,
+    title: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
     popup_over(popup, title, cx.theme().background.blend(dim(cx)), cx)
 }
 
@@ -190,7 +194,7 @@ pub(crate) fn popup(popup: Stateful<Div>, title: &'static str, cx: &App) -> Stat
 /// dimmed window.
 pub(crate) fn popup_over(
     popup: Stateful<Div>,
-    title: &'static str,
+    title: impl Into<SharedString>,
     behind: Hsla,
     cx: &App,
 ) -> Stateful<Div> {
@@ -203,7 +207,7 @@ pub(crate) fn popup_over(
         .text_color(theme.blue)
         .child(half().top_0().bg(behind))
         .child(half().bottom_0().bg(theme.background))
-        .child(div().relative().child(title));
+        .child(div().relative().child(title.into()));
     framed(popup, true, cx).child(on_top_line().child(legend))
 }
 

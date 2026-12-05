@@ -14,107 +14,115 @@ use gpui_kit::{
     *,
 };
 
+use spud_core::{
+    i18n::{self, Language},
+    t,
+};
+
 use crate::{jobs, keys, pane, settings_screen, theme, update, workspace};
 
-/// A command as the palette lists it: its name and the action it runs.
+/// A command as the palette lists it: the message naming it and the action it runs.
 pub type Entry = (&'static str, &'static dyn Action);
 
 /// What the palette offers from a file list.
 pub const LIST: &[Entry] = &[
-    ("Open", &pane::Open),
-    ("Open with…", &workspace::OpenWith),
-    ("Quick preview", &workspace::QuickView),
-    ("Compare files", &workspace::CompareFiles),
-    ("Go to the parent folder", &pane::Parent),
-    ("Go back", &pane::GoBack),
-    ("Go forward", &pane::GoForward),
-    ("Bookmark this folder", &pane::BookmarkThisFolder),
-    ("Go to a bookmark", &workspace::GoToABookmark),
-    ("Go to a drive", &workspace::GoToADrive),
-    ("Find a file", &workspace::FindAFile),
-    ("Refresh", &pane::Refresh),
-    ("Sort by name", &pane::SortByName),
-    ("Sort by size", &pane::SortBySize),
-    ("Sort by modified", &pane::SortByModified),
-    ("Reverse sort", &pane::ReverseSort),
-    ("Show or hide hidden files", &pane::ToggleHidden),
-    ("Bigger text", &theme::BiggerText),
-    ("Smaller text", &theme::SmallerText),
-    ("Default text size", &theme::DefaultTextSize),
-    ("Go to a folder", &pane::GoToPath),
-    ("Copy to the other pane", &workspace::CopyTo),
-    ("Move to the other pane", &workspace::MoveTo),
-    ("Copy", &workspace::CopyFiles),
-    ("Cut", &workspace::CutFiles),
-    ("Paste", &workspace::PasteFiles),
+    ("cmd-open", &pane::Open),
+    ("cmd-open-with", &workspace::OpenWith),
+    ("cmd-quick-preview", &workspace::QuickView),
+    ("cmd-compare-files", &workspace::CompareFiles),
+    ("cmd-go-to-the-parent-folder", &pane::Parent),
+    ("cmd-go-back", &pane::GoBack),
+    ("cmd-go-forward", &pane::GoForward),
+    ("cmd-bookmark-this-folder", &pane::BookmarkThisFolder),
+    ("cmd-go-to-a-bookmark", &workspace::GoToABookmark),
+    ("cmd-go-to-a-drive", &workspace::GoToADrive),
+    ("cmd-find-a-file", &workspace::FindAFile),
+    ("cmd-refresh", &pane::Refresh),
+    ("cmd-sort-by-name", &pane::SortByName),
+    ("cmd-sort-by-size", &pane::SortBySize),
+    ("cmd-sort-by-modified", &pane::SortByModified),
+    ("cmd-reverse-sort", &pane::ReverseSort),
+    ("cmd-show-or-hide-hidden-files", &pane::ToggleHidden),
+    ("cmd-bigger-text", &theme::BiggerText),
+    ("cmd-smaller-text", &theme::SmallerText),
+    ("cmd-default-text-size", &theme::DefaultTextSize),
+    ("cmd-go-to-a-folder", &pane::GoToPath),
+    ("cmd-copy-to-the-other-pane", &workspace::CopyTo),
+    ("cmd-move-to-the-other-pane", &workspace::MoveTo),
+    ("cmd-copy", &workspace::CopyFiles),
+    ("cmd-cut", &workspace::CutFiles),
+    ("cmd-paste", &workspace::PasteFiles),
     #[cfg(target_os = "macos")]
-    ("Move copied items here", &workspace::MoveHere),
-    ("Copy full paths", &workspace::CopyPaths),
-    (pane::REVEAL, &pane::RevealInFileManager),
-    ("Rename", &pane::Rename),
-    ("New folder", &pane::NewFolder),
-    (pane::DELETE, &pane::Delete),
-    ("Delete permanently", &pane::DeletePermanently),
-    ("Undo", &workspace::Undo),
-    ("Mark or unmark", &pane::ToggleMark),
-    ("Mark all", &pane::MarkAll),
-    ("Invert marks", &pane::InvertMarks),
-    ("Clear marks", &pane::ClearMarks),
-    ("Mark and move up", &pane::MarkUp),
-    ("Mark and move down", &pane::MarkDown),
-    ("Mark to the top", &pane::MarkToStart),
-    ("Mark to the bottom", &pane::MarkToEnd),
-    ("Switch to the other pane", &workspace::SwitchPane),
-    ("Show jobs", &jobs::ToggleJobs),
-    ("Settings", &settings_screen::OpenSettings),
-    ("Show keys", &settings_screen::ShowKeys),
-    ("Open the settings file", &settings_screen::OpenSettingsFile),
-    ("Check for updates", &update::CheckForUpdates),
-    ("Quit", &workspace::Quit),
+    ("cmd-move-copied-items-here", &workspace::MoveHere),
+    ("cmd-copy-full-paths", &workspace::CopyPaths),
+    ("cmd-reveal-in-file-manager", &pane::RevealInFileManager),
+    ("cmd-rename", &pane::Rename),
+    ("cmd-new-folder", &pane::NewFolder),
+    ("cmd-delete", &pane::Delete),
+    ("cmd-delete-permanently", &pane::DeletePermanently),
+    ("cmd-undo", &workspace::Undo),
+    ("cmd-mark-or-unmark", &pane::ToggleMark),
+    ("cmd-mark-all", &pane::MarkAll),
+    ("cmd-invert-marks", &pane::InvertMarks),
+    ("cmd-clear-marks", &pane::ClearMarks),
+    ("cmd-mark-and-move-up", &pane::MarkUp),
+    ("cmd-mark-and-move-down", &pane::MarkDown),
+    ("cmd-mark-to-the-top", &pane::MarkToStart),
+    ("cmd-mark-to-the-bottom", &pane::MarkToEnd),
+    ("cmd-switch-to-the-other-pane", &workspace::SwitchPane),
+    ("cmd-show-jobs", &jobs::ToggleJobs),
+    ("cmd-settings", &settings_screen::OpenSettings),
+    ("cmd-show-keys", &settings_screen::ShowKeys),
+    (
+        "cmd-open-the-settings-file",
+        &settings_screen::OpenSettingsFile,
+    ),
+    ("cmd-check-for-updates", &update::CheckForUpdates),
+    ("cmd-quit", &workspace::Quit),
 ];
 
 /// What the palette also offers from a file list while tabs are on.
 pub const TABS: &[Entry] = &[
-    ("New tab", &pane::NewTab),
-    ("Open in a new tab", &pane::OpenInNewTab),
-    ("Close tab", &pane::CloseTab),
-    ("Next tab", &pane::NextTab),
-    ("Previous tab", &pane::PreviousTab),
+    ("cmd-new-tab", &pane::NewTab),
+    ("cmd-open-in-a-new-tab", &pane::OpenInNewTab),
+    ("cmd-close-tab", &pane::CloseTab),
+    ("cmd-next-tab", &pane::NextTab),
+    ("cmd-previous-tab", &pane::PreviousTab),
 ];
 
 /// What the palette also offers from a file list while the vim keys are on.
 pub const VIM: &[Entry] = &[
-    ("Down", &pane::vim::Down),
-    ("Up", &pane::vim::Up),
-    ("Half a page down", &pane::vim::HalfPageDown),
-    ("Half a page up", &pane::vim::HalfPageUp),
-    ("A page down", &pane::vim::PageDown),
-    ("A page up", &pane::vim::PageUp),
-    ("First item", &pane::vim::First),
-    ("Last item", &pane::vim::Last),
-    ("Visual mode", &pane::vim::Visual),
-    ("Mark or unmark, then move up", &pane::vim::ToggleMarkUp),
-    ("Left pane", &workspace::LeftPane),
-    ("Right pane", &workspace::RightPane),
-    ("Find in this folder", &pane::vim::Find),
-    ("Next match", &pane::vim::NextMatch),
-    ("Previous match", &pane::vim::PreviousMatch),
+    ("cmd-down", &pane::vim::Down),
+    ("cmd-up", &pane::vim::Up),
+    ("cmd-half-page-down", &pane::vim::HalfPageDown),
+    ("cmd-half-page-up", &pane::vim::HalfPageUp),
+    ("cmd-page-down", &pane::vim::PageDown),
+    ("cmd-page-up", &pane::vim::PageUp),
+    ("cmd-first-item", &pane::vim::First),
+    ("cmd-last-item", &pane::vim::Last),
+    ("cmd-visual-mode", &pane::vim::Visual),
+    ("cmd-mark-or-unmark-and-move-up", &pane::vim::ToggleMarkUp),
+    ("cmd-left-pane", &workspace::LeftPane),
+    ("cmd-right-pane", &workspace::RightPane),
+    ("cmd-find-in-this-folder", &pane::vim::Find),
+    ("cmd-next-match", &pane::vim::NextMatch),
+    ("cmd-previous-match", &pane::vim::PreviousMatch),
 ];
 
 /// What the palette offers from the jobs drawer.
 pub const JOBS: &[Entry] = &[
-    ("Pause or resume the job", &jobs::PauseJob),
-    ("Cancel or dismiss the job", &jobs::CancelJob),
-    ("Overwrite", &jobs::Overwrite),
-    ("Overwrite if newer", &jobs::OverwriteOlder),
-    ("Keep both", &jobs::KeepBoth),
-    ("Skip", &jobs::Skip),
-    ("Overwrite all", &jobs::OverwriteAll),
-    ("Overwrite all if newer", &jobs::OverwriteOlderAll),
-    ("Keep both for all", &jobs::KeepBothAll),
-    ("Skip all", &jobs::SkipAll),
-    ("Undo", &workspace::Undo),
-    ("Close jobs", &jobs::CloseJobs),
+    ("cmd-pause-or-resume-the-job", &jobs::PauseJob),
+    ("cmd-cancel-or-dismiss-the-job", &jobs::CancelJob),
+    ("cmd-overwrite", &jobs::Overwrite),
+    ("cmd-overwrite-if-newer", &jobs::OverwriteOlder),
+    ("cmd-keep-both", &jobs::KeepBoth),
+    ("cmd-skip", &jobs::Skip),
+    ("cmd-overwrite-all", &jobs::OverwriteAll),
+    ("cmd-overwrite-all-if-newer", &jobs::OverwriteOlderAll),
+    ("cmd-keep-both-for-all", &jobs::KeepBothAll),
+    ("cmd-skip-all", &jobs::SkipAll),
+    ("cmd-undo", &workspace::Undo),
+    ("cmd-close-jobs", &jobs::CloseJobs),
 ];
 
 /// An open palette.
@@ -172,18 +180,19 @@ impl Palette {
     ) -> impl IntoElement + use<> {
         self.shown = ranked(&self.entries, &self.query, recent);
         let list = theme::popup_list(Command::new(&self.state), window, cx);
-        let items = self.shown.iter().enumerate().map(|(i, &(name, action))| {
+        let items = self.shown.iter().enumerate().map(|(i, &(id, action))| {
+            let name = t!(id);
             let shown = window
                 .highest_precedence_binding_for_action_in(action, &self.origin)
                 .map(|b| keys::show_binding(&b));
             let key = shown.clone().unwrap_or_default();
-            CommandItem::new().label(name).child(move |_, cx| {
+            CommandItem::new().label(name.clone()).child(move |_, cx| {
                 h_flex()
                     .id(("command", i))
                     .aria_label(format!("{name} {key}"))
                     .w_full()
                     .justify_between()
-                    .child(name)
+                    .child(name.clone())
                     .children(shown.clone().map(|shown| theme::key_hint(shown, cx)))
                     .test_support()
             })
@@ -194,12 +203,12 @@ impl Palette {
         theme::popup_layer(
             theme::popup(
                 div().id("palette").occlude().w(theme::scaled(560.)),
-                "Commands",
+                t!("palette-title"),
                 cx,
             )
             .child(
                 list.filterable(false)
-                    .placeholder("Run a command")
+                    .placeholder(t!("palette-search"))
                     .items(items)
                     .on_query(move |query, _, cx| {
                         let query = query.to_string();
@@ -232,14 +241,17 @@ impl Palette {
     }
 }
 
-/// The entries matching `query`, best match first; equal matches go in the
-/// order of `recent`, most recent first, then in their own order.
+/// The entries matching `query` by their names in the language shown or in English, best
+/// match first; equal matches go in the order of `recent`, most recent first, then in their
+/// own order.
 fn ranked(entries: &[Entry], query: &str, recent: &[&str]) -> Vec<Entry> {
     let mut ranked: Vec<(i32, usize, Entry)> = entries
         .iter()
         .filter_map(|&entry| {
             let recency = recent.iter().position(|r| *r == entry.0);
-            Some((score(query, entry.0)?, recency.unwrap_or(usize::MAX), entry))
+            let names = [t!(entry.0), i18n::text(Language::English, entry.0, None)];
+            let best = names.iter().filter_map(|name| score(query, name)).max()?;
+            Some((best, recency.unwrap_or(usize::MAX), entry))
         })
         .collect();
     ranked.sort_by_key(|&(score, recency, _)| (Reverse(score), recency));

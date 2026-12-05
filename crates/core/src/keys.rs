@@ -1,6 +1,8 @@
 //! Keys as people write them in the settings file, such as "Ctrl+Shift+N"
 //! or "Mod+D", and as GPUI binds them, such as `ctrl-shift-n`.
 
+use crate::t;
+
 /// The key `written` in GPUI's spelling: modifiers in GPUI's order, then
 /// the key, all lower case. `Mod` is Cmd on a Mac and Ctrl elsewhere. A
 /// letter written alone keeps its case, so "G" is Shift+G; with a modifier,
@@ -14,7 +16,7 @@
 pub fn gpui(written: &str) -> Result<String, String> {
     let trimmed = written.trim();
     if trimmed.is_empty() {
-        return Err("no key given".into());
+        return Err(t!("setting-key-none"));
     }
     // Key names such as "Page Down" hold a space, so a sequence is only
     // what doesn't read as one key.
@@ -51,8 +53,10 @@ fn one_key(key: &str, written: &str) -> Result<String, String> {
             Some(Modifier::Cmd) => cmd = true,
             Some(Modifier::Shift) => shift = true,
             None => {
-                return Err(format!(
-                    "\"{written}\": {written_modifier} isn't a modifier"
+                return Err(t!(
+                    "setting-key-not-modifier",
+                    written = written,
+                    modifier = *written_modifier
                 ));
             }
         }
@@ -61,7 +65,11 @@ fn one_key(key: &str, written: &str) -> Result<String, String> {
     let name = match lower.as_str() {
         "" => {
             let last = modifiers.last().copied().unwrap_or_default();
-            return Err(format!("\"{written}\" has no key after {last}"));
+            return Err(t!(
+                "setting-key-nothing-after",
+                written = written,
+                modifier = last
+            ));
         }
         "del" => "delete",
         "esc" => "escape",
@@ -70,7 +78,7 @@ fn one_key(key: &str, written: &str) -> Result<String, String> {
         "pgup" | "page up" => "pageup",
         "pgdn" | "page down" => "pagedown",
         name if NAMED.contains(&name) || is_function_key(name) || name.chars().count() == 1 => name,
-        _ => return Err(format!("\"{written}\": {key} isn't a key")),
+        _ => return Err(t!("setting-key-unknown", written = written, key = key)),
     };
     let mut gpui = String::new();
     for (on, name) in [

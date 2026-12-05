@@ -82,7 +82,7 @@ pub fn undo(done: &Done, progress: &Progress) -> Report {
                 ) {
                     report.left.push(path);
                 } else {
-                    report.failed.push((path, e.to_string()));
+                    report.failed.push((path, crate::i18n::error_text(&e)));
                 }
             }
         }
@@ -154,7 +154,7 @@ fn uncopy(placed: &[Placed], at: SystemTime, report: &mut Report) {
             NotBinned::CantGo => match undo.iter().find(|p| p.dest == dest) {
                 Some(p) if p.source.symlink_metadata().is_ok() => {
                     if let Err(e) = ops::remove(&dest) {
-                        report.failed.push((dest, e.to_string()));
+                        report.failed.push((dest, crate::i18n::error_text(&e)));
                     }
                 }
                 _ => report.left.push(dest),
@@ -315,7 +315,7 @@ mod bin {
             path.parent()
                 .map_or(Ok(()), fs::create_dir_all)
                 .and_then(|()| transfer::rename_no_replace(&at, &path))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| crate::i18n::error_text(&e))?;
         }
         Ok(())
     }

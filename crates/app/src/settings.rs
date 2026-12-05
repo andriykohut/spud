@@ -15,11 +15,13 @@ use futures::StreamExt as _;
 use gpui_kit::*;
 use spud_core::{
     Sort,
+    i18n::error_text,
     settings::{
         self as core, DEFAULT_SORT, FOLDERS_ON_TOP, KeySet, Problem, REOPEN, Setting, Settings,
         TABS, Value,
     },
     state::{self, Start, State},
+    t,
 };
 
 /// How long the store waits after the file changes, for the rest of an
@@ -101,7 +103,7 @@ impl Store {
     }
 
     /// Reads the file again; a missing file means every setting at its default.
-    fn read(&mut self, cx: &App) {
+    pub(crate) fn read(&mut self, cx: &App) {
         let Some(file) = &self.file else {
             return;
         };
@@ -109,7 +111,7 @@ impl Store {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(e) => {
-                self.broken = Some(format!("{FILE}: {e}"));
+                self.broken = Some(format!("{FILE}: {}", error_text(&e)));
                 return;
             }
         };
@@ -124,10 +126,9 @@ impl Store {
                     {
                         problems.push(Problem {
                             line: unknown.line,
-                            message: format!(
-                                "`{}.{}` isn't a command",
-                                set.table(),
-                                unknown.command
+                            message: t!(
+                                "setting-not-command",
+                                name = format!("{}.{}", set.table(), unknown.command)
                             ),
                         });
                     }
@@ -185,7 +186,9 @@ impl Store {
         let text = fs::read_to_string(file).unwrap_or_default();
         let written = edit(&text)
             .map_err(|problem| format!("{FILE} {problem}"))
-            .and_then(|text| fs::write(file, text).map_err(|e| format!("{FILE}: {e}")));
+            .and_then(|text| {
+                fs::write(file, text).map_err(|e| format!("{FILE}: {}", error_text(&e)))
+            });
         if let Err(why) = written {
             self.broken = Some(why);
         }
@@ -197,9 +200,10 @@ impl Store {
     ///
     /// When the OS has no place for it or it can't be made.
     pub fn file_made(cx: &App) -> io::Result<PathBuf> {
-        let file = cx.global::<Store>().file.clone().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "the OS has no place for settings")
-        })?;
+        let file =
+            cx.global::<Store>().file.clone().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, t!("settings-os-no-place"))
+            })?;
         if !file.exists() {
             fs::write(&file, core::HEADER)?;
         }

@@ -8,6 +8,7 @@ pub mod drives;
 pub mod find;
 pub mod goto;
 pub mod history;
+pub mod i18n;
 pub mod keys;
 pub mod kind;
 mod marks;
@@ -146,8 +147,13 @@ pub fn find_prefix(entries: &[Entry], prefix: &str) -> Option<usize> {
 }
 
 /// Formats a byte count for display in as few characters as it takes, such
-/// as `512 B`, `1.5k` or `5.0M` (1k = 1024 bytes).
+/// as `512 B`, `1.5k` or `5.0M` (1k = 1024 bytes), in the current language.
 pub fn format_size(bytes: u64) -> String {
+    format_size_in(i18n::language(), bytes)
+}
+
+/// [`format_size`] in `language`: `512 Б` and `1,5k` in Ukrainian.
+pub fn format_size_in(language: i18n::Language, bytes: u64) -> String {
     const UNITS: [&str; 5] = ["", "k", "M", "G", "T"];
     let (mut value, mut unit) = (bytes as f64, 0);
     while value >= 1024.0 && unit < UNITS.len() - 1 {
@@ -155,9 +161,12 @@ pub fn format_size(bytes: u64) -> String {
         unit += 1;
     }
     if unit == 0 {
-        format!("{bytes} B")
+        let mut args = i18n::FluentArgs::new();
+        args.set("bytes", bytes);
+        i18n::text(language, "size-bytes", Some(&args))
     } else {
-        format!("{value:.1}{}", UNITS[unit])
+        let separator = i18n::text(language, "decimal-separator", None);
+        format!("{value:.1}{}", UNITS[unit]).replace('.', &separator)
     }
 }
 
@@ -351,6 +360,15 @@ mod tests {
         assert_eq!(format_size(1536), "1.5k");
         assert_eq!(format_size(5 * 1024 * 1024), "5.0M");
         assert_eq!(format_size(3 << 40), "3.0T");
+    }
+
+    #[test]
+    fn sizes_read_the_language_way() {
+        use i18n::Language::{English, Ukrainian};
+        assert_eq!(format_size_in(English, 512), "512 B");
+        assert_eq!(format_size_in(English, 1536), "1.5k");
+        assert_eq!(format_size_in(Ukrainian, 512), "512 Б");
+        assert_eq!(format_size_in(Ukrainian, 1536), "1,5k");
     }
 
     #[test]

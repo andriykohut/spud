@@ -14,7 +14,10 @@ use gpui_kit::{
     },
     *,
 };
-use spud_core::settings::{BUNDLED_FONT, MONO_FONT, Setting, Value};
+use spud_core::{
+    settings::{BUNDLED_FONT, MONO_FONT, Setting, Value},
+    t,
+};
 
 use crate::{palette, settings::Store, theme as ink, workspace::Workspace};
 
@@ -170,37 +173,33 @@ impl Picker {
                             div()
                                 .flex_none()
                                 .text_color(rgb(tones.faint))
-                                .child("default"),
+                                .child(t!("font-default")),
                         )
                     })
                     .test_support()
             })
         });
-        let none = match self.fonts {
-            None => "Looking for fonts…",
-            Some(_) => "No fonts match",
-        };
-        let keys = if cfg!(target_os = "macos") {
-            "⏎ use · Esc cancel"
+        let none = t!(match self.fonts {
+            None => "font-looking",
+            Some(_) => "font-none-match",
+        });
+        let keys = t!("font-keys");
+        let placeholder = t!(if self.setting.key == MONO_FONT.key {
+            "font-search-mono"
         } else {
-            "Enter use · Esc cancel"
-        };
-        let placeholder = if self.setting.key == MONO_FONT.key {
-            "Font for sizes, dates, keys and code"
-        } else {
-            "Font for names, labels and menus"
-        };
+            "font-search-ui"
+        });
         let this = cx.entity().downgrade();
         let (on_query, on_select, on_confirm, on_cancel) =
             (this.clone(), this.clone(), this.clone(), this);
         ink::popup_layer(
             div()
                 .id("font-picker")
-                .aria_label(placeholder)
+                .aria_label(placeholder.clone())
                 .occlude()
                 .w(ink::scaled(420.))
                 .min_w_0()
-                .map(|picker| ink::popup_over(picker, self.setting.label, background, cx))
+                .map(|picker| ink::popup_over(picker, t!(self.setting.label), background, cx))
                 .child(
                     ink::popup_list(Command::new(&self.state), window, cx)
                         .filterable(false)
@@ -209,18 +208,18 @@ impl Picker {
                         .empty(move |_, _, _| {
                             div()
                                 .id("fonts-none")
-                                .aria_label(none)
+                                .aria_label(none.clone())
                                 // In line with the rows' text.
                                 .px(ink::scaled(6.))
                                 .text_color(rgb(tones.faint))
-                                .child(none)
+                                .child(none.clone())
                                 .test_support()
                         })
                         .footer(move |_, _, cx| {
                             div()
                                 .px(ink::scaled(12.))
                                 .pt(ink::scaled(6.))
-                                .child(ink::hints(keys, cx))
+                                .child(ink::hints(&keys, cx))
                         })
                         .on_query(move |query, _, cx| {
                             let query = query.to_string();

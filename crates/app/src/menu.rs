@@ -6,7 +6,7 @@
 //! settings hide it.
 
 use gpui_kit::{component::GlobalState, *};
-use spud_core::sort::Sort;
+use spud_core::{i18n::Language, sort::Sort, t};
 
 use crate::{jobs, keys, pane, settings_screen, theme, update, workspace};
 
@@ -28,6 +28,8 @@ pub struct Shown {
     pub sort: Sort,
     /// Whether hidden files are listed.
     pub hidden: bool,
+    /// The language the menus are in.
+    pub language: Language,
 }
 
 /// Every menu, in menu bar order. Each command is named as the palette names
@@ -41,16 +43,16 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
     let mut all = Vec::new();
     if mac {
         all.push(Menu::new("spud").items([
-            named("About spud", &About),
+            named(t!("menu-about"), &About),
             MenuItem::separator(),
             item(&update::CheckForUpdates),
-            named("Settings…", &settings_screen::OpenSettings),
+            named(t!("menu-settings"), &settings_screen::OpenSettings),
             MenuItem::separator(),
-            named("Hide spud", &Hide),
-            named("Hide Others", &HideOthers),
-            named("Show All", &ShowAll),
+            named(t!("menu-hide"), &Hide),
+            named(t!("menu-hide-others"), &HideOthers),
+            named(t!("menu-show-all"), &ShowAll),
             MenuItem::separator(),
-            named("Quit spud", &workspace::Quit),
+            named(t!("menu-quit"), &workspace::Quit),
         ]));
     }
 
@@ -87,7 +89,7 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
     if !mac {
         file.extend([MenuItem::separator(), item(&workspace::Quit)]);
     }
-    all.push(Menu::new("File").items(file));
+    all.push(Menu::new(t!("menu-file")).items(file));
 
     let mut edit = vec![
         item(&workspace::Undo),
@@ -122,9 +124,9 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
             item(&pane::vim::PreviousMatch),
         ]);
     }
-    all.push(Menu::new("Edit").items(edit));
+    all.push(Menu::new(t!("menu-edit")).items(edit));
 
-    all.push(Menu::new("View").items([
+    all.push(Menu::new(t!("menu-view")).items([
         checked(&pane::SortByName, by(spud_core::sort::SortBy::Name)),
         checked(&pane::SortBySize, by(spud_core::sort::SortBy::Size)),
         checked(&pane::SortByModified, by(spud_core::sort::SortBy::Modified)),
@@ -172,9 +174,9 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
             item(&pane::vim::Last),
         ]);
     }
-    all.push(Menu::new("Go").items(go));
+    all.push(Menu::new(t!("menu-go")).items(go));
 
-    all.push(Menu::new("Jobs").items([
+    all.push(Menu::new(t!("menu-jobs")).items([
         item(&jobs::PauseJob),
         item(&jobs::CancelJob),
         MenuItem::separator(),
@@ -192,13 +194,16 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
     ]));
 
     if mac {
-        all.push(Menu::new("Window").items([named("Minimize", &Minimize), named("Zoom", &Zoom)]));
+        all.push(Menu::new(t!("menu-window")).items([
+            named(t!("menu-minimize"), &Minimize),
+            named(t!("menu-zoom"), &Zoom),
+        ]));
     }
     let mut help = vec![item(&settings_screen::ShowKeys)];
     if !mac {
         help.push(item(&update::CheckForUpdates));
     }
-    all.push(Menu::new("Help").items(help));
+    all.push(Menu::new(t!("menu-help")).items(help));
     all
 }
 
@@ -206,6 +211,7 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
 /// in-window [`MenuBar`](crate::menu_bar::MenuBar) reads them.
 pub fn install(shown: Shown, cx: &mut App) {
     cx.set_menus(menus(shown));
+    spud_platform::set_windows_menu(&t!("menu-window"));
     let owned = menus(shown).into_iter().map(Menu::owned).collect();
     GlobalState::global_mut(cx).set_app_menus(owned);
 }
@@ -223,7 +229,7 @@ fn checked(action: &dyn Action, on: bool) -> MenuItem {
 }
 
 /// A menu item for `action` named `name`.
-fn named(name: &'static str, action: &dyn Action) -> MenuItem {
+fn named(name: String, action: &dyn Action) -> MenuItem {
     // `MenuItem::action` takes the action by value; these are shared statics.
     MenuItem::Action {
         name: name.into(),
@@ -300,6 +306,7 @@ mod tests {
             vim,
             sort,
             hidden,
+            language: Language::English,
         }
     }
 

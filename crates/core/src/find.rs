@@ -522,13 +522,14 @@ fn read_lines(dir: &Path, file: PathBuf) -> Option<Gitignore> {
     lines.build().ok()
 }
 
-/// `n` with its thousands set apart by commas, as `41,207`.
+/// `n` with its thousands set apart as the current language does, as `41,207` in English.
 pub fn grouped(n: u32) -> String {
     let digits = n.to_string();
+    let separator = crate::t!("thousands-separator");
     let mut grouped = String::new();
     for (at, digit) in digits.chars().enumerate() {
         if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            grouped.push(',');
+            grouped.push_str(&separator);
         }
         grouped.push(digit);
     }

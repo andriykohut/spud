@@ -48,15 +48,17 @@ mod os {
         let names = paths
             .iter()
             .map(|p| {
-                p.to_str()
-                    .ok_or(format!("{} isn't valid Unicode", p.display()))
+                p.to_str().ok_or_else(|| {
+                    let path = p.display().to_string();
+                    spud_core::t!("clipboard-not-unicode", path = path)
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let _open = open()?;
         raw::empty().map_err(|e| e.to_string())?;
         raw::set_file_list(&names).map_err(|e| e.to_string())?;
         if cut {
-            let format = drop_effect().ok_or("can't mark the files as cut")?;
+            let format = drop_effect().ok_or_else(|| spud_core::t!("clipboard-cant-cut"))?;
             raw::set_without_clear(format, &MOVE.to_le_bytes()).map_err(|e| e.to_string())?;
         }
         Ok(())

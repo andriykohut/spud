@@ -457,8 +457,8 @@ impl Pane {
         let cursor = pane.table.read(cx).selected_row();
         let count = match cursor.and_then(|c| matched.iter().position(|&row| row == c)) {
             _ if typed.is_empty() => String::new(),
-            Some(k) => format!("{} of {}", k + 1, matched.len()),
-            None => "no match".to_owned(),
+            Some(k) => t!("find-line-at", at = k + 1, count = matched.len()),
+            None => t!("find-line-no-match"),
         };
         let label = match count.as_str() {
             "" => "/".to_owned(),

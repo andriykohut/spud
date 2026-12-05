@@ -17,7 +17,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use spud_core::find::{LiveSearch, Row, Skip, grouped};
+use spud_core::{
+    find::{LiveSearch, Row, Skip, grouped},
+    t,
+};
 
 use crate::{
     pane::{Pane, tab_name},
@@ -144,16 +147,12 @@ impl Finder {
         }
         .line()
         .into();
-        let keys = if cfg!(target_os = "macos") {
-            "⏎ go to · ⌘⏎ show in pane · ⌘I all files"
-        } else {
-            "Enter go to · Ctrl+Enter show in pane · Ctrl+I all files"
-        };
+        let keys = t!("find-keys");
         let this = cx.entity().downgrade();
         let (on_query, on_confirm, on_cancel, on_show, on_all) =
             (this.clone(), this.clone(), this.clone(), this.clone(), this);
         let origin = self.pane.focus_handle(cx);
-        let placeholder = format!("Find in {}", tab_name(&self.root));
+        let placeholder = t!("find-in", folder = tab_name(&self.root));
         ink::popup_layer(
             div()
                 .id("finder")
@@ -177,7 +176,7 @@ impl Finder {
                 .w(ink::scaled(720.))
                 // Narrower than its longest line in a small window; the lines wrap.
                 .min_w_0()
-                .map(|finder| ink::popup(finder, "Find a file", cx))
+                .map(|finder| ink::popup(finder, t!("cmd-find-a-file"), cx))
                 .child(
                     ink::popup_list(Command::new(&self.state), window, cx)
                         .filterable(false)
@@ -195,8 +194,8 @@ impl Finder {
                                 .child(
                                     div()
                                         .id("finder-keys")
-                                        .aria_label(keys)
-                                        .child(ink::hints(keys, cx))
+                                        .aria_label(keys.clone())
+                                        .child(ink::hints(&keys, cx))
                                         .test_support(),
                                 )
                                 .child(div().flex_1())
@@ -263,17 +262,22 @@ impl Count {
     /// nothing is skipped.
     fn line(&self) -> String {
         let mut line = if self.found == 0 && !self.busy {
-            "Nothing here to find".to_string()
+            t!("find-nothing")
         } else if self.typed {
-            format!("{} of {}", grouped(self.matched), grouped(self.found))
+            let (matched, found) = (grouped(self.matched), grouped(self.found));
+            t!("find-matched", matched = matched, found = found)
         } else {
-            format!("{} files", grouped(self.found))
+            t!(
+                "find-files",
+                count = self.found,
+                shown = grouped(self.found)
+            )
         };
         if self.walking {
-            line.push_str(" · looking…");
+            line = format!("{line} · {}", t!("find-looking"));
         }
         if self.all {
-            line.push_str(" · all files");
+            line = format!("{line} · {}", t!("find-all-files"));
         }
         line
     }

@@ -15,12 +15,13 @@ use gpui_kit::{
     },
     *,
 };
+use spud_core::t;
 use spud_platform::open_with::App as Program;
 
 use crate::{palette, pane::Pane, theme as ink, workspace::Workspace};
 
-/// The last row, which picks an app the system doesn't list.
-pub const OTHER: &str = "Other app…";
+/// The message id of the last row, which picks an app the system doesn't list.
+pub const OTHER: &str = "open-with-other";
 
 /// What a row of the picker stands for.
 #[derive(Clone, Debug, PartialEq)]
@@ -100,17 +101,17 @@ impl Picker {
         self.shown = (self.apps.iter().flat_map(|apps| ranked(apps, &self.query)))
             .map(Choice::App)
             .chain(
-                (self.apps.is_some() && palette::score(&self.query, OTHER).is_some())
+                (self.apps.is_some() && palette::score(&self.query, &t!(OTHER)).is_some())
                     .then_some(Choice::Other),
             )
             .collect();
         let items = self.shown.iter().enumerate().map(|(i, choice)| {
             let (name, default) = match choice {
                 Choice::App(app) => (app.name.clone(), app.default),
-                Choice::Other => (OTHER.to_owned(), false),
+                Choice::Other => (t!(OTHER), false),
             };
             let label = if default {
-                format!("{name} default")
+                format!("{name} {}", t!("open-with-default"))
             } else {
                 name.clone()
             };
@@ -126,7 +127,7 @@ impl Picker {
                             div()
                                 .flex_none()
                                 .text_color(rgb(tones.quiet))
-                                .child("default"),
+                                .child(t!("open-with-default")),
                         )
                     })
                     .test_support()
@@ -141,9 +142,9 @@ impl Picker {
                 .file_name()
                 .map_or_else(|| one.to_string_lossy(), |name| name.to_string_lossy())
                 .into_owned(),
-            many => format!("{} items", many.len()),
+            many => t!("pane-items", count = many.len()),
         };
-        let placeholder = format!("Open {what} with");
+        let placeholder = t!("open-with-search", what = what);
         ink::popup_layer(
             div()
                 .id("open-with-picker")
@@ -152,7 +153,7 @@ impl Picker {
                 .w(ink::scaled(460.))
                 // Narrower than its longest line in a small window; the lines wrap.
                 .min_w_0()
-                .map(|picker| ink::popup(picker, "Open with", cx))
+                .map(|picker| ink::popup(picker, t!("open-with-title"), cx))
                 .child(
                     ink::popup_list(Command::new(&self.state), window, cx)
                         .filterable(false)
@@ -162,11 +163,11 @@ impl Picker {
                             command.empty(move |_, _, _| {
                                 div()
                                     .id("open-with-looking")
-                                    .aria_label("Looking for apps")
+                                    .aria_label(t!("open-with-looking"))
                                     // In line with the rows' text.
                                     .px(ink::scaled(6.))
                                     .text_color(rgb(tones.faint))
-                                    .child("Looking for apps…")
+                                    .child(format!("{}…", t!("open-with-looking")))
                                     .test_support()
                             })
                         })

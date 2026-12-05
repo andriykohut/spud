@@ -13,6 +13,9 @@ ignore.workspace = true
 nucleo.workspace = true
 unicode-normalization.workspace = true
 similar.workspace = true
+fluent-bundle.workspace = true
+unic-langid.workspace = true
+sys-locale.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 trash.workspace = true
@@ -33,3 +36,6 @@ objc2-foundation = { workspace = true, features = ["std", "FoundationErrors", "N
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+fluent-syntax.workspace = true

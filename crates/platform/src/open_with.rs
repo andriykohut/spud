@@ -113,7 +113,7 @@ mod os {
             .arg("--")
             .args(paths)
             .output()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| spud_core::i18n::error_text(&e))?;
         if out.status.success() {
             Ok(())
         } else {
@@ -278,7 +278,7 @@ mod os {
                     .ok()
                     .is_some_and(|name| take(name) == id)
             })
-            .ok_or_else(|| "That app no longer opens these files".to_owned())?;
+            .ok_or_else(|| spud_core::t!("open-with-gone"))?;
         let data = data_object(paths).map_err(|e| e.message())?;
         // SAFETY: `data` holds the files; the handler starts the app with them.
         unsafe { handler.Invoke(&data) }.map_err(|e| e.message())

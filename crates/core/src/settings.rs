@@ -21,7 +21,11 @@ use std::{
 use ignore::gitignore::GitignoreBuilder;
 use toml_edit::{DocumentMut, Item};
 
-use crate::{find::Skip, scheme};
+use crate::{
+    find::Skip,
+    i18n::{self, Language},
+    scheme, t,
+};
 
 /// A group of settings, shown as one page of the settings screen and
 /// written as one table of the file.
@@ -45,14 +49,20 @@ impl Page {
     ];
 
     /// The page's name on the screen.
-    pub fn title(self) -> &'static str {
-        match self {
-            Page::General => "General",
-            Page::Files => "Files",
-            Page::Look => "Look",
-            Page::Find => "Find",
-            Page::Keys => "Keys",
-        }
+    pub fn title(self) -> String {
+        self.title_in(i18n::language())
+    }
+
+    /// The page's name in `language`.
+    pub fn title_in(self, language: Language) -> String {
+        let id = match self {
+            Page::General => "page-general",
+            Page::Files => "page-files",
+            Page::Look => "page-look",
+            Page::Find => "page-find",
+            Page::Keys => "page-keys",
+        };
+        i18n::text(language, id, None)
     }
 
     /// The page's table in the file.
@@ -72,7 +82,7 @@ impl Page {
 pub enum Kind {
     /// On or off.
     Switch { default: bool },
-    /// One of `options`, each its value in the file and its label on the screen.
+    /// One of `options`, each its value in the file and the message naming it on the screen.
     Choice {
         options: &'static [(&'static str, &'static str)],
         default: usize,
@@ -89,39 +99,39 @@ pub struct Setting {
     /// Its key within its page's table.
     pub key: &'static str,
     pub page: Page,
+    /// The message naming it on the screen; the message's `words` attribute
+    /// holds more words the screen's search finds it by.
     pub label: &'static str,
     pub kind: Kind,
-    /// More words the screen's search finds it by.
-    pub words: &'static str,
 }
 
 pub const REOPEN: Setting = Setting {
     key: "reopen",
     page: Page::General,
-    label: "Reopen where I left off",
+    label: "setting-reopen",
     kind: Kind::Switch { default: true },
-    words: "restore session last folders window startup launch",
 };
 
 /// Which keys spud answers to: its own, or a set that works like LazyVim.
 pub const KEY_SET: Setting = Setting {
     key: "keys",
     page: Page::General,
-    label: "Keys",
+    label: "setting-keys",
     kind: Kind::Choice {
-        options: &[("default", "Default"), ("vim", "Vim")],
+        options: &[
+            ("default", "setting-keys-default"),
+            ("vim", "setting-keys-vim"),
+        ],
         default: 0,
     },
-    words: "vim lazyvim hjkl keymap bindings preset",
 };
 
 /// Whether spud asks GitHub for its latest release at launch and every day.
 pub const CHECK_UPDATES: Setting = Setting {
     key: "check_updates",
     page: Page::General,
-    label: "Check for updates",
+    label: "setting-check-updates",
     kind: Kind::Switch { default: true },
-    words: "update version release new upgrade github",
 };
 
 /// Whether Windows and Linux draw the menu bar in the window. The Mac's is
@@ -129,52 +139,64 @@ pub const CHECK_UPDATES: Setting = Setting {
 pub const MENU_BAR: Setting = Setting {
     key: "menu_bar",
     page: Page::General,
-    label: "Show the menu bar",
+    label: "setting-menu-bar",
     kind: Kind::Switch { default: true },
-    words: "menu bar menubar file edit view go",
 };
 
+/// The language spud speaks: the OS's, or one picked here.
+pub const LANGUAGE: Setting = Setting {
+    key: "language",
+    page: Page::General,
+    label: "setting-language",
+    kind: Kind::Choice {
+        options: &[
+            ("system", "setting-language-system"),
+            ("en", "language-en"),
+            ("uk", "language-uk"),
+        ],
+        default: 0,
+    },
+};
 pub const SHOW_HIDDEN: Setting = Setting {
     key: "show_hidden",
     page: Page::Files,
-    label: "Show hidden files",
+    label: "setting-show-hidden",
     kind: Kind::Switch { default: false },
-    words: "dotfiles dot hidden",
 };
 
 pub const FOLDERS_ON_TOP: Setting = Setting {
     key: "folders_on_top",
     page: Page::Files,
-    label: "Folders on top",
+    label: "setting-folders-on-top",
     kind: Kind::Switch { default: true },
-    words: "directories first sort order",
 };
 
 pub const DEFAULT_SORT: Setting = Setting {
     key: "default_sort",
     page: Page::Files,
-    label: "Default sort",
+    label: "setting-default-sort",
     kind: Kind::Choice {
         options: &[
-            ("name", "Name A→Z"),
-            ("name-reversed", "Name Z→A"),
-            ("size", "Size largest first"),
-            ("size-reversed", "Size smallest first"),
-            ("modified", "Modified newest first"),
-            ("modified-reversed", "Modified oldest first"),
+            ("name", "setting-default-sort-name"),
+            ("name-reversed", "setting-default-sort-name-reversed"),
+            ("size", "setting-default-sort-size"),
+            ("size-reversed", "setting-default-sort-size-reversed"),
+            ("modified", "setting-default-sort-modified"),
+            (
+                "modified-reversed",
+                "setting-default-sort-modified-reversed",
+            ),
         ],
         default: 0,
     },
-    words: "order column",
 };
 
 /// Whether each pane can hold several folders as tabs.
 pub const TABS: Setting = Setting {
     key: "tabs",
     page: Page::Files,
-    label: "Tabs",
+    label: "setting-tabs",
     kind: Kind::Switch { default: true },
-    words: "tab tabs strip several folders",
 };
 
 /// The font spud comes with, which both font settings start at.
@@ -184,74 +206,67 @@ pub const BUNDLED_FONT: &str = "JetBrains Mono NL";
 pub const FONT: Setting = Setting {
     key: "font",
     page: Page::Look,
-    label: "Font",
+    label: "setting-font",
     kind: Kind::Font {
         default: BUNDLED_FONT,
     },
-    words: "typeface family text names labels menus",
 };
 
 /// What sizes, dates, the status line, key hints and code are drawn in.
 pub const MONO_FONT: Setting = Setting {
     key: "mono_font",
     page: Page::Look,
-    label: "Monospaced font",
+    label: "setting-mono-font",
     kind: Kind::Font {
         default: BUNDLED_FONT,
     },
-    words: "typeface family fixed width code figures sizes dates",
 };
 
 /// The size of spud's text in pixels; everything spud draws scales with it.
 pub const TEXT_SIZE: Setting = Setting {
     key: "text_size",
     page: Page::Look,
-    label: "Text size",
+    label: "setting-text-size",
     kind: Kind::Number {
         min: 10,
         max: 20,
         default: 12,
     },
-    words: "font zoom scale bigger smaller larger",
 };
 
 /// The colours spud is drawn in.
 pub const SCHEME: Setting = Setting {
     key: "scheme",
     page: Page::Look,
-    label: "Colour scheme",
+    label: "setting-scheme",
     kind: Kind::Choice {
         options: &scheme::OPTIONS,
         default: 0,
     },
-    words: "color theme palette dark light mode",
 };
 
 /// Whether the file list draws an icon for each item's kind before its name.
 pub const ICONS: Setting = Setting {
     key: "icons",
     page: Page::Look,
-    label: "Icons",
+    label: "setting-icons",
     kind: Kind::Switch { default: true },
-    words: "icon glyph kind type folder file",
 };
 
 /// Whether the file list draws each name in the colour of its kind.
 pub const COLOUR_BY_KIND: Setting = Setting {
     key: "colour_by_kind",
     page: Page::Look,
-    label: "Colour names by kind",
+    label: "setting-colour-by-kind",
     kind: Kind::Switch { default: false },
-    words: "color colours colors kind type extension ls",
 };
 
 /// Whether the finder leaves out what `.gitignore` files skip.
 pub const USE_GITIGNORE: Setting = Setting {
     key: "use_gitignore",
     page: Page::Find,
-    label: "Skip what .gitignore skips",
+    label: "setting-use-gitignore",
     kind: Kind::Switch { default: true },
-    words: "gitignore ignore exclude skip search find fuzzy",
 };
 
 /// The key in `[find]` for the finder's own lines to leave out.
@@ -261,11 +276,12 @@ pub const SKIP: &str = "skip";
 pub const DEFAULT_SKIP: [&str; 4] = [".git", ".hg", ".svn", "node_modules"];
 
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 15] = [
+pub const ALL: [&Setting; 16] = [
     &REOPEN,
     &KEY_SET,
     &CHECK_UPDATES,
     &MENU_BAR,
+    &LANGUAGE,
     &SHOW_HIDDEN,
     &FOLDERS_ON_TOP,
     &DEFAULT_SORT,
@@ -308,8 +324,8 @@ impl Setting {
     /// number or the font's name.
     pub fn show(&self, value: Value) -> String {
         match (&self.kind, value) {
-            (_, Value::Switch(on)) => if on { "on" } else { "off" }.into(),
-            (Kind::Choice { options, .. }, Value::Choice(ix)) => options[ix].1.into(),
+            (_, Value::Switch(on)) => t!(if on { "setting-on" } else { "setting-off" }),
+            (Kind::Choice { options, .. }, Value::Choice(ix)) => t!(options[ix].1),
             (_, Value::Number(n)) => n.to_string(),
             (_, Value::Font(name)) => name,
             (_, Value::Choice(_)) => String::new(),
@@ -342,24 +358,35 @@ impl Setting {
             Kind::Switch { .. } => item
                 .as_bool()
                 .map(Value::Switch)
-                .ok_or_else(|| format!("`{}` is true or false", self.name())),
+                .ok_or_else(|| t!("setting-is-switch", name = self.name())),
             Kind::Choice { options, .. } => item
                 .as_str()
                 .and_then(|text| options.iter().position(|(value, _)| *value == text))
                 .map(Value::Choice)
                 .ok_or_else(|| {
                     let values: Vec<&str> = options.iter().map(|(value, _)| *value).collect();
-                    format!("`{}` is one of {}", self.name(), values.join(", "))
+                    t!(
+                        "setting-is-choice",
+                        name = self.name(),
+                        values = values.join(", ")
+                    )
                 }),
             Kind::Number { min, max, .. } => item
                 .as_integer()
                 .filter(|n| (min..=max).contains(&n))
                 .map(Value::Number)
-                .ok_or_else(|| format!("`{}` is a whole number from {min} to {max}", self.name())),
+                .ok_or_else(|| {
+                    t!(
+                        "setting-is-number",
+                        name = self.name(),
+                        min = *min,
+                        max = *max
+                    )
+                }),
             Kind::Font { .. } => match item.as_str() {
                 Some(name) if installed(name) => Ok(Value::Font(name.into())),
-                Some(name) => Err(format!("`{}`: \"{name}\" isn't installed", self.name())),
-                None => Err(format!("`{}` is a font's name", self.name())),
+                Some(font) => Err(t!("setting-font-missing", name = self.name(), font = font)),
+                None => Err(t!("setting-is-font", name = self.name())),
             },
         }
     }
@@ -385,7 +412,12 @@ pub struct Problem {
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {}", self.line, self.message)
+        let line = t!(
+            "setting-problem-line",
+            line = self.line,
+            message = self.message.as_str()
+        );
+        f.write_str(&line)
     }
 }
 
@@ -636,7 +668,7 @@ impl Settings {
                 let span = doc.as_table().key(table_name).and_then(|k| k.span());
                 problems.push(Problem {
                     line: line(span),
-                    message: format!("unknown setting `{table_name}`"),
+                    message: t!("setting-unknown", name = table_name),
                 });
                 continue;
             };
@@ -700,9 +732,7 @@ impl Settings {
                     let Some(lines) = lines else {
                         problems.push(Problem {
                             line,
-                            message: format!(
-                                "`find.{SKIP}` is a list of patterns, such as [\"node_modules\", \"*.log\"]"
-                            ),
+                            message: t!("setting-skip-list", name = format!("find.{SKIP}")),
                         });
                         settings.skip.clone_from(&previous.skip);
                         continue;
@@ -715,7 +745,11 @@ impl Settings {
                         } else {
                             problems.push(Problem {
                                 line: line_at(text, value.span().map_or(0, |s| s.start)),
-                                message: format!("`find.{SKIP}`: \"{pattern}\" isn't a pattern"),
+                                message: t!(
+                                    "setting-skip-pattern",
+                                    name = format!("find.{SKIP}"),
+                                    pattern = pattern
+                                ),
                             });
                         }
                     }
@@ -728,7 +762,7 @@ impl Settings {
                 let Some(setting) = found else {
                     problems.push(Problem {
                         line,
-                        message: format!("unknown setting `{table_name}.{key}`"),
+                        message: t!("setting-unknown", name = format!("{table_name}.{key}")),
                     });
                     continue;
                 };
@@ -752,11 +786,8 @@ fn read_keys(
     command: &str,
     item: &Item,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let not_keys = || {
-        format!(
-            "`{table}.{command}` is a key or a list of keys, such as \"F2\" or [\"F2\", \"Ctrl+R\"]"
-        )
-    };
+    let name = format!("{table}.{command}");
+    let not_keys = || t!("setting-is-keys", name = name.as_str());
     let written: Vec<&str> = match (item.as_str(), item.as_array()) {
         (Some(key), _) => vec![key],
         (_, Some(keys)) => keys
@@ -767,7 +798,10 @@ fn read_keys(
     };
     let keys = written
         .iter()
-        .map(|key| crate::keys::gpui(key).map_err(|why| format!("`{table}.{command}`: {why}")))
+        .map(|key| {
+            crate::keys::gpui(key)
+                .map_err(|why| t!("setting-keys-wrong", name = name.as_str(), why = why))
+        })
         .collect::<Result<_, _>>()?;
     Ok((keys, written.into_iter().map(Into::into).collect()))
 }
@@ -775,9 +809,12 @@ fn read_keys(
 /// The folder a bookmark's line in the settings file names: its text, in
 /// which a leading `~` stands for the home folder.
 fn read_bookmark(name: &str, item: &Item) -> Result<PathBuf, String> {
-    let written = item
-        .as_str()
-        .ok_or_else(|| format!("`{BOOKMARKS}.{name}` is a folder, such as \"~/Downloads\""))?;
+    let written = item.as_str().ok_or_else(|| {
+        t!(
+            "setting-bookmark-folder",
+            name = format!("{BOOKMARKS}.{name}")
+        )
+    })?;
     let under_home = written
         .strip_prefix('~')
         .filter(|rest| rest.is_empty() || rest.starts_with(['/', MAIN_SEPARATOR]));
@@ -793,7 +830,10 @@ fn read_bookmark(name: &str, item: &Item) -> Result<PathBuf, String> {
         None => PathBuf::from(written),
     };
     if !path.is_absolute() {
-        return Err(format!("`{BOOKMARKS}.{name}` isn't a full path"));
+        return Err(t!(
+            "setting-bookmark-not-full",
+            name = format!("{BOOKMARKS}.{name}")
+        ));
     }
     Ok(path)
 }
@@ -948,7 +988,7 @@ fn write_item(
             let Some(table) = table.as_table_like_mut() else {
                 return Err(Problem {
                     line: 0,
-                    message: format!("`{table_name}` isn't a table"),
+                    message: t!("setting-not-table", name = table_name),
                 });
             };
             // Replaced in place, the line keeps the comments above it.

@@ -7,7 +7,11 @@
 use std::rc::Rc;
 
 use gpui_kit::{component::kbd::Kbd, *};
-use spud_core::settings::{CommandKeys, KeySet};
+use spud_core::{
+    i18n::{self, Language},
+    settings::{CommandKeys, KeySet},
+    t,
+};
 
 use crate::{
     compare, jobs, palette, pane, settings::Store, settings_screen, theme, update, viewer,
@@ -126,9 +130,10 @@ fn commands(set: KeySet) -> impl Iterator<Item = &'static (&'static str, &'stati
 /// A command as the Keys page lists it.
 #[derive(Clone, Copy)]
 pub struct Listed {
+    /// The message naming it.
     pub label: &'static str,
     pub action: &'static dyn Action,
-    /// Where it's offered, as the page's heading says.
+    /// The message naming where it's offered, as the page's heading says.
     pub place: &'static str,
     /// Whether only the vim set has it, so it's listed only while that's on.
     pub vim_only: bool,
@@ -137,15 +142,15 @@ pub struct Listed {
 /// The keys that go to a tab by its number, which the Keys page lists but
 /// the palette leaves out to stay short.
 const TAB_JUMPS: &[(&str, &dyn Action)] = &[
-    ("Go to tab 1", &pane::GoToTab1),
-    ("Go to tab 2", &pane::GoToTab2),
-    ("Go to tab 3", &pane::GoToTab3),
-    ("Go to tab 4", &pane::GoToTab4),
-    ("Go to tab 5", &pane::GoToTab5),
-    ("Go to tab 6", &pane::GoToTab6),
-    ("Go to tab 7", &pane::GoToTab7),
-    ("Go to tab 8", &pane::GoToTab8),
-    ("Go to the last tab", &pane::GoToLastTab),
+    ("cmd-go-to-tab-1", &pane::GoToTab1),
+    ("cmd-go-to-tab-2", &pane::GoToTab2),
+    ("cmd-go-to-tab-3", &pane::GoToTab3),
+    ("cmd-go-to-tab-4", &pane::GoToTab4),
+    ("cmd-go-to-tab-5", &pane::GoToTab5),
+    ("cmd-go-to-tab-6", &pane::GoToTab6),
+    ("cmd-go-to-tab-7", &pane::GoToTab7),
+    ("cmd-go-to-tab-8", &pane::GoToTab8),
+    ("cmd-go-to-the-last-tab", &pane::GoToLastTab),
 ];
 
 /// Every command, as the Keys page lists them: the palette's file list
@@ -156,7 +161,7 @@ pub fn listed() -> Vec<Listed> {
         move |&(label, action): &(&'static str, &'static dyn Action)| Listed {
             label,
             action,
-            place: "File list",
+            place: "keys-place-file-list",
             vim_only,
         }
     };
@@ -167,9 +172,9 @@ pub fn listed() -> Vec<Listed> {
         .map(in_list(false))
         .collect();
     listed.push(Listed {
-        label: "Command palette",
+        label: "cmd-command-palette",
         action: &workspace::OpenPalette,
-        place: "File list",
+        place: "keys-place-file-list",
         vim_only: false,
     });
     listed.extend(palette::VIM.iter().map(in_list(true)));
@@ -178,7 +183,7 @@ pub fn listed() -> Vec<Listed> {
             listed.push(Listed {
                 label,
                 action,
-                place: "Jobs drawer",
+                place: "keys-place-jobs-drawer",
                 vim_only: false,
             });
         }
@@ -198,9 +203,9 @@ pub fn keys_of(action: &dyn Action, cx: &App) -> Vec<String> {
 /// A key as the Keys page shows it.
 pub struct Key {
     pub shown: String,
-    /// The label of the command that gets the key instead, wherever this
+    /// The name of the command that gets the key instead, wherever this
     /// one's keys work: two commands given one key in the settings file.
-    pub lost_to: Option<&'static str>,
+    pub lost_to: Option<String>,
 }
 
 /// The keys that run `action`, as [`keys_of`] gives them, each with the
@@ -230,13 +235,9 @@ pub fn keys_shown(action: &dyn Action, cx: &App) -> Vec<Key> {
     keys
 }
 
-/// The label of the command `binding`'s keystrokes run instead of its own
+/// The name of the command `binding`'s keystrokes run instead of its own
 /// action, in every place where commands are used that `binding` works.
-fn lost_to(
-    binding: &KeyBinding,
-    keymap: &Keymap,
-    stacks: &[Vec<KeyContext>],
-) -> Option<&'static str> {
+fn lost_to(binding: &KeyBinding, keymap: &Keymap, stacks: &[Vec<KeyContext>]) -> Option<String> {
     let mut lost_to = None;
     for stack in stacks
         .iter()
@@ -420,12 +421,18 @@ pub fn name_of(action: &dyn Action) -> Option<&'static str> {
         .map(|&(n, _)| n)
 }
 
-/// The label the Keys page gives the command `action`.
-pub fn label_of(action: &dyn Action) -> Option<&'static str> {
+/// The name the Keys page gives the command `action`, in the language shown.
+pub fn label_of(action: &dyn Action) -> Option<String> {
     listed()
         .into_iter()
         .find(|l| l.action.partial_eq(action))
-        .map(|l| l.label)
+        .map(|l| t!(l.label))
+}
+
+/// Whether `query` finds the message `id` by its words in the language shown or in English,
+/// as `found` says of the words.
+pub fn found_in_either(id: &str, found: impl Fn(&str) -> bool) -> bool {
+    found(&t!(id)) || found(&i18n::text(Language::English, id, None))
 }
 
 /// The places where commands are used, as GPUI sees them: the file list
@@ -448,7 +455,8 @@ fn works_in(predicate: Option<&KeyBindingContextPredicate>, stack: &[KeyContext]
     predicate.is_none_or(|p| p.depth_of(stack).is_some())
 }
 
-/// Keys that can't be changed: where they work, what they do there, and the keys.
+/// Keys that can't be changed: the messages naming where they work and what they do there,
+/// and the keys.
 pub type FixedKeys = (&'static str, &'static str, Fixed);
 
 /// The keys that add a cursor above and below in a text field, as GPUI Kit
@@ -464,65 +472,73 @@ pub(crate) const ADD_CURSOR: [&str; 2] = if cfg!(target_os = "macos") {
 /// Keys the Keys page lists that can't be changed, by place.
 pub const FIXED: &[FixedKeys] = &[
     (
-        "File list",
-        "Move the cursor",
+        "keys-place-file-list",
+        "keys-move-cursor",
         Fixed::Keys(&["up", "down", "home", "end", "pageup", "pagedown"]),
     ),
-    ("File list", "Find an item", Fixed::Words("type its name")),
     (
-        "File list",
-        "Mark with the mouse",
-        Fixed::Words(if cfg!(target_os = "macos") {
-            "\u{21e7}click, \u{2318}click"
-        } else {
-            "Shift+click, Ctrl+click"
-        }),
+        "keys-place-file-list",
+        "keys-find-item",
+        Fixed::Words("keys-type-name"),
     ),
     (
-        "File list",
-        "Open with the mouse",
-        Fixed::Words("double-click"),
+        "keys-place-file-list",
+        "keys-mark-mouse",
+        Fixed::Words("keys-modifier-click"),
     ),
     (
-        "File list",
-        "A menu of commands",
-        Fixed::Words("right-click"),
+        "keys-place-file-list",
+        "keys-open-mouse",
+        Fixed::Words("keys-double-click"),
     ),
-    ("Bars", "Confirm", Fixed::Actions(&[&pane::ConfirmField])),
-    ("Bars", "Cancel", Fixed::Actions(&[&pane::CancelField])),
     (
-        "Bars",
-        "Clash rule in the copy bar",
+        "keys-place-file-list",
+        "keys-menu-of-commands",
+        Fixed::Words("keys-right-click"),
+    ),
+    (
+        "keys-place-bars",
+        "keys-confirm",
+        Fixed::Actions(&[&pane::ConfirmField]),
+    ),
+    (
+        "keys-place-bars",
+        "keys-cancel",
+        Fixed::Actions(&[&pane::CancelField]),
+    ),
+    (
+        "keys-place-bars",
+        "keys-clash-rule",
         Fixed::Actions(&[&pane::NextClash, &pane::PreviousClash]),
     ),
     (
-        "Bars",
-        "Fill in a folder in the path bar",
+        "keys-place-bars",
+        "keys-fill-in",
         Fixed::Actions(&[&pane::FillIn]),
     ),
     (
-        "Bars",
-        "Pick a suggested folder",
+        "keys-place-bars",
+        "keys-pick-suggested",
         Fixed::Keys(&["up", "down"]),
     ),
     (
-        "Preview",
-        "Close the preview",
+        "keys-place-preview",
+        "keys-close-preview",
         Fixed::Actions(&[&viewer::CloseViewer]),
     ),
     (
-        "Preview",
-        "Previous or next item",
+        "keys-place-preview",
+        "keys-previous-next-item",
         Fixed::Actions(&[&viewer::PreviousItem, &viewer::NextItem]),
     ),
     (
-        "Preview",
-        "Rendered or as source",
+        "keys-place-preview",
+        "keys-rendered-source",
         Fixed::Actions(&[&viewer::ToggleSource]),
     ),
     (
-        "Preview",
-        "Scroll",
+        "keys-place-preview",
+        "keys-scroll",
         Fixed::Actions(&[
             &viewer::LineUp,
             &viewer::LineDown,
@@ -531,34 +547,38 @@ pub const FIXED: &[FixedKeys] = &[
         ]),
     ),
     (
-        "Preview",
-        "Top or bottom",
+        "keys-place-preview",
+        "keys-top-bottom",
         Fixed::Actions(&[&viewer::Top, &viewer::Bottom]),
     ),
     (
-        "Compare",
-        "Close the comparison",
+        "keys-place-compare",
+        "keys-close-comparison",
         Fixed::Actions(&[&compare::CloseCompare]),
     ),
     (
-        "Compare",
-        "Next or previous change",
+        "keys-place-compare",
+        "keys-next-previous-change",
         Fixed::Actions(&[&compare::NextChange, &compare::PreviousChange]),
     ),
-    ("Rename list", "Rename the items", Fixed::Keys(&["enter"])),
     (
-        "Rename list",
-        "Leave without renaming",
+        "keys-place-rename-list",
+        "keys-rename-items",
+        Fixed::Keys(&["enter"]),
+    ),
+    (
+        "keys-place-rename-list",
+        "keys-leave-without-renaming",
         Fixed::Keys(&["escape"]),
     ),
     (
-        "Rename list",
-        "Add a cursor above or below",
+        "keys-place-rename-list",
+        "keys-add-cursor",
         Fixed::Keys(&ADD_CURSOR),
     ),
     (
-        "Rename list",
-        "Find, or find and replace",
+        "keys-place-rename-list",
+        "keys-find-replace",
         Fixed::Keys(if cfg!(target_os = "macos") {
             &["cmd-f", "cmd-shift-f"]
         } else {
@@ -566,23 +586,23 @@ pub const FIXED: &[FixedKeys] = &[
         }),
     ),
     (
-        "Jobs drawer",
-        "Previous or next job",
+        "keys-place-jobs-drawer",
+        "keys-previous-next-job",
         Fixed::Actions(&[&jobs::PreviousJob, &jobs::NextJob]),
     ),
     (
-        "Jobs drawer",
-        "Quit with jobs running, or stay",
+        "keys-place-jobs-drawer",
+        "keys-quit-or-stay",
         Fixed::Actions(&[&jobs::ConfirmQuit, &jobs::StayOpen]),
     ),
     (
-        "Settings",
-        "Into the list",
+        "keys-place-settings",
+        "keys-into-list",
         Fixed::Actions(&[&settings_screen::IntoList]),
     ),
     (
-        "Settings",
-        "Change a setting",
+        "keys-place-settings",
+        "keys-change-setting",
         Fixed::Actions(&[
             &settings_screen::Flip,
             &settings_screen::StepBack,
@@ -590,28 +610,28 @@ pub const FIXED: &[FixedKeys] = &[
         ]),
     ),
     (
-        "Settings",
-        "Wait for a command's new key",
+        "keys-place-settings",
+        "keys-wait-new-key",
         Fixed::Actions(&[&settings_screen::Flip]),
     ),
     (
-        "Settings",
-        "Wait for one more key",
+        "keys-place-settings",
+        "keys-wait-one-more",
         Fixed::Actions(&[&settings_screen::AddKey]),
     ),
     (
-        "Settings",
-        "Back to the default",
+        "keys-place-settings",
+        "keys-back-to-default",
         Fixed::Actions(&[&settings_screen::Reset]),
     ),
     (
-        "Settings",
-        "Previous or next page",
+        "keys-place-settings",
+        "keys-previous-next-page",
         Fixed::Actions(&[&settings_screen::PreviousPage, &settings_screen::NextPage]),
     ),
     (
-        "Settings",
-        "Close the settings",
+        "keys-place-settings",
+        "keys-close-settings",
         Fixed::Actions(&[&settings_screen::CloseSettings]),
     ),
 ];
@@ -622,7 +642,7 @@ pub enum Fixed {
     Actions(&'static [&'static dyn Action]),
     /// These keys, in GPUI's spelling, which the parts spud is built from bind.
     Keys(&'static [&'static str]),
-    /// Words for what isn't a key, such as a click.
+    /// The message in words for what isn't a key, such as a click.
     Words(&'static str),
 }
 
@@ -645,7 +665,7 @@ impl Fixed {
                 .map(|k| show(&k))
                 .collect::<Vec<_>>()
                 .join(", "),
-            Fixed::Words(words) => (*words).into(),
+            Fixed::Words(words) => t!(words),
         }
     }
 }
@@ -1038,7 +1058,7 @@ mod tests {
 
     #[test]
     fn the_keys_page_lists_every_tab_command() {
-        let labels: Vec<&str> = listed().iter().map(|l| l.label).collect();
+        let labels: Vec<String> = listed().iter().map(|l| t!(l.label)).collect();
         for label in [
             "New tab",
             "Close tab",
@@ -1046,7 +1066,7 @@ mod tests {
             "Go to tab 8",
             "Go to the last tab",
         ] {
-            assert!(labels.contains(&label), "{label}");
+            assert!(labels.iter().any(|l| l == label), "{label}");
         }
     }
 

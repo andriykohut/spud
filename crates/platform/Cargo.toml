@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+# The words of the errors it gives.
+spud-core.workspace = true
+
 # `drag` needs a GTK window on Linux, so it is only used where it works with any native window.
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
@@ -17,8 +21,8 @@ arboard.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
-objc2-foundation = { workspace = true, features = ["std", "NSData"] }
-objc2-app-kit = { workspace = true, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSData", "NSString", "NSUserDefaults"] }
+objc2-app-kit = { workspace = true, features = ["std", "NSApplication", "NSImage", "NSMenu", "NSMenuItem", "NSResponder"] }
 objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFURL"] }
 objc2-core-services = { workspace = true, features = ["std", "LaunchServices", "LSInfo", "LSConstants"] }
 

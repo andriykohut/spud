@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use spud_core::{
     settings::CHECK_UPDATES,
+    t,
     update::{self, Version},
 };
 use ureq::{
@@ -103,10 +104,10 @@ fn fetch_github() -> Result<Latest, String> {
 /// Why the request failed, in words for the status line.
 fn reason(error: ureq::Error) -> String {
     match error {
-        ureq::Error::Timeout(_) => "timed out".into(),
-        ureq::Error::StatusCode(code) => format!("GitHub answered {code}"),
+        ureq::Error::Timeout(_) => t!("update-timed-out"),
+        ureq::Error::StatusCode(code) => t!("update-answered", code = code),
         ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::Io(_) => {
-            "couldn't reach GitHub".into()
+            t!("update-unreachable")
         }
         other => other.to_string(),
     }
@@ -169,7 +170,7 @@ impl Updates {
     /// [`Source`], fails without asking anyone.
     pub fn check(&mut self, cx: &mut Context<Self>) -> Task<Result<Latest, String>> {
         let Some(source) = cx.try_global::<Source>() else {
-            return Task::ready(Err("no way to reach GitHub".into()));
+            return Task::ready(Err(t!("update-no-way")));
         };
         let fetch = source.fetch.clone();
         let asked = cx.background_spawn(async move { fetch() });
@@ -220,19 +221,19 @@ pub fn notice(updates: &Entity<Updates>, cx: &App) -> Option<AnyElement> {
     let version = latest.version.to_string();
     let words = h_flex()
         .id("update-notice")
-        .aria_label(format!("spud {version} is out, open the release page"))
+        .aria_label(t!("update-notice", version = version.as_str()))
         .gap(crate::theme::scaled(WORD_GAP))
         .cursor_pointer()
         .text_color(theme.muted_foreground)
         .hover(move |this| this.text_color(foreground))
         .child("spud")
         .child(div().text_color(theme.blue).child(version))
-        .child("is out")
+        .child(t!("update-is-out"))
         .on_click(move |_, _, cx| cx.open_url(&latest.url))
         .test_support();
     let cross = div()
         .id("update-hide")
-        .aria_label("Hide the update notice")
+        .aria_label(t!("update-hide"))
         .cursor_pointer()
         .text_color(rgb(crate::theme::tones(cx).faint))
         .hover(move |this| this.text_color(foreground))
@@ -263,7 +264,13 @@ pub fn notice_width(
     let latest = updates.read(cx).shown()?;
     let gaps =
         crate::theme::scaled_px(WORD_GAP, window) * 2. + crate::theme::scaled_px(CROSS_GAP, window);
-    Some(text("spud") + text(&latest.version.to_string()) + text("is out") + text("\u{d7}") + gaps)
+    Some(
+        text("spud")
+            + text(&latest.version.to_string())
+            + text(&t!("update-is-out"))
+            + text("\u{d7}")
+            + gaps,
+    )
 }
 
 /// The latest release in the body of GitHub's `releases/latest` answer;
@@ -274,7 +281,7 @@ fn latest_from_json(body: &str) -> Result<Latest, String> {
         let release: serde_json::Value = serde_json::from_str(body).ok()?;
         Version::from_tag(release.get("tag_name")?.as_str()?)
     };
-    let version = read().ok_or("couldn't read the latest version")?;
+    let version = read().ok_or_else(|| t!("update-unreadable"))?;
     // Made rather than read from the answer: `open_url` runs whatever it's
     // given on Windows, and a proxy with a root the system trusts can rewrite it.
     let url = format!("https://github.com/andriykohut/spud/releases/tag/v{version}");

@@ -8,6 +8,7 @@
 //! on their own. The rules that decide what shows and what kind each volume
 //! is are plain functions over what the OS reports, testable on every OS.
 
+use crate::t;
 use std::path::{Path, PathBuf};
 
 /// What sort of volume it is, as its tag in the picker says.
@@ -22,13 +23,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The picker's short tag for the kind; empty for an internal disk.
-    pub fn tag(self) -> &'static str {
+    /// The picker's short tag for the kind, in the current language; empty for an internal disk.
+    pub fn tag(self) -> String {
         match self {
-            Kind::Internal => "",
-            Kind::External => "ext",
-            Kind::Network => "net",
-            Kind::Disc => "disc",
+            Kind::Internal => String::new(),
+            Kind::External => t!("drive-tag-external"),
+            Kind::Network => t!("drive-tag-network"),
+            Kind::Disc => t!("drive-tag-disc"),
         }
     }
 }
@@ -288,8 +289,7 @@ pub(crate) fn os_reason(output: &str) -> String {
         })
         .map(|r| r.trim_end_matches('.'))
         .filter(|r| !r.is_empty())
-        .unwrap_or("it failed")
-        .to_string()
+        .map_or_else(|| t!("drive-failed"), str::to_string)
 }
 
 /// Why Windows refused to eject a device: the `PNP_VETO_TYPE` `kind`, and
@@ -297,15 +297,15 @@ pub(crate) fn os_reason(output: &str) -> String {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn veto_reason(kind: i32, name: &str) -> String {
     match kind {
-        3 => format!(
-            "{} is using it",
-            name.rsplit(['\\', '/']).next().unwrap_or(name)
+        3 => t!(
+            "drive-veto-program",
+            name = name.rsplit(['\\', '/']).next().unwrap_or(name)
         ),
-        4 => format!("the {name} service is using it"),
-        5 => "a program has a file open on it".into(),
-        6 => "something is still using it".into(),
-        12 => "it needs administrator rights".into(),
-        _ => format!("Windows refused (veto {kind})"),
+        4 => t!("drive-veto-service", name = name),
+        5 => t!("drive-file-open"),
+        6 => t!("drive-veto-in-use"),
+        12 => t!("drive-veto-admin"),
+        _ => t!("drive-veto-other", kind = kind),
     }
 }
 

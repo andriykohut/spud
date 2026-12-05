@@ -24,6 +24,7 @@ mod icon;
 mod jobs;
 mod key_menu;
 mod keys;
+mod language;
 mod layout;
 mod menu;
 mod menu_bar;
@@ -72,6 +73,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             icon::show_in_dock();
             Store::init(spud_core::settings::dir(), cx);
+            language::follow(cx);
             update::init(cx);
             theme::follow_settings(cx);
             pane::bind_keys(cx);
@@ -171,6 +173,28 @@ fn placed(place: &Place, cx: &App) -> (WindowBounds, Option<DisplayId>) {
         WindowBounds::Windowed(bounds)
     };
     (bounds, display)
+}
+
+/// Runs the ignored test `test`, named by its full path, alone in a process of its own, and
+/// fails if it fails. A test that changes what the whole process shares, such as the language,
+/// runs this way, so the tests running beside it don't see the change.
+#[cfg(test)]
+pub(crate) fn run_alone(test: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            test,
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    print!("{said}");
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{test} failed");
+    assert!(said.contains("1 passed"), "no test {test}");
 }
 
 #[cfg(test)]

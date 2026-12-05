@@ -33,6 +33,7 @@ lipo -create -output "$app/Contents/MacOS/spud" \
   target/aarch64-apple-darwin/release/spud target/x86_64-apple-darwin/release/spud
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 cp crates/app/icons/app-icon.icns "$app/Contents/Resources/spud.icns"
+cp -R packaging/macos/uk.lproj "$app/Contents/Resources/"
 # macOS shows the icon in Assets.car named by CFBundleIconName: from 26 on the Icon Composer icon,
 # where an app with only an .icns gets a grey plate; before 26 the flat pictures actool adds of it.
 mkdir "$work/car"

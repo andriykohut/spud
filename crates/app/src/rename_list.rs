@@ -17,7 +17,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use spud_core::bulk::{self, Batch, Checked};
+use spud_core::{
+    bulk::{self, Batch, Checked},
+    t,
+};
 
 const CONTEXT: &str = "RenameList";
 /// The names' editor, without the fields of its search.
@@ -147,17 +150,21 @@ impl RenameList {
     /// What the status line says, and whether it's a problem.
     fn status(&self, cx: &App) -> (String, bool) {
         if self.leaving {
-            return ("Esc again drops the new names".into(), false);
+            return (t!("rename-esc-again"), false);
         }
         if let Some((line, problem)) = self.checked.problems.first() {
-            return (format!("line {}: {problem}", line + 1), true);
+            let problem = problem.to_string();
+            return (
+                t!("rename-problem", line = line + 1, problem = problem),
+                true,
+            );
         }
         let line = self.editor.read(cx).cursor_position().line as usize;
         if !self.checked.changed.contains(&line) {
             return (String::new(), false);
         }
         let name = self.batch.paths()[line].file_name().unwrap_or_default();
-        (format!("was {}", name.to_string_lossy()), false)
+        (t!("rename-was", name = name.to_string_lossy()), false)
     }
 }
 
@@ -173,14 +180,11 @@ impl Render for RenameList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tones = ink::tones(cx);
         let items = self.batch.paths().len();
-        let title = format!("Rename {items} items in {}", self.folder);
-        let count = format!("{} of {items} change", self.checked.changed.len());
+        let title = t!("rename-title", count = items, folder = self.folder.as_str());
+        let changed = self.checked.changed.len();
+        let count = t!("rename-changes", changed = changed, count = items);
         let (status, problem) = self.status(cx);
-        let keys = if cfg!(target_os = "macos") {
-            "⏎ rename · Esc cancel"
-        } else {
-            "Enter rename · Esc cancel"
-        };
+        let keys = t!("rename-keys");
         let left = |id: &'static str, text: String| {
             div()
                 .id(id)
@@ -209,7 +213,7 @@ impl Render for RenameList {
                             .child(left("rename-title", title).font_weight(FontWeight::MEDIUM)),
                     )
                     .child(div().flex_1())
-                    .child(ink::legend(cx).flex_none().child(ink::hints(keys, cx))),
+                    .child(ink::legend(cx).flex_none().child(ink::hints(&keys, cx))),
             )
             .child(
                 div().flex_1().min_h_0().child(
@@ -217,7 +221,7 @@ impl Render for RenameList {
                         .bordered(false)
                         .bg(cx.theme().background)
                         .h_full()
-                        .aria_label("New names"),
+                        .aria_label(t!("rename-new-names")),
                 ),
             )
             .child(

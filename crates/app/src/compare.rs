@@ -25,6 +25,8 @@ use gpui_kit::{
 use spud_core::{
     compare::{self, Compared},
     format_size,
+    i18n::error_text,
+    t,
 };
 
 actions!(compare, [CloseCompare, NextChange, PreviousChange]);
@@ -101,19 +103,17 @@ impl Compare {
                     state.focus_handle(cx).focus(window, cx);
                     Shown::Diff(state)
                 }
-                Err(e) => Shown::Said(format!("Couldn't compare: {e}")),
+                Err(e) => Shown::Said(t!("compare-failed", error = e.to_string())),
             },
             Ok(Compared::SameText {
                 line_endings: false,
             })
-            | Ok(Compared::Bytes(None)) => Shown::Said("The files are identical".into()),
+            | Ok(Compared::Bytes(None)) => Shown::Said(t!("compare-identical")),
             Ok(Compared::SameText { line_endings: true }) => {
-                Shown::Said("Same text; only the line endings differ".into())
+                Shown::Said(t!("compare-line-endings"))
             }
-            Ok(Compared::Bytes(Some(at))) => {
-                Shown::Said(format!("The files differ, starting at offset {at}"))
-            }
-            Err(e) => Shown::Said(format!("Couldn't compare: {e}")),
+            Ok(Compared::Bytes(Some(at))) => Shown::Said(t!("compare-differ-at", offset = at)),
+            Err(e) => Shown::Said(t!("compare-failed", error = error_text(&e))),
         };
         cx.notify();
     }
@@ -165,13 +165,13 @@ impl Render for Compare {
         let hints = match self.shown {
             Shown::Diff(_) => {
                 let key = |action: &dyn Action| keys::shown(action, cx).unwrap_or_default();
-                format!(
-                    "{} next change \u{b7} {} previous \u{b7} Esc close",
-                    key(&NextChange),
-                    key(&PreviousChange)
+                t!(
+                    "compare-keys",
+                    next = key(&NextChange),
+                    previous = key(&PreviousChange)
                 )
             }
-            _ => "Esc close".into(),
+            _ => t!("settings-close-hint"),
         };
         let body = match &self.shown {
             Shown::Diff(state) => Diff::new(state)
@@ -180,7 +180,7 @@ impl Render for Compare {
                 .hunk_separator(DiffHunkSeparator::LineInfo)
                 .border_0()
                 .into_any_element(),
-            Shown::Comparing => said("Comparing…", cx),
+            Shown::Comparing => said(&t!("compare-comparing"), cx),
             Shown::Said(text) => said(text, cx),
         };
         let theme = cx.theme();

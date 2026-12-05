@@ -15,7 +15,10 @@ use gpui_kit::{
     },
     *,
 };
-use spud_core::settings::{Bookmark, TABS, short_path};
+use spud_core::{
+    settings::{Bookmark, TABS, short_path},
+    t,
+};
 
 use crate::{palette, pane::Pane, settings::Store, theme as ink, workspace::Workspace};
 
@@ -115,7 +118,11 @@ impl Picker {
             let path = short_path(&bookmark.path);
             let missing = self.missing.contains(&bookmark.path);
             let label = if missing {
-                format!("{name} {path} missing")
+                t!(
+                    "bookmark-row-missing",
+                    name = name.as_str(),
+                    path = path.as_str()
+                )
             } else {
                 format!("{name} {path}")
             };
@@ -139,32 +146,28 @@ impl Picker {
                             div()
                                 .flex_none()
                                 .text_color(rgb(tones.faint))
-                                .child("missing"),
+                                .child(t!("bookmark-missing")),
                         )
                     })
                     .test_support()
             })
         });
         let make_one = crate::keys::shown(&crate::pane::BookmarkThisFolder, cx).map_or_else(
-            || "No bookmarks yet".to_string(),
-            |key| format!("No bookmarks yet · {key} bookmarks the folder you're in"),
+            || t!("bookmark-none"),
+            |key| t!("bookmark-none-key", key = key),
         );
-        let hint = if cfg!(target_os = "macos") {
-            ["⏎ go", "⌘⏎ new tab", "⌦ remove"]
-        } else {
-            ["Enter go", "Ctrl+Enter new tab", "Del remove"]
-        };
+        let hint = ["hint-go", "hint-new-tab", "hint-remove"].map(|id| t!(id));
         let hint = if tabs {
             hint.join(" · ")
         } else {
-            [hint[0], hint[2]].join(" · ")
+            [&*hint[0], &*hint[2]].join(" · ")
         };
         let this = cx.entity().downgrade();
         let (on_query, on_confirm, on_cancel, on_new_tab, on_delete) =
             (this.clone(), this.clone(), this.clone(), this.clone(), this);
         let state = self.state.clone();
         let origin = self.pane.focus_handle(cx);
-        let placeholder = format!("Go to a bookmark in the {} pane", self.side);
+        let placeholder = t!("bookmark-search", side = self.side);
         ink::popup_layer(
             div()
                 .id("bookmark-picker")
@@ -190,7 +193,7 @@ impl Picker {
                 .w(ink::scaled(560.))
                 // Narrower than its longest line in a small window; the lines wrap.
                 .min_w_0()
-                .map(|picker| ink::popup(picker, "Bookmarks", cx))
+                .map(|picker| ink::popup(picker, t!("bookmark-title"), cx))
                 .child(
                     ink::popup_list(Command::new(&self.state), window, cx)
                         .filterable(false)

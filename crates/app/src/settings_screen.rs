@@ -22,7 +22,11 @@ use gpui_kit::{
     },
     *,
 };
-use spud_core::settings::{self as core, Kind, Page, Setting};
+use spud_core::{
+    i18n::{self, Language},
+    settings::{self as core, Kind, Page, Setting},
+    t,
+};
 
 use crate::{
     keys::{self, Listed},
@@ -91,7 +95,7 @@ pub struct PickFont(pub &'static Setting);
 impl EventEmitter<PickFont> for SettingsScreen {}
 
 pub struct SettingsScreen {
-    search: Entity<InputState>,
+    pub(crate) search: Entity<InputState>,
     list: FocusHandle,
     /// The page shown while nothing is typed, by its place in [`Page::ALL`].
     page: usize,
@@ -163,25 +167,20 @@ impl Waiting {
             Asked::Nothing if !self.typed.is_empty() => {
                 (shown_key(&self.typed.join(" "), cx), theme.blue)
             }
-            Asked::Nothing if self.adding => {
-                ("press a key to add · Esc cancels".into(), theme.blue)
-            }
-            Asked::Nothing => ("press the new key · Esc cancels".into(), theme.blue),
+            Asked::Nothing if self.adding => (t!("settings-press-key-to-add"), theme.blue),
+            Asked::Nothing => (t!("settings-press-new-key"), theme.blue),
             Asked::Refused(key) => (
-                format!("{key} can't be changed here · press another"),
+                t!("settings-key-fixed-here", key = key.as_str()),
                 theme.warning,
             ),
             Asked::Taken { key, from } => {
-                let more = match from.len() {
-                    0 | 1 => String::new(),
-                    n => format!(" (and {} more)", n - 1),
-                };
                 let first = from.first().and_then(|&f| keys::label_of(f));
                 (
-                    format!(
-                        "{} is {}'s{more}. Enter take it · Esc keep",
-                        shown_key(key, cx),
-                        first.unwrap_or_default()
+                    t!(
+                        "settings-key-taken",
+                        key = shown_key(key, cx),
+                        command = first.unwrap_or_default(),
+                        more = from.len().saturating_sub(1)
                     ),
                     theme.warning,
                 )
@@ -193,7 +192,7 @@ impl Waiting {
 impl SettingsScreen {
     /// The screen on its first page, with the focus in the search.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("settings-search")));
         search.update(cx, |search, cx| search.focus(window, cx));
         // The field also redraws on its own, as its caret blinks; only a change to the text
         // starts the selection over.
@@ -256,12 +255,24 @@ impl SettingsScreen {
             };
         }
         let found = |row: &Row| match row {
-            Row::Setting(s) => {
-                let words = format!("{} {} {}", s.label, s.page.title(), s.words);
+            // By its words in the language shown or in English.
+            Row::Setting(s) => [i18n::language(), Language::English].iter().any(|&l| {
+                let words = format!(
+                    "{} {} {}",
+                    i18n::text(l, s.label, None),
+                    s.page.title_in(l),
+                    i18n::text(l, &format!("{}.words", s.label), None)
+                );
                 found_by(&query, &words, &[])
+            }),
+            Row::Command(c) => {
+                let keys = keys::keys_of(c.action, cx);
+                keys::found_in_either(c.label, |label| found_by(&query, label, &keys))
             }
-            Row::Command(c) => found_by(&query, c.label, &keys::keys_of(c.action, cx)),
-            Row::Fixed((_, label, fixed)) => found_by(&query, label, &[fixed.shown(cx)]),
+            Row::Fixed((_, label, fixed)) => {
+                let keys = [fixed.shown(cx)];
+                keys::found_in_either(label, |label| found_by(&query, label, &keys))
+            }
         };
         Page::ALL
             .iter()
@@ -544,6 +555,12 @@ impl Focusable for SettingsScreen {
 
 impl Render for SettingsScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The language may have changed since the field was made.
+        let hint = t!("settings-search");
+        if **self.search.read(cx).presentation().placeholder() != *hint {
+            self.search
+                .update(cx, |search, cx| search.set_placeholder(hint, window, cx));
+        }
         let tones = ink::tones(cx);
         let theme = cx.theme();
         let store = cx.global::<Store>();
@@ -555,7 +572,7 @@ impl Render for SettingsScreen {
             .file
             .as_ref()
             .map(|f| tildes(f))
-            .unwrap_or_else(|| "no place for a settings file".into());
+            .unwrap_or_else(|| t!("settings-no-file"));
         // On a command, how to change its keys; while it waits, its row says.
         let on_command = matches!(shown.get(self.selected), Some(Row::Command(_)));
         let hint = (in_list && on_command && self.waiting.is_none()).then(|| {
@@ -564,19 +581,17 @@ impl Render for SettingsScreen {
             } else {
                 "delete"
             };
-            format!(
-                "{} replace · {} add · {} default",
-                shown_key("enter", cx),
-                shown_key("shift-enter", cx),
-                shown_key(delete, cx)
+            t!(
+                "settings-keys-hint",
+                replace = shown_key("enter", cx),
+                add = shown_key("shift-enter", cx),
+                reset = shown_key(delete, cx)
             )
         });
         let warning = store
             .broken
             .as_ref()
-            .map(|why| {
-                format!("{why}. Changes made here aren't saved, and fixing the file replaces them")
-            })
+            .map(|why| t!("settings-broken", why = why.as_str()))
             .or_else(|| store.problems.first().cloned());
 
         let sidebar = v_flex()
@@ -589,6 +604,7 @@ impl Render for SettingsScreen {
                 let has_matches = shown.iter().any(|row| row.page() == *page);
                 h_flex()
                     .id(("settings-page", ix))
+                    .aria_label(page.title())
                     .test_support()
                     .relative()
                     .h(ink::scaled(24.))
@@ -633,7 +649,7 @@ impl Render for SettingsScreen {
             .pb(ink::scaled(8.));
         // The list's children, headings included, and the selected row's place among them.
         let (mut children, mut selected_child) = (0, None);
-        let heading = |id: ElementId, text: SharedString, note: Option<&'static str>| {
+        let heading = |id: ElementId, text: SharedString, note: Option<String>| {
             h_flex()
                 .id(id)
                 .test_support()
@@ -646,22 +662,22 @@ impl Render for SettingsScreen {
                 .child(text)
                 .children(note.map(|note| div().text_color(rgb(tones.separator)).child(note)))
         };
-        let mut last_heading: Option<&'static str> = None;
+        let mut last_heading: Option<String> = None;
         for (ix, row) in shown.iter().copied().enumerate() {
             let fixed = matches!(row, Row::Fixed(_));
             let group = match row {
                 _ if searching => row.page().title(),
-                Row::Command(command) => command.place,
-                Row::Fixed((group, ..)) => group,
-                Row::Setting(_) => "",
+                Row::Command(command) => t!(command.place),
+                Row::Fixed((group, ..)) => t!(group),
+                Row::Setting(_) => String::new(),
             };
-            if !group.is_empty() && last_heading != Some(group) {
-                last_heading = Some(group);
+            if !group.is_empty() && last_heading.as_ref() != Some(&group) {
                 rows = rows.child(heading(
                     ("settings-heading", ix).into(),
                     group.to_uppercase().into(),
-                    (fixed && !searching).then_some("can't be changed"),
+                    (fixed && !searching).then(|| t!("settings-fixed")),
                 ));
+                last_heading = Some(group);
                 children += 1;
             }
             let selected = ix == self.selected;
@@ -687,9 +703,10 @@ impl Render for SettingsScreen {
                     let value = store.settings.get(setting);
                     let changed = value != setting.default_value();
                     let shown = setting.show(value);
-                    let aria = format!("{}: {shown}", setting.label);
+                    let label = t!(setting.label);
+                    let aria = format!("{label}: {shown}");
                     (
-                        setting.label,
+                        label,
                         value_text(shown, true).into_any_element(),
                         changed,
                         aria,
@@ -707,27 +724,37 @@ impl Render for SettingsScreen {
                     let (value, aria) = match waiting {
                         Some(waiting) => {
                             let (prompt, color) = waiting.prompt(cx);
-                            let aria = format!("{}: {prompt}", command.label);
+                            let aria = format!("{}: {prompt}", t!(command.label));
                             (div().flex_none().text_color(color).child(prompt), aria)
                         }
                         None => {
                             let keys = keys::keys_shown(command.action, cx);
                             let aria = keys
                                 .iter()
-                                .map(|k| match k.lost_to {
-                                    Some(winner) => format!("{} (now {winner}'s)", k.shown),
+                                .map(|k| match &k.lost_to {
+                                    Some(winner) => {
+                                        format!(
+                                            "{} ({})",
+                                            k.shown,
+                                            t!("settings-key-now", command = winner)
+                                        )
+                                    }
                                     None => k.shown.clone(),
                                 })
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             let aria = format!(
                                 "{}: {}",
-                                command.label,
-                                if aria.is_empty() { "no key" } else { &aria }
+                                t!(command.label),
+                                if aria.is_empty() {
+                                    t!("settings-no-key")
+                                } else {
+                                    aria
+                                }
                             );
                             let mut value = h_flex().flex_none();
                             if keys.is_empty() {
-                                value = value.child(value_text("no key".into(), false));
+                                value = value.child(value_text(t!("settings-no-key"), false));
                             }
                             for (n, key) in keys.into_iter().enumerate() {
                                 let comma = if n > 0 { ", " } else { "" };
@@ -739,7 +766,7 @@ impl Render for SettingsScreen {
                                             div()
                                                 .pl(ink::scaled(6.))
                                                 .text_color(rgb(tones.faint))
-                                                .child(format!("now {winner}'s")),
+                                                .child(t!("settings-key-now", command = winner)),
                                         ),
                                     None => value
                                         .child(value_text(format!("{comma}{}", key.shown), true)),
@@ -748,13 +775,14 @@ impl Render for SettingsScreen {
                             (value, aria)
                         }
                     };
-                    (command.label, value.into_any_element(), given, aria)
+                    (t!(command.label), value.into_any_element(), given, aria)
                 }
                 Row::Fixed((_, label, fixed)) => {
                     let keys = fixed.shown(cx);
+                    let label = t!(label);
                     let aria = format!("{label}: {keys}");
                     (
-                        *label,
+                        label,
                         value_text(keys, true).into_any_element(),
                         false,
                         aria,
@@ -828,16 +856,16 @@ impl Render for SettingsScreen {
                     .px(ink::scaled(22.))
                     .pt(ink::scaled(6.))
                     .text_color(rgb(tones.faint))
-                    .child("No settings match"),
+                    .child(t!("settings-none-match")),
             );
         }
         if !searching && Page::ALL[self.page] == Page::Find {
             // The skip list has no row: the screen doesn't edit lists.
-            let note = "More to skip: skip under [find] in the settings file";
+            let note = t!("settings-skip-note");
             rows = rows.child(
                 div()
                     .id("find-skip-note")
-                    .aria_label(note)
+                    .aria_label(note.clone())
                     .px(ink::scaled(22.))
                     .pt(ink::scaled(6.))
                     .text_color(rgb(tones.faint))
@@ -867,12 +895,16 @@ impl Render for SettingsScreen {
                 ink::on_top_line()
                     .id("settings-title")
                     .test_support()
-                    .child(ink::legend(cx).text_color(theme.blue).child("Settings"))
+                    .child(
+                        ink::legend(cx)
+                            .text_color(theme.blue)
+                            .child(t!("settings-title")),
+                    )
                     .child(div().flex_1())
                     .child(
                         ink::legend(cx)
                             .flex_none()
-                            .child(ink::hints("Esc close", cx)),
+                            .child(ink::hints(&t!("settings-close-hint"), cx)),
                     ),
             )
             .child(
@@ -961,7 +993,7 @@ impl Render for SettingsScreen {
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(OpenSettingsFile.boxed_clone(), cx)
                             })
-                            .child("open in editor"),
+                            .child(t!("settings-open-file")),
                     )
                     .child(div().flex_1())
                     .children(hint.map(|hint| {

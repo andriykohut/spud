@@ -17,6 +17,7 @@ use objc2_foundation::{
 };
 
 use super::{Details, Space, Volume, mac_kind, whole_disk};
+use crate::t;
 
 pub fn list() -> Vec<Volume> {
     autoreleasepool(|_| {
@@ -90,13 +91,13 @@ pub fn space(path: &Path) -> Option<Space> {
 /// ejects it. Disk images detach, and shares unmount.
 pub fn eject(volume: &Volume) -> Result<(), String> {
     autoreleasepool(|_| {
-        let url = NSURL::from_file_path(&volume.root).ok_or("macOS can't read its path")?;
+        let url = NSURL::from_file_path(&volume.root).ok_or_else(|| t!("drive-no-path"))?;
         NSWorkspace::sharedWorkspace()
             .unmountAndEjectDeviceAtURL_error(&url)
             .map_err(|e| {
                 // `fBsyErr`, which comes with no reason in words.
                 if e.code() == -47 && e.domain().to_string() == "NSOSStatusErrorDomain" {
-                    return "a program has a file open on it".to_string();
+                    return t!("drive-file-open");
                 }
                 e.localizedFailureReason()
                     .unwrap_or_else(|| e.localizedDescription())

@@ -1,0 +1,7 @@
+/* Ukrainian for the Info.plist's words. */
+NSHumanReadableCopyright = "© Andrii Kohut. Вільне програмне забезпечення за GNU GPL v3 або новішою.";
+NSDesktopFolderUsageDescription = "spud показує файли цієї папки, коли ви її відкриваєте.";
+NSDocumentsFolderUsageDescription = "spud показує файли цієї папки, коли ви її відкриваєте.";
+NSDownloadsFolderUsageDescription = "spud показує файли цієї папки, коли ви її відкриваєте.";
+NSNetworkVolumesUsageDescription = "spud показує файли мережевого тому, коли ви його відкриваєте.";
+NSRemovableVolumesUsageDescription = "spud показує файли диска, коли ви його відкриваєте.";

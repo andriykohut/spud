@@ -23,7 +23,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use spud_core::{format_size, format_time};
+use spud_core::{format_size, format_time, i18n::error_text, t};
 
 actions!(
     viewer,
@@ -103,6 +103,7 @@ enum Shown {
 
 /// What's known about an item the viewer doesn't show the contents of.
 struct Card {
+    /// Each row's message id and its value.
     rows: Vec<(&'static str, String)>,
     /// Why there's no preview, or a folder's contents once counted.
     note: Option<String>,
@@ -234,11 +235,8 @@ impl Viewer {
             };
             let _ = this.update(cx, |this, cx| {
                 if let Shown::Card(card) = &mut this.shown {
-                    let items = match items {
-                        1 => "1 item".into(),
-                        n => format!("{n} items"),
-                    };
-                    card.note = Some(format!("{items}, {}", format_size(bytes)));
+                    let size = format_size(bytes);
+                    card.note = Some(t!("viewer-contents", count = items, size = size));
                     cx.notify();
                 }
             });
@@ -332,27 +330,17 @@ impl Viewer {
             Shown::Loading => None,
             Shown::Text {
                 lines, cut_short, ..
-            } => {
-                let lines = if *lines == 1 {
-                    "1 line".to_string()
-                } else {
-                    format!("{lines} lines")
-                };
-                Some(if *cut_short {
-                    format!("first {lines}")
-                } else {
-                    lines
-                })
-            }
-            Shown::Markdown { rendered, .. } => Some(
-                if *rendered {
-                    "rendered · Tab source"
-                } else {
-                    "source · Tab rendered"
-                }
-                .into(),
-            ),
-            Shown::Picture => Some("picture".into()),
+            } => Some(if *cut_short {
+                t!("viewer-first-lines", count = *lines)
+            } else {
+                t!("viewer-lines", count = *lines)
+            }),
+            Shown::Markdown { rendered, .. } => Some(if *rendered {
+                t!("viewer-rendered")
+            } else {
+                t!("viewer-source")
+            }),
+            Shown::Picture => Some(t!("viewer-picture")),
             Shown::Card(_) => None,
         };
         [Some(name), size, what]
@@ -380,7 +368,7 @@ impl Render for Viewer {
                 .bordered(false)
                 .bg(theme.background)
                 .h_full()
-                .aria_label(format!("Text of {name}"))
+                .aria_label(t!("viewer-text-of", name = name.as_str()))
                 .into_any_element(),
             Shown::Markdown { view, .. } => div()
                 .id("viewer-markdown")
@@ -419,18 +407,18 @@ impl Render for Viewer {
                 .children(card.rows.iter().enumerate().map(|(ix, (key, value))| {
                     h_flex()
                         .id(("card", ix))
-                        .aria_label(format!("{key}: {value}"))
+                        .aria_label(format!("{}: {value}", t!(key)))
                         .test_support()
                         .gap_4()
                         .child(
                             div()
                                 .w(ink::scaled(96.))
                                 .text_color(theme.muted_foreground)
-                                .child(*key),
+                                .child(t!(key)),
                         )
                         .child(
                             div()
-                                .when(*key != "Name", |value| {
+                                .when(*key != "viewer-name", |value| {
                                     value.font_family(theme.mono_font_family.clone())
                                 })
                                 .child(value.clone()),
@@ -452,11 +440,8 @@ impl Render for Viewer {
         let details = title.strip_prefix(name.as_str()).unwrap_or_default();
         // What Tab does, which a Markdown file's details end in, goes with the other keys.
         let (details, hints) = match details.rsplit_once(" \u{b7} Tab ") {
-            Some((details, to)) => (
-                details,
-                format!("Tab {to} \u{b7} ←→ items \u{b7} Esc close"),
-            ),
-            None => (details, "←→ items \u{b7} Esc close".to_string()),
+            Some((details, to)) => (details, t!("viewer-keys-tab", to = to)),
+            None => (details, t!("viewer-keys")),
         };
         let details = details.to_string();
         v_flex()
@@ -530,10 +515,10 @@ impl Render for Viewer {
 fn read(path: &Path) -> Loaded {
     let meta = match path.metadata() {
         Ok(meta) => meta,
-        Err(e) => return Loaded::Card(card(path, None, Some(e.to_string())), false),
+        Err(e) => return Loaded::Card(card(path, None, Some(error_text(&e))), false),
     };
     if meta.is_dir() {
-        return Loaded::Card(card(path, Some(&meta), Some("Counting...".into())), true);
+        return Loaded::Card(card(path, Some(&meta), Some(t!("viewer-counting"))), true);
     }
     if extension(path).is_some_and(|ext| PICTURES.contains(&ext.as_str())) {
         return Loaded::Picture;
@@ -542,11 +527,11 @@ fn read(path: &Path) -> Loaded {
     let read = std::fs::File::open(path)
         .and_then(|f| f.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes));
     if let Err(e) = read {
-        return Loaded::Card(card(path, Some(&meta), Some(e.to_string())), false);
+        return Loaded::Card(card(path, Some(&meta), Some(error_text(&e))), false);
     }
     // Text never holds a NUL byte; nearly every binary format does early on.
     if bytes.contains(&0) {
-        let note = "No preview for this kind of file".into();
+        let note = t!("viewer-no-preview");
         return Loaded::Card(card(path, Some(&meta), Some(note)), false);
     }
     let mut cut_short = bytes.len() > MAX_BYTES;
@@ -561,25 +546,25 @@ fn read(path: &Path) -> Loaded {
 
 /// The card for `path`, with `note` under its rows.
 fn card(path: &Path, meta: Option<&std::fs::Metadata>, note: Option<String>) -> Card {
-    let mut rows = vec![("Name", file_name(path))];
+    let mut rows = vec![("viewer-name", file_name(path))];
     if let Some(meta) = meta {
         let link = path.symlink_metadata().is_ok_and(|m| m.is_symlink());
         let kind = match (link, meta.is_dir()) {
-            (true, _) => "Link",
-            (false, true) => "Folder",
-            (false, false) => "File",
+            (true, _) => "viewer-link",
+            (false, true) => "viewer-folder",
+            (false, false) => "viewer-file",
         };
-        rows.push(("Kind", kind.into()));
+        rows.push(("viewer-kind", t!(kind)));
         if meta.is_file() {
-            rows.push(("Size", format_size(meta.len())));
+            rows.push(("viewer-size", format_size(meta.len())));
         }
         if let Ok(time) = meta.modified() {
-            rows.push(("Modified", format_time(time)));
+            rows.push(("viewer-modified", format_time(time)));
         }
         if let Ok(time) = meta.created() {
-            rows.push(("Created", format_time(time)));
+            rows.push(("viewer-created", format_time(time)));
         }
-        rows.push(("Permissions", permissions(meta)));
+        rows.push(("viewer-permissions", permissions(meta)));
     }
     Card { rows, note }
 }
@@ -596,9 +581,9 @@ fn permissions(meta: &std::fs::Metadata) -> String {
 #[cfg(not(unix))]
 fn permissions(meta: &std::fs::Metadata) -> String {
     if meta.permissions().readonly() {
-        "read-only".into()
+        t!("viewer-read-only")
     } else {
-        "read and write".into()
+        t!("viewer-read-write")
     }
 }
 

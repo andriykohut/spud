@@ -5,13 +5,6 @@
 
 use std::path::PathBuf;
 
-/// What this system calls the place deleted items go to.
-pub const BIN: &str = if cfg!(windows) {
-    "Recycle Bin"
-} else {
-    "Trash"
-};
-
 /// Why an item didn't go to the Recycle Bin. It's left where it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotBinned {
@@ -66,6 +59,7 @@ mod os {
     };
 
     use super::NotBinned;
+    use crate::t;
 
     thread_local! {
         // Apartment-threaded, the way the trash crate sets up the threads it runs on.
@@ -184,7 +178,7 @@ mod os {
         }
         performed.map_err(failed)?;
         if aborted.map_err(failed)?.as_bool() {
-            return Err(NotBinned::Failed("Windows skipped it".into()));
+            return Err(NotBinned::Failed(t!("bin-windows-skipped")));
         }
         Ok(())
     }
@@ -220,7 +214,8 @@ mod os {
             if result.is_err() && result != E_ABORT {
                 let message = Error::from(result).message();
                 let reason = if message.is_empty() {
-                    format!("Windows error {:#010x}", result.0 as u32)
+                    let code = format!("{:#010x}", result.0 as u32);
+                    t!("bin-windows-error", code = code)
                 } else {
                     message
                 };
@@ -331,6 +326,7 @@ mod os {
     };
 
     use super::NotBinned;
+    use crate::t;
 
     pub fn to_bin(paths: &[PathBuf]) -> Vec<(PathBuf, NotBinned)> {
         let mounts = mount_points();
@@ -343,7 +339,7 @@ mod os {
             .partition(|p| has_trash(p, &mounts, home));
         let reason = trash::delete_all(&go)
             .err()
-            .map_or_else(|| "it's still there".into(), |e| e.to_string());
+            .map_or_else(|| t!("bin-still-there"), |e| e.to_string());
         let mut left: Vec<(PathBuf, NotBinned)> = cant
             .into_iter()
             .map(|p| (p.clone(), NotBinned::CantGo))
@@ -475,6 +471,7 @@ mod os {
     use objc2_foundation::{NSCocoaErrorDomain, NSFeatureUnsupportedError, NSFileManager, NSURL};
 
     use super::NotBinned;
+    use crate::t;
 
     /// A file's device and inode, which tell an item in the Trash from one
     /// that took its place there after it left.
@@ -496,7 +493,8 @@ mod os {
                 .filter(|p| p.symlink_metadata().is_ok())
                 .filter_map(|path| {
                     let Some(url) = NSURL::from_file_path(path) else {
-                        return Some((path.clone(), NotBinned::Failed("not a full path".into())));
+                        let reason = NotBinned::Failed(t!("bin-not-full-path"));
+                        return Some((path.clone(), reason));
                     };
                     let mut went = None;
                     match manager.trashItemAtURL_resultingItemURL_error(&url, Some(&mut went)) {

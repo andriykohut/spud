@@ -22,17 +22,17 @@ use crate::{
 /// the file finder and the bookmark, drive and font pickers are drawn with.
 const PICKER: &str = "Command";
 
-/// The names the key popup gives the keys that start groups of longer keys,
-/// in GPUI's spelling.
+/// The messages naming, in the key popup, the keys that start groups of longer
+/// keys, which are in GPUI's spelling.
 pub const GROUPS: &[(&str, &str)] = &[
-    ("space f", "+find"),
-    ("space s", "+search"),
-    ("space tab", "+tabs"),
-    ("space w", "+panes"),
-    ("space q", "+quit"),
-    ("g", "+go to"),
-    ("s", "+sort"),
-    ("ctrl-w", "+panes"),
+    ("space f", "keys-group-find"),
+    ("space s", "keys-group-search"),
+    ("space tab", "keys-group-tabs"),
+    ("space w", "keys-group-panes"),
+    ("space q", "keys-group-quit"),
+    ("g", "keys-group-go-to"),
+    ("s", "keys-group-sort"),
+    ("ctrl-w", "keys-group-panes"),
 ];
 
 /// The file list's keys, in GPUI's spelling, and the commands they run.
