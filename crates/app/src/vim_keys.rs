@@ -246,14 +246,7 @@ pub fn set(defaults: &[KeyBinding], cx: &App) -> Vec<KeyBinding> {
                 && d.predicate().is_some_and(|p| p.to_string() == pane::FIELD)
         });
         if !field_binds {
-            guards.extend(KeyBinding::load(
-                &key,
-                Box::new(NoAction),
-                field.clone(),
-                false,
-                None,
-                cx,
-            ));
+            guards.extend(keys::load_guard(&key, field.clone(), cx));
         }
         own.push(binding);
     }
@@ -277,8 +270,7 @@ pub fn set(defaults: &[KeyBinding], cx: &App) -> Vec<KeyBinding> {
         });
         let cancels = binding.action().as_any().is::<vim::CancelKeys>();
         if !cancels {
-            let guard =
-                KeyBinding::load(&key, Box::new(NoAction), any_field.clone(), false, None, cx);
+            let guard = keys::load_guard(&key, any_field.clone(), cx);
             if field_binds {
                 before_defaults.extend(guard);
             } else {

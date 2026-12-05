@@ -239,6 +239,8 @@ impl SettingsScreen {
             core::ALL
                 .into_iter()
                 .filter(move |s| s.page == page)
+                // The Mac's menu bar is the system's; spud can't hide it.
+                .filter(|s| !(cfg!(target_os = "macos") && s.key == core::MENU_BAR.key))
                 .map(Row::Setting)
         };
         let vim = keys::vim(cx);

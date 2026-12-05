@@ -209,7 +209,10 @@ pub fn keys_shown(action: &dyn Action, cx: &App) -> Vec<Key> {
     let keymap = keymap.borrow();
     let stacks = stacks();
     let mut keys: Vec<Key> = Vec::new();
-    for binding in keymap.bindings_for_action(action) {
+    for binding in keymap
+        .bindings_for_action(action)
+        .filter(|b| !is_for_menu(b))
+    {
         let shown = show_binding(binding);
         let lost_to = lost_to(binding, &keymap, &stacks);
         match keys.iter_mut().find(|k| k.shown == shown) {
@@ -331,6 +334,7 @@ pub fn holders(action: &dyn Action, key: &str, cx: &App) -> Vec<Holder> {
             if longer
                 && works_in(binding.predicate().as_deref(), stack)
                 && !action.is::<NoAction>()
+                && !action.is::<Swallow>()
                 && !action.is::<pane::vim::CancelKeys>()
             {
                 found(binding.action());
@@ -361,7 +365,10 @@ pub fn written_keys(action: &dyn Action, cx: &App) -> Vec<(String, String)> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     let mut keys: Vec<(String, String)> = Vec::new();
-    for binding in keymap.bindings_for_action(action) {
+    for binding in keymap
+        .bindings_for_action(action)
+        .filter(|b| !is_for_menu(b))
+    {
         let strokes: Vec<String> = (binding.keystrokes().iter())
             .map(|stroke| stroke.unparse(cx.platform_info().os))
             .collect();
@@ -635,6 +642,55 @@ impl Fixed {
 /// Text fields, whose own keys stay theirs.
 pub(crate) const TEXT_FIELD: &str = "Input";
 
+actions!(keys, [Swallow]);
+
+/// A guard: `key` bound in `context` so that in a text field it ends there,
+/// never reaching the file list or the workspace. [`swallows`] says what it
+/// runs.
+pub(crate) fn guard(key: &'static str, context: &str) -> KeyBinding {
+    let binding = KeyBinding::new(key, NoAction, Some(context));
+    if swallows(binding.keystrokes()) {
+        KeyBinding::new(key, Swallow, Some(context))
+    } else {
+        binding
+    }
+}
+
+/// [`guard`] for a key loaded at run time, from `context`; `None` for a key
+/// that doesn't parse.
+pub(crate) fn load_guard(
+    key: &str,
+    context: Option<Rc<KeyBindingContextPredicate>>,
+    cx: &App,
+) -> Option<KeyBinding> {
+    let binding =
+        KeyBinding::load(key, Box::new(NoAction), context.clone(), false, None, cx).ok()?;
+    if swallows(binding.keystrokes()) {
+        KeyBinding::load(key, Box::new(Swallow), context, false, None, cx).ok()
+    } else {
+        Some(binding)
+    }
+}
+
+/// Whether a guard binds `strokes` to [`Swallow`], which uses the key up,
+/// rather than to [`NoAction`], which leaves it unused: for a single key that
+/// types nothing. Left unused, such a key goes on to the Mac's menu bar, which
+/// would run the file list's command for it from inside the field. A key that
+/// types text stays unused so that the field gets it, and so does a sequence,
+/// whose guard would otherwise hold back the key after its first.
+fn swallows(strokes: &[KeybindingKeystroke]) -> bool {
+    let [stroke] = strokes else {
+        return false;
+    };
+    let stroke = stroke.as_keystroke();
+    let held = &stroke.modifiers;
+    // Option and Shift type characters too.
+    held.platform
+        || held.control
+        || held.function
+        || (stroke.key.chars().count() > 1 && stroke.key != "space")
+}
+
 /// The command named `name` in `set`'s table of the settings file.
 pub fn command(set: KeySet, name: &str) -> Option<&'static dyn Action> {
     commands(set).find(|(n, _)| *n == name).map(|&(_, a)| a)
@@ -720,6 +776,8 @@ pub fn follow(cx: &mut App) {
     apply(cx);
     cx.observe_global::<Store>(apply).detach();
     cx.intercept_keystrokes(drop_stray_key).detach();
+    // Running nothing, it still counts as used, which is the guard's job.
+    cx.on_action(|_: &Swallow, _| {});
 }
 
 /// Drops a key that continues no binding after keys waiting for more, such
@@ -784,11 +842,7 @@ fn apply(cx: &mut App) {
             // Bound for the list or the window, the key would also fire while typing.
             // Bound before the defaults, the guard loses to a field's own binding of
             // the key, such as Ctrl+A, at the same depth.
-            if let Ok(guard) =
-                KeyBinding::load(key, Box::new(NoAction), text_field.clone(), false, None, cx)
-            {
-                guards.push(guard);
-            }
+            guards.extend(load_guard(key, text_field.clone(), cx));
         }
     }
     let kept: Vec<KeyBinding> = defaults
@@ -805,11 +859,52 @@ fn apply(cx: &mut App) {
             !(given_keys || is_command && taken)
         })
         .collect();
+    // The palette shows a command's last key; the Mac's menu bar would show its first.
+    let for_menu: Vec<KeyBinding> = commands(set)
+        .filter_map(|(_, action)| {
+            let shown = (kept.iter().chain(&own))
+                .filter(|b| action.partial_eq(b.action()))
+                .last()?;
+            for_menu(shown, cx)
+        })
+        .collect();
     cx.clear_key_bindings();
+    cx.bind_keys(for_menu);
     cx.bind_keys(guards);
     cx.bind_keys(kept);
     cx.bind_keys(own);
     cx.global_mut::<Keys>().applied = Some(wanted);
+}
+
+/// The key context of the bindings the Mac's menu bar shows. GPUI gives a
+/// menu item the first key bound to its command that works in Zed's editor
+/// (gpui-pre-macos's `set_menus`); spud has no editor, so a key bound here
+/// first shows in the menu and never runs.
+const MENU_ONLY: &str = "Editor";
+
+/// `shown` bound again for the menu bar only, in [`MENU_ONLY`].
+fn for_menu(shown: &KeyBinding, cx: &App) -> Option<KeyBinding> {
+    let strokes: Vec<String> = (shown.keystrokes().iter())
+        .map(|stroke| stroke.unparse(cx.platform_info().os))
+        .collect();
+    let menu_only = KeyBindingContextPredicate::parse(MENU_ONLY).expect("a context");
+    let action = shown.action().boxed_clone();
+    KeyBinding::load(
+        &strokes.join(" "),
+        action,
+        Some(Rc::new(menu_only)),
+        false,
+        None,
+        cx,
+    )
+    .ok()
+}
+
+/// Whether `binding` is one [`for_menu`] made, which no list of keys shows twice.
+fn is_for_menu(binding: &KeyBinding) -> bool {
+    binding
+        .predicate()
+        .is_some_and(|p| p.to_string() == MENU_ONLY)
 }
 
 /// Where keys given to `action` work: where its default keys do, or for a

@@ -24,8 +24,8 @@ mod jobs;
 mod key_menu;
 mod keys;
 mod layout;
-#[cfg(target_os = "macos")]
 mod menu;
+mod menu_bar;
 mod open_with;
 mod opener;
 mod palette;
@@ -80,7 +80,7 @@ fn main() {
             rename_list::bind_keys(cx);
             settings_screen::bind_keys(cx);
             #[cfg(target_os = "macos")]
-            menu::set(cx);
+            menu::bind_keys(cx);
             // After every default key, which the settings file's keys build on.
             keys::follow(cx);
             cx.on_window_closed(|cx, _| {

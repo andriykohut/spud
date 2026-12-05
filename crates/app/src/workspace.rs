@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use spud_core::{
     drives::{Details, Kind, Volume},
-    settings::TABS,
+    settings::{MENU_BAR, SHOW_HIDDEN, TABS},
     state::{Place, Start, State},
     transfer::Transfer,
 };
@@ -28,7 +28,9 @@ use crate::{
     finder::{self, Finder},
     fonts,
     jobs::{self, JobDone, Jobs, ToggleJobs},
-    key_menu, keys, open_with,
+    key_menu, keys, menu,
+    menu_bar::MenuBar,
+    open_with,
     palette::{self, Palette},
     pane::{self, Changed, Moved, Pane},
     rename_list::{self, RenameList},
@@ -184,6 +186,10 @@ pub struct Workspace {
     key_menu: Option<(String, Vec<key_menu::Entry>)>,
     /// Waits out [`key_menu::DELAY`] before the popup shows.
     _key_menu_wait: Task<()>,
+    /// What the installed menus show; `None` has the next render install them.
+    menus: Option<menu::Shown>,
+    /// The menu bar the window draws where the OS has none of its own.
+    menu_bar: Entity<MenuBar>,
     _save: Task<()>,
 }
 
@@ -227,6 +233,12 @@ impl Workspace {
             .detach();
         cx.observe_global_in::<Store>(window, Self::tell_settings_problem)
             .detach();
+        // The menus show the keys the settings file gives.
+        cx.observe_global::<Store>(|this, cx| {
+            this.menus = None;
+            cx.notify();
+        })
+        .detach();
         // A settings file that was already wrong at launch is told of too.
         cx.defer_in(window, Self::tell_settings_problem);
         cx.subscribe(&jobs, Self::on_job_done).detach();
@@ -279,6 +291,13 @@ impl Workspace {
             told: None,
             key_menu: None,
             _key_menu_wait: Task::ready(()),
+            menus: None,
+            menu_bar: {
+                let this = cx.entity().downgrade();
+                cx.new(|_| {
+                    MenuBar::new(move |window, cx| this.upgrade()?.read(cx).menu_target(window, cx))
+                })
+            },
             _save: Task::ready(()),
         }
     }
@@ -1102,6 +1121,25 @@ impl Workspace {
         }
     }
 
+    /// Where a command picked from the menu bar runs: where focus is, unless
+    /// that closes as the menu takes focus. From an overlay it runs in the
+    /// pane the overlay is for, or for the palette where the palette opened;
+    /// from a pane's name field or prompt, in that pane.
+    fn menu_target(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        if let Some(palette) = &self.palette {
+            return Some(palette.origin.clone());
+        }
+        let overlay = (self.finder.as_ref().map(|f| &f.pane))
+            .or(self.picker.as_ref().map(|p| &p.pane))
+            .or(self.drives.as_ref().map(|p| &p.pane))
+            .or(self.open_with.as_ref().map(|p| &p.pane));
+        let pane = overlay.or_else(|| {
+            (self.panes.iter()).find(|p| p.focus_handle(cx).contains_focused(window, cx))
+        });
+        pane.map(|p| p.focus_handle(cx))
+            .or_else(|| window.focused(cx))
+    }
+
     /// The focused pane and the other one.
     fn active_and_other(&self, window: &Window, cx: &App) -> (&Entity<Pane>, &Entity<Pane>) {
         let [left, right] = &self.panes;
@@ -1188,6 +1226,26 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(ix) =
+            (0..2).find(|&ix| self.panes[ix].focus_handle(cx).contains_focused(window, cx))
+        {
+            self.focused = ix;
+        }
+        let shown = menu::Shown {
+            tabs: Store::get(cx).switch(&TABS),
+            vim: keys::vim(cx),
+            sort: self.panes[self.focused].read(cx).sort(cx),
+            hidden: Store::get(cx).switch(&SHOW_HIDDEN),
+        };
+        if self.menus != Some(shown) {
+            self.menus = Some(shown);
+            let bar = self.menu_bar.clone();
+            // The platform's menus can't change while a window draws.
+            cx.defer(move |cx| {
+                menu::install(shown, cx);
+                bar.update(cx, |bar, cx| bar.reload(cx));
+            });
+        }
         let tones = ink::tones(cx);
         let recent = &self.recent;
         let palette = self
@@ -1204,6 +1262,8 @@ impl Render for Workspace {
         // (X11 without a compositor, or a compositor that insists on its own).
         let own_bar = !cfg!(target_os = "linux")
             || matches!(window.window_decorations(), Decorations::Client { .. });
+        let menu_bar =
+            (menu::IN_WINDOW && Store::get(cx).switch(&MENU_BAR)).then(|| self.menu_bar.clone());
         let workspace = cx.weak_entity();
         let theme = cx.theme();
         // The settings screen opens over the others, and gives way to the font picker so that
@@ -1251,10 +1311,16 @@ impl Render for Workspace {
                         .h(px(28.))
                         .bg(theme.title_bar)
                         .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(tones.faint))
-                                .child("SPUD"),
+                            h_flex()
+                                .h_full()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(tones.faint))
+                                        .child("SPUD"),
+                                )
+                                .children(menu_bar.clone()),
                         )
                         // Its close button (drawn on Linux only) would remove the
                         // window outright; this asks first while jobs run, as the
@@ -1267,6 +1333,16 @@ impl Render for Workspace {
                             }
                         }),
                 )
+            })
+            // Without spud's own title bar the menus get a row of their own.
+            .when(!own_bar, |this| {
+                this.children(menu_bar.map(|bar| {
+                    h_flex()
+                        .h(px(26.))
+                        .px(margin)
+                        .bg(theme.title_bar)
+                        .child(bar)
+                }))
             })
             .map(|this| match over_panes {
                 Some(view) => this.child(

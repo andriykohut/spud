@@ -38,6 +38,8 @@ It is early. [Download it](#download) for your system, or [build it from source]
 - **Find a file** (<kbd>Ctrl+P</kbd>): a fuzzy search, as in fzf, over everything under the current folder, with
   the best matches showing while it's still looking.
 - **Commands** (<kbd>Ctrl+Shift+P</kbd>): every command, searchable, with its keys.
+- **Menu bar:** every command again, in File, Edit, View, Go, Jobs and Help menus: the system's menu bar on a Mac,
+  the window's title bar on Windows and Linux, where Settings → General hides it.
 - **Getting around:** type a path with completion (<kbd>Ctrl+L</kbd>), keep bookmarks (<kbd>Ctrl+D</kbd> to add,
   <kbd>Ctrl+B</kbd> to go), or pick a drive (<kbd>Ctrl+Shift+D</kbd>).
 - **Other apps:** copy, cut and paste files to and from Explorer, Finder and Linux file managers, drag

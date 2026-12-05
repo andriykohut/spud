@@ -199,24 +199,24 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CancelField, Some(FIELD)),
         // The text field passes on keys it has no use for, such as Backspace at the start of the
         // text; they would reach the file list and the workspace, so they stop here.
-        KeyBinding::new("tab", NoAction, Some(FIELD)),
-        KeyBinding::new("backspace", NoAction, Some(FIELD)),
-        KeyBinding::new("left", NoAction, Some(FIELD)),
-        KeyBinding::new("right", NoAction, Some(FIELD)),
-        KeyBinding::new("insert", NoAction, Some(FIELD)),
-        KeyBinding::new("*", NoAction, Some(FIELD)),
-        KeyBinding::new("?", NoAction, Some(FIELD)),
-        KeyBinding::new("f2", NoAction, Some(FIELD)),
-        KeyBinding::new(secondary!("shift-n"), NoAction, Some(FIELD)),
-        KeyBinding::new(secondary!("r"), NoAction, Some(FIELD)),
-        KeyBinding::new(secondary!("l"), NoAction, Some(FIELD)),
-        KeyBinding::new("ctrl-h", NoAction, Some(FIELD)),
-        KeyBinding::new(REVEAL_KEY, NoAction, Some(FIELD)),
-        KeyBinding::new("alt-c", NoAction, Some(FIELD)),
-        KeyBinding::new("alt-m", NoAction, Some(FIELD)),
-        KeyBinding::new(secondary!("j"), NoAction, Some(FIELD)),
-        KeyBinding::new(workspace::COPY_PATHS, NoAction, Some(FIELD)),
-        // Bound after Tab's NoAction above so that, matching at the same depth, these win.
+        keys::guard("tab", FIELD),
+        keys::guard("backspace", FIELD),
+        keys::guard("left", FIELD),
+        keys::guard("right", FIELD),
+        keys::guard("insert", FIELD),
+        keys::guard("*", FIELD),
+        keys::guard("?", FIELD),
+        keys::guard("f2", FIELD),
+        keys::guard(secondary!("shift-n"), FIELD),
+        keys::guard(secondary!("r"), FIELD),
+        keys::guard(secondary!("l"), FIELD),
+        keys::guard("ctrl-h", FIELD),
+        keys::guard(REVEAL_KEY, FIELD),
+        keys::guard("alt-c", FIELD),
+        keys::guard("alt-m", FIELD),
+        keys::guard(secondary!("j"), FIELD),
+        keys::guard(workspace::COPY_PATHS, FIELD),
+        // Bound after Tab's guard above so that, matching at the same depth, these win.
         KeyBinding::new("tab", NextClash, Some("TransferBar > NameField")),
         KeyBinding::new("shift-tab", PreviousClash, Some("TransferBar > NameField")),
         KeyBinding::new("tab", FillIn, Some("PathBar > NameField")),
@@ -265,12 +265,12 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("cmd-shift-c", workspace::GoToADrive, Some(LIST)),
             // Finder's Cmd+Shift+., which macOS reports as Cmd+>.
             KeyBinding::new("cmd->", ToggleHidden, Some(LIST)),
-            KeyBinding::new("shift-space", NoAction, Some(FIELD)),
-            KeyBinding::new("cmd-alt-backspace", NoAction, Some(FIELD)),
-            KeyBinding::new("cmd-alt-v", NoAction, Some(FIELD)),
-            KeyBinding::new("cmd-shift-g", NoAction, Some(FIELD)),
-            KeyBinding::new("cmd-shift-c", NoAction, Some(FIELD)),
-            KeyBinding::new("cmd->", NoAction, Some(FIELD)),
+            keys::guard("shift-space", FIELD),
+            keys::guard("cmd-alt-backspace", FIELD),
+            keys::guard("cmd-alt-v", FIELD),
+            keys::guard("cmd-shift-g", FIELD),
+            keys::guard("cmd-shift-c", FIELD),
+            keys::guard("cmd->", FIELD),
         ]);
         // Finder's Cmd+Shift+] and Cmd+Shift+[, which macOS reports as Cmd+} and Cmd+{.
         bind_tab_key("cmd-}", NextTab, cx);
@@ -285,7 +285,7 @@ pub fn bind_keys(cx: &mut App) {
 fn bind_tab_key(key: &'static str, action: impl Action, cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(key, action, Some(LIST)),
-        KeyBinding::new(key, NoAction, Some(FIELD)),
+        keys::guard(key, FIELD),
     ]);
 }
 
@@ -1624,7 +1624,7 @@ impl Pane {
     }
 
     /// The order the pane lists its folder in.
-    fn sort(&self, cx: &App) -> Sort {
+    pub fn sort(&self, cx: &App) -> Sort {
         self.table.read(cx).delegate().sort
     }
 
@@ -4197,8 +4197,19 @@ mod tests {
     };
     use std::{collections::HashMap, fs};
 
+    mod menu;
     mod update;
     mod vim;
+
+    /// The General page's rows: `rows`, then the menu bar's switch where the
+    /// window draws the menu bar (not on the Mac, whose menu bar is the system's).
+    fn general(rows: [&'static str; 3]) -> Vec<&'static str> {
+        let mut rows = rows.to_vec();
+        if !cfg!(target_os = "macos") {
+            rows.push("Show the menu bar: on");
+        }
+        rows
+    }
 
     /// What the UI should call the place deleted items go to here.
     #[cfg(any(windows, target_os = "linux"))]
@@ -7965,11 +7976,11 @@ mod tests {
         assert!(ui.shows("settings"));
         assert_eq!(
             ui.settings_rows(),
-            [
+            general([
                 "Reopen where I left off: on",
                 "Keys: Default",
                 "Check for updates: on"
-            ]
+            ])
         );
         ui.press("escape");
         assert!(!ui.shows("settings"));
@@ -7995,11 +8006,11 @@ mod tests {
         ui.press("secondary-, down space");
         assert_eq!(
             ui.settings_rows(),
-            [
+            general([
                 "Reopen where I left off: off",
                 "Keys: Default",
                 "Check for updates: on"
-            ]
+            ])
         );
         assert!(
             ui.settings_file().contains("[general]\nreopen = false\n"),
@@ -8027,11 +8038,11 @@ mod tests {
         ui.press("secondary-, down space delete");
         assert_eq!(
             ui.settings_rows(),
-            [
+            general([
                 "Reopen where I left off: on",
                 "Keys: Default",
                 "Check for updates: on"
-            ]
+            ])
         );
         assert!(
             !ui.settings_file().contains("reopen"),
@@ -8052,11 +8063,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             ui.settings_rows(),
-            [
+            general([
                 "Reopen where I left off: off",
                 "Keys: Default",
                 "Check for updates: on"
-            ]
+            ])
         );
     }
 
@@ -8070,11 +8081,11 @@ mod tests {
         ui.press("escape");
         assert_eq!(
             ui.settings_rows(),
-            [
+            general([
                 "Reopen where I left off: on",
                 "Keys: Default",
                 "Check for updates: on"
-            ]
+            ])
         );
         assert!(!ui.press("escape").shows("settings"));
     }
@@ -8114,11 +8125,11 @@ mod tests {
         ui.press("secondary-, down up space");
         assert_eq!(
             ui.settings_rows(),
-            [
+            general([
                 "Reopen where I left off: on",
                 "Keys: Default",
                 "Check for updates: on"
-            ]
+            ])
         );
         ui.type_text("default");
         assert_eq!(ui.settings_rows(), ["Default sort: Name A→Z"]);
@@ -8153,11 +8164,11 @@ mod tests {
         ui.press("secondary-, down space");
         assert_eq!(
             ui.settings_rows(),
-            [
+            general([
                 "Reopen where I left off: off",
                 "Keys: Default",
                 "Check for updates: on"
-            ],
+            ]),
             "applies unsaved"
         );
         assert!(ui.label_of("settings-warning").contains("aren't saved"));

@@ -124,6 +124,16 @@ pub const CHECK_UPDATES: Setting = Setting {
     words: "update version release new upgrade github",
 };
 
+/// Whether Windows and Linux draw the menu bar in the window. The Mac's is
+/// the system's, which always shows.
+pub const MENU_BAR: Setting = Setting {
+    key: "menu_bar",
+    page: Page::General,
+    label: "Show the menu bar",
+    kind: Kind::Switch { default: true },
+    words: "menu bar menubar file edit view go",
+};
+
 pub const SHOW_HIDDEN: Setting = Setting {
     key: "show_hidden",
     page: Page::Files,
@@ -251,10 +261,11 @@ pub const SKIP: &str = "skip";
 pub const DEFAULT_SKIP: [&str; 4] = [".git", ".hg", ".svn", "node_modules"];
 
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 14] = [
+pub const ALL: [&Setting; 15] = [
     &REOPEN,
     &KEY_SET,
     &CHECK_UPDATES,
+    &MENU_BAR,
     &SHOW_HIDDEN,
     &FOLDERS_ON_TOP,
     &DEFAULT_SORT,
