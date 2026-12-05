@@ -8,7 +8,10 @@
 //! focus that a command moved alone.
 
 use gpui_kit::{
-    base::actions::{SelectLeft, SelectRight},
+    base::{
+        ElementExt as _,
+        actions::{SelectLeft, SelectRight},
+    },
     component::{
         GlobalState, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -18,6 +21,11 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+
+/// The space between a title and its menu.
+const GAP: Pixels = px(4.);
+/// The least space a menu keeps from the window's edges.
+const MARGIN: Pixels = px(8.);
 
 /// Where commands from a menu opened now would run.
 type Target = dyn Fn(&Window, &App) -> Option<FocusHandle>;
@@ -30,6 +38,8 @@ pub struct MenuBar {
     /// Where commands run: the target as the first menu opened.
     origin: Option<FocusHandle>,
     target: Box<Target>,
+    /// Where the bar ends, as last drawn: a menu has the room from there down.
+    bottom: Pixels,
     _closed: Option<Subscription>,
 }
 
@@ -42,6 +52,7 @@ impl MenuBar {
             open: None,
             origin: None,
             target: Box::new(target),
+            bottom: px(0.),
             _closed: None,
         }
     }
@@ -60,7 +71,11 @@ impl MenuBar {
         }
         let items = self.menus[ix].items.clone();
         let origin = self.origin.clone();
+        // Kept to the window, a menu taller than the room under the bar would move up over its
+        // own title; it scrolls instead.
+        let room = window.viewport_size().height - self.bottom - GAP - MARGIN;
         let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+            menu = menu.max_h(room).scrollable(true);
             if let Some(origin) = origin {
                 menu = menu.action_context(origin);
             }
@@ -120,6 +135,12 @@ impl Render for MenuBar {
             .id("app-menu-bar")
             .role(Role::MenuBar)
             .h_full()
+            .on_prepaint({
+                let bar = cx.entity().downgrade();
+                move |bounds, _, cx| {
+                    bar.update(cx, |bar, _| bar.bottom = bounds.bottom()).ok();
+                }
+            })
             .gap_x_1()
             .on_action(cx.listener(|this, _: &SelectLeft, window, cx| this.step(-1, window, cx)))
             .on_action(cx.listener(|this, _: &SelectRight, window, cx| this.step(1, window, cx)))
@@ -164,8 +185,8 @@ impl Render for MenuBar {
                         this.child(deferred(
                             anchored()
                                 .anchor(Anchor::TopLeft)
-                                .snap_to_window_with_margin(px(8.))
-                                .child(div().occlude().top_1().child(menu)),
+                                .snap_to_window_with_margin(MARGIN)
+                                .child(div().occlude().top(GAP).child(menu)),
                         ))
                     })
             }))

@@ -156,8 +156,6 @@ fn the_menu_bar_setting_hides_it(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn clicking_the_open_title_closes_its_menu_with_keys_back_in_the_pane(cx: &mut TestAppContext) {
     let mut ui = Ui::open(cx, "menu-close");
-    // Tall enough for the whole File menu under its title: in a shorter window it moves up over it.
-    VisualTestContext::from_window(ui.window, ui.cx).simulate_resize(size(px(1000.), px(800.)));
     ui.click_menu("File").click_menu("File");
     assert!(ui.open_menu().is_empty());
     assert_eq!(ui.press("down").targets(), ["a.txt"]);
