@@ -638,9 +638,9 @@ jobs-conflicts = ! { $count ->
 jobs-with-problems = ! { $count } with problems
 jobs-finished-with-problems = ! { $count } finished with problems
 jobs-quit = { $count ->
-    [one] { $count } job is
-   *[other] { $count } jobs are
-} still running. Quit and cancel them?   Enter quit · Esc stay
+    [one] { $count } job is still running. Quit and cancel it?
+   *[other] { $count } jobs are still running. Quit and cancel them?
+}   Enter quit · Esc stay
 jobs-closing = Cancelling jobs before closing...
 # The footer's key hints: what each key does.
 jobs-hint-preview = preview
