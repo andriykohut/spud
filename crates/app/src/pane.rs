@@ -192,6 +192,7 @@ pub fn bind_keys(cx: &mut App) {
         keys::guard("left", FIELD),
         keys::guard("right", FIELD),
         keys::guard("insert", FIELD),
+        keys::guard("space", FIELD),
         keys::guard("*", FIELD),
         keys::guard("?", FIELD),
         keys::guard("f2", FIELD),
@@ -6099,6 +6100,18 @@ mod tests {
         ui.press("down f2").type_text("x").press("enter");
         assert!(ui.exists("x.txt"));
         assert!(!ui.exists("a.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn space_types_a_space_in_the_rename_field(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "ren-space");
+        ui.press("down f2")
+            .type_text("x")
+            .press("space")
+            .type_text("y");
+        assert!(!ui.shows("viewer"));
+        ui.press("enter");
+        assert!(ui.exists("x y.txt"));
     }
 
     #[gpui_kit::test]
