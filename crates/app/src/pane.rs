@@ -10,7 +10,7 @@ use std::{
     io, mem,
     ops::{Range, RangeInclusive},
     path::{Component, MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -38,6 +38,7 @@ use spud_core::{
     kind::{Kind, extension_start},
     list_dir, ops,
     settings::{COLOUR_BY_KIND, FOLDERS_ON_TOP, ICONS, SHOW_HIDDEN, TABS, Value, short_path},
+    sort::{self, Collation},
     state::{Cursor, PaneState, PaneTabs},
     t,
     transfer::{self, Clash, Transfer},
@@ -1382,6 +1383,11 @@ impl Pane {
         )
         .detach();
         cx.observe(&table, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<crate::language::NamesReordered>(|this, cx| {
+            let sort = this.sort(cx);
+            this.set_sort(sort, cx);
+        })
+        .detach();
         cx.observe_global::<Store>(|this, cx| {
             let on_top = Store::get(cx).switch(&FOLDERS_ON_TOP);
             let sort = this.sort(cx);
@@ -1669,6 +1675,12 @@ impl Pane {
         self.table.read(cx).delegate().sort
     }
 
+    /// Whether a listing made in the order `sort`, its names in the order `collation`, is in the
+    /// order the pane lists its folder in now: neither changed while it was on its way.
+    fn in_order(&self, sort: Sort, collation: &Arc<Collation>, cx: &App) -> bool {
+        sort == self.sort(cx) && Arc::ptr_eq(collation, &sort::collation())
+    }
+
     /// Lists the folder in the order `sort` from now on, keeping the cursor
     /// on its item, scrolled into view, and the marks on theirs.
     fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
@@ -1684,7 +1696,7 @@ impl Pane {
             cx.notify();
             return;
         }
-        self.show(Ok(entries), select, None, mark, cx);
+        self.show(Ok(entries), false, select, None, mark, cx);
     }
 
     /// Lists the folder again, keeping the cursor and the marks on the same names.
@@ -1705,6 +1717,7 @@ impl Pane {
         }
         let dir = self.dir.clone();
         let (sort, show_hidden) = (self.sort(cx), self.show_hidden);
+        let collation = sort::collation();
         let listing = cx.background_executor().spawn({
             let dir = dir.clone();
             async move {
@@ -1740,7 +1753,8 @@ impl Pane {
                     return;
                 }
                 let (select, row, mark) = this.held(cx);
-                this.show(result, select, row, mark, cx);
+                let in_order = this.in_order(sort, &collation, cx);
+                this.show(result, in_order, select, row, mark, cx);
             })
             .ok();
         });
@@ -2117,6 +2131,7 @@ impl Pane {
             cx.notify();
         });
         let (sort, show_hidden) = (self.sort(cx), self.show_hidden);
+        let collation = sort::collation();
         let name = folder_name(&dir);
         let listing = cx.background_executor().spawn(async move {
             let result = list_dir(&dir, sort, show_hidden);
@@ -2136,7 +2151,8 @@ impl Pane {
                     return;
                 }
                 this.free = free;
-                this.show(result, select, row, mark, cx);
+                let in_order = this.in_order(sort, &collation, cx);
+                this.show(result, in_order, select, row, mark, cx);
                 if mem::take(&mut this.stale) {
                     this.refresh(cx);
                 }
@@ -2147,10 +2163,12 @@ impl Pane {
 
     /// Shows the listing `result` as the folder's rows, or its error, with the
     /// cursor on `select`, or else on row `same_row` (the last row if there are
-    /// fewer), or else on the first row; marks the entries at `mark`.
+    /// fewer), or else on the first row; marks the entries at `mark`. Puts the
+    /// rows in the pane's order unless `in_order` says they are in it already.
     fn show(
         &mut self,
         result: io::Result<Vec<Entry>>,
+        in_order: bool,
         select: Option<PathBuf>,
         same_row: Option<usize>,
         mark: HashSet<PathBuf>,
@@ -2166,8 +2184,9 @@ impl Pane {
                 Vec::new()
             }
         };
-        // A listing started before the sort changed arrives in the old order.
-        self.sort(cx).apply(&mut entries);
+        if !in_order {
+            self.sort(cx).apply(&mut entries);
+        }
         let last = entries.len().saturating_sub(1);
         let row = select
             .and_then(|p| entries.iter().position(|e| e.path == p))
@@ -4281,7 +4300,7 @@ mod tests {
     use crate::{clipboard::Held, fonts::tests::with_fonts, workspace::Workspace};
     use core::prelude::v1::test;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
-    use spud_core::settings::BUNDLED_FONT;
+    use spud_core::settings::{BUNDLED_FONT, LINE_NUMBERS};
     use spud_core::{
         drives::{Details, Kind, Space, Volume},
         settings::{Settings, short_path},
@@ -4907,6 +4926,18 @@ mod tests {
                     window.render_frame(cx);
                     let text = window.try_find_by_label(&format!("Text of {name}"))?;
                     Some(text.value().unwrap_or_default().to_string())
+                })
+                .unwrap()
+        }
+
+        /// How far from its left edge the viewer's text starts, past its line numbers if any.
+        fn text_start(&mut self) -> Option<Pixels> {
+            let workspace = self.workspace.clone();
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let (viewer, _) = workspace.read(cx).viewer.clone()?;
+                    viewer.read(cx).text_start(cx)
                 })
                 .unwrap()
         }
@@ -7556,6 +7587,23 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_viewer_numbers_lines_as_the_settings_say(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "viewer-line-numbers");
+        fs::write(ui.dir.join("a.txt"), "one\ntwo\n").unwrap();
+        ui.press("down space");
+        let numbered = ui.text_start().expect("a.txt shows as text");
+        ui.cx
+            .update(|cx| Store::set(&LINE_NUMBERS, Value::Switch(false), cx));
+        let plain = ui.text_start().expect("a.txt shows as text");
+        assert!(
+            plain < numbered,
+            "{plain:?} with no numbers, {numbered:?} with"
+        );
+        ui.press("escape").press("space");
+        assert_eq!(ui.text_start(), Some(plain), "opened with the setting off");
+    }
+
+    #[gpui_kit::test]
     fn the_jobs_key_leaves_the_viewer_the_keyboard(cx: &mut TestAppContext) {
         let mut ui = Ui::open(cx, "view-jobs");
         ui.press("down space").press("secondary-j").press("right");
@@ -9359,6 +9407,24 @@ three
         assert_eq!(
             ui.listed(),
             ["a.txt", "b.txt", "c.txt", "d.txt", "dir", "e.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_listing_started_before_the_order_changed_arrives_in_the_new_order(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open(cx, "sort-while-listing");
+        // Showing hidden files relists the folder; the order changes before the listing is back.
+        ui.press_now("ctrl-h");
+        let pane = ui.pane.clone();
+        ui.cx.update(|cx| {
+            pane.update(cx, |pane, cx| pane.set_sort(Sort::default().reversed(), cx));
+        });
+        ui.wait();
+        assert_eq!(
+            ui.listed(),
+            ["dir", "e.txt", "d.txt", "c.txt", "b.txt", "a.txt"]
         );
     }
 

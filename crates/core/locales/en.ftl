@@ -65,6 +65,8 @@ setting-icons = Icons
     .words = icon glyph kind type folder file
 setting-colour-by-kind = Colour names by kind
     .words = color colours colors kind type extension ls
+setting-line-numbers = Line numbers in previews
+    .words = gutter lines numbers quick preview viewer code text
 setting-use-gitignore = Skip what .gitignore skips
     .words = gitignore ignore exclude skip search find fuzzy
 

@@ -2,7 +2,10 @@
 //! switch the process's language, so each runs alone in a process of its own.
 
 use super::*;
-use spud_core::i18n::{Language, text};
+use spud_core::{
+    i18n::{Language, text},
+    settings::LANGUAGE,
+};
 
 impl Ui<'_> {
     /// The settings screen's first page's name, as it's shown.
@@ -116,4 +119,47 @@ fn panes_and_jobs_in_ukrainian(cx: &mut TestAppContext) {
     ui.press("down alt-c enter secondary-j");
     let row = ui.conflict(0).unwrap_or_default();
     assert!(row.contains("папка"), "{row}");
+}
+
+#[test]
+fn names_follow_the_alphabet_of_the_language_picked() {
+    crate::run_alone("pane::tests::language::names_in_ukrainian_order");
+}
+
+#[gpui_kit::test]
+#[ignore = "switches the process's language; runs through names_follow_the_alphabet_of_the_language_picked"]
+fn names_in_ukrainian_order(cx: &mut TestAppContext) {
+    let dir = sample_dir("language-order");
+    for name in ["Ґава.txt", "Гора.txt"] {
+        fs::write(dir.join(name), "").unwrap();
+    }
+    let mut ui = Ui::open_in(cx, dir);
+    // Ґ is a kind of Г in English, its own letter after Г in Ukrainian, where Cyrillic goes first.
+    let english = [
+        "dir",
+        "a.txt",
+        "b.txt",
+        "c.txt",
+        "d.txt",
+        "e.txt",
+        "Ґава.txt",
+        "Гора.txt",
+    ];
+    assert_eq!(ui.listed(), english);
+    // Picked in the app, as the settings screen does; with the clock standing still, the folder
+    // watcher can't list the folder again in the new order.
+    let ukrainian = Value::Choice(2);
+    ui.cx.update(|cx| Store::set(&LANGUAGE, ukrainian, cx));
+    ui.cx.run_until_parked();
+    let ukrainian = [
+        "dir",
+        "Гора.txt",
+        "Ґава.txt",
+        "a.txt",
+        "b.txt",
+        "c.txt",
+        "d.txt",
+        "e.txt",
+    ];
+    assert_eq!(ui.listed(), ukrainian);
 }

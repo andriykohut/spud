@@ -16,6 +16,8 @@ similar.workspace = true
 fluent-bundle.workspace = true
 unic-langid.workspace = true
 sys-locale.workspace = true
+icu_collator.workspace = true
+icu_locale_core.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 trash.workspace = true

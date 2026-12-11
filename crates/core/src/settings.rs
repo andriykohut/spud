@@ -261,6 +261,14 @@ pub const COLOUR_BY_KIND: Setting = Setting {
     kind: Kind::Switch { default: false },
 };
 
+/// Whether quick preview numbers the lines of text and code.
+pub const LINE_NUMBERS: Setting = Setting {
+    key: "line_numbers",
+    page: Page::Look,
+    label: "setting-line-numbers",
+    kind: Kind::Switch { default: true },
+};
+
 /// Whether the finder leaves out what `.gitignore` files skip.
 pub const USE_GITIGNORE: Setting = Setting {
     key: "use_gitignore",
@@ -276,7 +284,7 @@ pub const SKIP: &str = "skip";
 pub const DEFAULT_SKIP: [&str; 4] = [".git", ".hg", ".svn", "node_modules"];
 
 /// Every setting, in the order the screen lists them within a page.
-pub const ALL: [&Setting; 16] = [
+pub const ALL: [&Setting; 17] = [
     &REOPEN,
     &KEY_SET,
     &CHECK_UPDATES,
@@ -292,6 +300,7 @@ pub const ALL: [&Setting; 16] = [
     &SCHEME,
     &ICONS,
     &COLOUR_BY_KIND,
+    &LINE_NUMBERS,
     &USE_GITIGNORE,
 ];
 
