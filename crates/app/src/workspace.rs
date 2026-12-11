@@ -169,7 +169,7 @@ pub struct Workspace {
     /// clipboard holds something else; cut items show dimmed.
     put: Option<Put>,
     /// The open viewer and the pane it was opened from.
-    viewer: Option<(Entity<Viewer>, Entity<Pane>)>,
+    pub(crate) viewer: Option<(Entity<Viewer>, Entity<Pane>)>,
     /// The open compare view and the pane it was opened from.
     compare: Option<(Entity<Compare>, Entity<Pane>)>,
     /// The open rename list and the pane whose items it names.

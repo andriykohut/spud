@@ -37,11 +37,12 @@ impl Language {
             .find(|l| subtag.eq_ignore_ascii_case(l.code()))
             .unwrap_or(Language::English)
     }
+}
 
-    /// The OS's language for spud, or English when the OS names none or one spud doesn't speak.
-    pub fn of_os() -> Language {
-        sys_locale::get_locale().map_or(Language::English, |tag| Language::from_tag(&tag))
-    }
+/// The OS's locale tag, such as `uk-UA`, or on Linux maybe `uk_UA.UTF-8`; `None` when it names
+/// none.
+pub fn os_locale() -> Option<String> {
+    sys_locale::get_locale()
 }
 
 static LANGUAGE: AtomicU8 = AtomicU8::new(Language::English as u8);

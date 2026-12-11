@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use crate::theme as ink;
+use crate::{settings::Store, theme as ink};
 use gpui_kit::{
     component::{
         ActiveTheme as _, h_flex,
@@ -23,7 +23,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use spud_core::{format_size, format_time, i18n::error_text, t};
+use spud_core::{format_size, format_time, i18n::error_text, settings::LINE_NUMBERS, t};
 
 actions!(
     viewer,
@@ -155,6 +155,13 @@ impl Viewer {
             _load: Task::ready(()),
             _counting: None,
         };
+        cx.observe_global_in::<Store>(window, |this, window, cx| {
+            if let Shown::Text { editor, .. } | Shown::Markdown { editor, .. } = &this.shown {
+                let numbered = Store::get(cx).switch(&LINE_NUMBERS);
+                editor.update(cx, |e, cx| e.set_line_number(numbered, window, cx));
+            }
+        })
+        .detach();
         this.load(window, cx);
         this
     }
@@ -194,11 +201,13 @@ impl Viewer {
                 // Syntect knows a language by its extension or by a file name such as Makefile.
                 let language = ext.clone().unwrap_or_else(|| file_name(&path));
                 let lines = text.lines().count();
+                let numbered = Store::get(cx).switch(&LINE_NUMBERS);
                 let editor = cx.new(|cx| {
                     // A viewer's End shows the last line at the bottom, not half a screen of nothing.
                     let mut editor = EditorState::new(window, cx)
                         .language(language)
                         .scroll_beyond_last_line(Some(0));
+                    editor.set_line_number(numbered, window, cx);
                     editor.set_value(text.clone(), window, cx);
                     editor
                 });
@@ -348,6 +357,16 @@ impl Viewer {
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ")
+    }
+
+    /// How far from the editor's left edge its text starts, as last drawn: past the line
+    /// numbers when it shows them. `None` when it shows no text.
+    #[cfg(test)]
+    pub(crate) fn text_start(&self, cx: &App) -> Option<Pixels> {
+        let (Shown::Text { editor, .. } | Shown::Markdown { editor, .. }) = &self.shown else {
+            return None;
+        };
+        editor.read(cx).text_origin_offset()
     }
 }
 

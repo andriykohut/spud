@@ -67,5 +67,8 @@ fluent-bundle = "0.16.0"
 unic-langid = "0.9.6"
 # The OS language, which spud follows unless the settings pick one.
 sys-locale = "0.3.2"
+# Orders names by the alphabet of the language spud follows, numbers in them by their value.
+icu_collator = "2.4.1"
+icu_locale_core = "2.4.0"
 # Parses the message files in the test that checks every language has every message.
 fluent-syntax = "0.12.0"

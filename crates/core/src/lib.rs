@@ -37,7 +37,7 @@ use std::{
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub name: String,
-    /// `name` lowercased, used for sorting and type-to-find.
+    /// `name` lowercased, used for type-to-find.
     pub lower: String,
     pub path: PathBuf,
     pub is_dir: bool,
@@ -148,6 +148,8 @@ pub fn find_prefix(entries: &[Entry], prefix: &str) -> Option<usize> {
 
 /// Formats a byte count for display in as few characters as it takes, such
 /// as `512 B`, `1.5k` or `5.0M` (1k = 1024 bytes), in the current language.
+/// A count that would show four digits before the point takes the next unit
+/// instead: 1000 bytes is `1.0k`, and 1023.9k is `1.0M`.
 pub fn format_size(bytes: u64) -> String {
     format_size_in(i18n::language(), bytes)
 }
@@ -156,7 +158,8 @@ pub fn format_size(bytes: u64) -> String {
 pub fn format_size_in(language: i18n::Language, bytes: u64) -> String {
     const UNITS: [&str; 5] = ["", "k", "M", "G", "T"];
     let (mut value, mut unit) = (bytes as f64, 0);
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
+    // 999.95 and up would print as 1000.0 with one decimal.
+    while value >= 999.95 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
@@ -356,10 +359,18 @@ mod tests {
     #[test]
     fn formats_sizes_with_binary_units() {
         assert_eq!(format_size(0), "0 B");
-        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(999), "999 B");
         assert_eq!(format_size(1536), "1.5k");
         assert_eq!(format_size(5 * 1024 * 1024), "5.0M");
         assert_eq!(format_size(3 << 40), "3.0T");
+    }
+
+    #[test]
+    fn sizes_take_the_next_unit_before_a_fourth_digit() {
+        assert_eq!(format_size(1000), "1.0k");
+        assert_eq!(format_size(999 * 1024), "999.0k");
+        assert_eq!(format_size(1_045_606), "1.0M");
+        assert_eq!(format_size(1024 * 1024 - 1), "1.0M");
     }
 
     #[test]

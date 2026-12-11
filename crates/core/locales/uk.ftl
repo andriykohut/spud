@@ -80,6 +80,8 @@ setting-icons = Значки
     .words = значок іконка тип папка файл
 setting-colour-by-kind = Колір назв за типом
     .words = колір кольори тип розширення ls
+setting-line-numbers = Номери рядків у перегляді
+    .words = рядки номери швидкий перегляд код текст
 setting-use-gitignore = Пропускати те, що пропускає .gitignore
     .words = gitignore ігнорувати виключити пропустити пошук знайти
 

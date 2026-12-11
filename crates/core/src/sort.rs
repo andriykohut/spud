@@ -1,10 +1,76 @@
 //! The order a pane lists its folder in. Folders always come first; within
 //! each group, items go by name, size or modified date, either way round.
-//! Names compare in natural order, so `file2` comes before `file10`.
+//! Names go by the alphabet of a language, the [`Collation`] the process
+//! follows, with the numbers in them compared by their value, so `file2`
+//! comes before `file10`.
 
 use std::cmp::Ordering;
+use std::sync::{Arc, LazyLock, RwLock};
+
+use icu_collator::{
+    Collator, CollatorBorrowed, CollatorPreferences, options::CollatorOptions,
+    preferences::CollationNumericOrdering,
+};
+use icu_locale_core::Locale;
 
 use crate::Entry;
+
+/// The alphabetical order of one language's names.
+pub struct Collation {
+    tag: String,
+    collator: CollatorBorrowed<'static>,
+}
+
+impl Collation {
+    /// The order of the language that `tag` names, a BCP 47 tag such as `uk-UA` or a POSIX one
+    /// such as `sv_SE.UTF-8`. A tag naming no language, such as `C`, or one the collation data
+    /// has no rules for, gets Unicode's default order.
+    pub fn new(tag: &str) -> Self {
+        let bcp47 = tag
+            .split(['.', '@'])
+            .next()
+            .unwrap_or_default()
+            .replace('_', "-");
+        let locale = bcp47.parse().unwrap_or(Locale::UNKNOWN);
+        let mut preferences = CollatorPreferences::from(&locale);
+        preferences.numeric_ordering = Some(CollationNumericOrdering::True);
+        let collator = Collator::try_new(preferences, CollatorOptions::default())
+            .or_else(|_| Collator::try_new(Default::default(), CollatorOptions::default()))
+            .expect("the built-in collation data has Unicode's default order");
+        Self {
+            tag: tag.to_owned(),
+            collator,
+        }
+    }
+
+    /// The bytes that put `name` in its place: names in this order are their keys in byte order.
+    fn key(&self, name: &str) -> Vec<u8> {
+        let mut key = Vec::new();
+        let Ok(()) = self.collator.write_sort_key_to(name, &mut key);
+        key
+    }
+}
+
+static COLLATION: LazyLock<RwLock<Arc<Collation>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(Collation::new("und"))));
+
+/// Makes listings order names by the language `tag` names (see [`Collation::new`]), for the whole
+/// process. Returns whether that changed the order in use: `false` when it follows `tag` already.
+pub fn set_collation(tag: &str) -> bool {
+    let mut collation = COLLATION.write().unwrap();
+    if collation.tag == tag {
+        return false;
+    }
+    *collation = Arc::new(Collation::new(tag));
+    true
+}
+
+/// The order names go in: Unicode's default until [`set_collation`] picks a language. Each pick
+/// makes a new one, so the order a listing used is still in use while
+/// [`Arc::ptr_eq`] finds this the same.
+pub fn collation() -> Arc<Collation> {
+    COLLATION.read().unwrap().clone()
+}
 
 /// What a listing is ordered by: one of a pane's columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -106,17 +172,29 @@ impl Sort {
         }
     }
 
-    /// Puts `entries` in this order. Items with the same size or date go by
-    /// name A→Z either way round; an item with no date counts as the oldest,
-    /// and a folder counts as empty.
-    pub fn apply(self, entries: &mut [Entry]) {
-        entries.sort_by(|a, b| self.compare(a, b));
+    /// Puts `entries` in this order, names going by [`collation`]. Items with
+    /// the same size or date go by name A→Z either way round; an item with no
+    /// date counts as the oldest, and a folder counts as empty.
+    pub fn apply(self, entries: &mut Vec<Entry>) {
+        self.apply_in(&collation(), entries);
     }
 
-    fn compare(self, a: &Entry, b: &Entry) -> Ordering {
-        // Names that natural order can't tell apart, such as `a` and `A`, fall back to plain
+    /// [`Sort::apply`] with names going by `collation`.
+    pub fn apply_in(self, collation: &Collation, entries: &mut Vec<Entry>) {
+        // A key per name, made once: comparing two names in their language takes far longer
+        // than comparing their keys, about eight times as long to sort 100,000 names.
+        let mut keyed: Vec<(Vec<u8>, Entry)> = entries
+            .drain(..)
+            .map(|e| (collation.key(&e.name), e))
+            .collect();
+        keyed.sort_by(|(key_a, a), (key_b, b)| self.compare(a, key_a, b, key_b));
+        entries.extend(keyed.into_iter().map(|(_, e)| e));
+    }
+
+    fn compare(self, a: &Entry, key_a: &[u8], b: &Entry, key_b: &[u8]) -> Ordering {
+        // Names the collation can't tell apart, such as `file1` and `file01`, fall back to plain
         // character order so that the listing doesn't depend on the order the OS gave.
-        let by_name = || natural(&a.lower, &b.lower).then_with(|| a.name.cmp(&b.name));
+        let by_name = || key_a.cmp(key_b).then_with(|| a.name.cmp(&b.name));
         // Folders show no size, so they count as empty: among themselves they keep to name
         // order, A→Z either way round.
         let size = |e: &Entry| if e.is_dir { 0 } else { e.size };
@@ -133,42 +211,6 @@ impl Sort {
         };
         folders.then(key).then_with(by_name)
     }
-}
-
-/// Compares `a` and `b` character by character, except that runs of ASCII
-/// digits compare by the number they spell, of any length; `1`, `01` and
-/// `001` are equal.
-fn natural(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
-    loop {
-        let (Some(x), Some(y)) = (a.first(), b.first()) else {
-            return a.len().cmp(&b.len());
-        };
-        if x.is_ascii_digit() && y.is_ascii_digit() {
-            let (number_a, rest_a) = split_number(a);
-            let (number_b, rest_b) = split_number(b);
-            // Without leading zeros, a longer number is a bigger one.
-            let order = number_a
-                .len()
-                .cmp(&number_b.len())
-                .then(number_a.cmp(number_b));
-            if order.is_ne() {
-                return order;
-            }
-            (a, b) = (rest_a, rest_b);
-        } else if x != y {
-            return x.cmp(y);
-        } else {
-            (a, b) = (&a[1..], &b[1..]);
-        }
-    }
-}
-
-/// Splits the digits `s` starts with off the rest, dropping their leading zeros.
-fn split_number(s: &[u8]) -> (&[u8], &[u8]) {
-    let digits = s.iter().take_while(|c| c.is_ascii_digit()).count();
-    let zeros = s[..digits].iter().take_while(|&&c| c == b'0').count();
-    (&s[zeros..digits], &s[digits..])
 }
 
 #[cfg(test)]
@@ -239,6 +281,44 @@ mod tests {
     }
 
     #[test]
+    fn letters_beyond_ascii_go_by_the_alphabet() {
+        let entries = names(&["Яр", "Іра", "Єва", "Еней", "zoo", "école", "apple"]);
+
+        assert_eq!(
+            sorted(Sort::default(), entries),
+            ["apple", "école", "zoo", "Еней", "Єва", "Іра", "Яр"]
+        );
+    }
+
+    fn sorted_in(tag: &str, entries: Vec<Entry>) -> Vec<String> {
+        let mut entries = entries;
+        Sort::default().apply_in(&Collation::new(tag), &mut entries);
+        entries.into_iter().map(|e| e.name).collect()
+    }
+
+    #[test]
+    fn a_language_orders_names_by_its_own_alphabet() {
+        let ukrainian = names(&["Їжак", "Іра", "Ґава", "Гора", "apple"]);
+        let swedish = names(&["Åsa", "zoo", "apple"]);
+
+        assert_eq!(
+            sorted_in("uk", ukrainian),
+            ["Гора", "Ґава", "Іра", "Їжак", "apple"]
+        );
+        assert_eq!(sorted_in("sv_SE.UTF-8", swedish), ["apple", "zoo", "Åsa"]);
+    }
+
+    #[test]
+    fn a_tag_naming_no_language_gets_unicodes_order() {
+        for tag in ["C", "", "not a tag"] {
+            assert_eq!(
+                sorted_in(tag, names(&["Åsa", "zoo", "apple"])),
+                ["apple", "Åsa", "zoo"]
+            );
+        }
+    }
+
+    #[test]
     fn a_name_comes_before_the_longer_names_it_starts_whatever_their_case() {
         let entries = names(&["Notes.txt.bak", "notes.txt"]);
 
@@ -249,14 +329,14 @@ mod tests {
     }
 
     #[test]
-    fn names_equal_in_natural_order_still_have_a_fixed_order() {
+    fn names_alike_but_for_case_or_zeros_still_have_a_fixed_order() {
         for entries in [
             names(&["a.txt", "A.txt", "file1", "file01"]),
             names(&["file01", "file1", "A.txt", "a.txt"]),
         ] {
             assert_eq!(
                 sorted(Sort::default(), entries),
-                ["A.txt", "a.txt", "file01", "file1"]
+                ["a.txt", "A.txt", "file01", "file1"]
             );
         }
     }
