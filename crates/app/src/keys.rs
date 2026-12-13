@@ -876,6 +876,9 @@ fn apply(cx: &mut App) {
             guards.extend(load_guard(key, text_field.clone(), cx));
         }
     }
+    // A field passes its own Ctrl+Z on once it has nothing left to undo (GPUI Kit
+    // #4274); here it ends instead of undoing the last file operation.
+    guards.push(guard(secondary!("z"), TEXT_FIELD));
     let kept: Vec<KeyBinding> = defaults
         .into_iter()
         .filter(|d| {
