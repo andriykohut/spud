@@ -11,7 +11,7 @@
 
 ![spud's two panes: a home folder on the left with four files marked, a project folder on the right](docs/screenshot.png)
 
-spud aims for Total Commander's depth of features in a dense, quiet look, with every command on a key
+spud aims for a deep feature set in a dense, quiet look, with every command on a key
 and every command one search away. If your fingers think in vim, switch on the [vim mode](#vim-keys): it
 works like LazyVim, all the way through.
 
