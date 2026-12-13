@@ -1,0 +1,433 @@
+//! The bars under the file list that take typed input (a copy or move
+//! destination, a new name, a new folder, a password), and the prompts that ask
+//! before acting.
+
+use super::*;
+
+/// A question in the bar at the bottom of the pane, answered with Enter or Esc.
+pub(super) enum Prompt {
+    DeletePermanently(Vec<PathBuf>),
+    /// Deleting for good the items a delete couldn't send to the Recycle
+    /// Bin; `binned_some` when it sent others there, which Ctrl+Z keeps undoing.
+    NoBin {
+        paths: Vec<PathBuf>,
+        binned_some: bool,
+    },
+}
+
+/// What the text field in the bar at the bottom of the pane is for.
+pub(super) enum Bar {
+    NewFolder,
+    /// Copying or moving `sources` to the path typed, settling items already
+    /// there by `on_clash`.
+    Transfer {
+        how: Transfer,
+        sources: Vec<PathBuf>,
+        on_clash: Clash,
+    },
+    /// Asking the password of `archive`, an archive as shown, to do `then`
+    /// with; `wrong` once a password tried wasn't it.
+    Password {
+        archive: PathBuf,
+        then: Then,
+        wrong: bool,
+    },
+}
+
+/// What a text field says next to it about the text typed.
+pub(super) enum Message {
+    /// Why Enter won't act on it.
+    Problem(String),
+    /// Something worth knowing before pressing Enter.
+    Note(String),
+}
+
+impl Pane {
+    pub(super) fn confirm_prompt(
+        &mut self,
+        _: &ConfirmPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.prompt.take() else {
+            return;
+        };
+        self.focus_handle(cx).focus(window, cx);
+        match prompt {
+            Prompt::DeletePermanently(paths) => {
+                self.run_delete(paths, ops::Delete::Permanently, false, window, cx)
+            }
+            Prompt::NoBin { paths, binned_some } => {
+                self.run_delete(paths, ops::Delete::Permanently, binned_some, window, cx)
+            }
+        }
+    }
+
+    pub(super) fn cancel_prompt(
+        &mut self,
+        _: &CancelPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prompt = None;
+        self.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Opens the bar for copying or moving the targets to `to`, with the name
+    /// selected after it when there's a single target.
+    pub fn open_transfer(
+        &mut self,
+        how: Transfer,
+        to: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sources = self.targets(cx);
+        if self.busy.is_some() || sources.is_empty() {
+            return;
+        }
+        let mut text = to.display().to_string();
+        if !text.ends_with(std::path::is_separator) {
+            text.push(MAIN_SEPARATOR);
+        }
+        let start = text.len();
+        if let [one] = sources.as_slice()
+            && let Some(name) = one.file_name()
+        {
+            text.push_str(&name.to_string_lossy());
+        }
+        let input = self.open_field(&text, start..text.len(), window, cx);
+        let on_clash = Clash::Ask;
+        self.bar = Some((
+            Bar::Transfer {
+                how,
+                sources,
+                on_clash,
+            },
+            input,
+        ));
+        cx.notify();
+    }
+
+    /// Opens the rename field in the cursor row with the name selected up to
+    /// its extension; with several items marked, leaves it to the workspace
+    /// to list their names. Inside an archive the note says it can't be
+    /// changed instead.
+    pub(super) fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+        // A running operation reloads the rows when it finishes, which would move the field.
+        if self.busy.is_some() || self.refuse_in_archive(cx) {
+            return;
+        }
+        if self.targets(cx).len() > 1 {
+            cx.propagate();
+            return;
+        }
+        let table = self.table.read(cx);
+        let Some((row, entry)) = table
+            .selected_row()
+            .and_then(|ix| Some((ix, table.delegate().entries.get(ix)?)))
+        else {
+            return;
+        };
+        let name = entry.name.clone();
+        let stem = match name.rfind('.') {
+            Some(dot) if dot > 0 && !entry.is_dir => dot,
+            _ => name.len(),
+        };
+        let input = self.open_field(&name, 0..stem, window, cx);
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().rename = Some((row, input));
+            cx.notify();
+        });
+    }
+
+    /// Renames each item of `pairs`, all of them in the folder shown, from
+    /// its first path to its second. Those that couldn't be renamed stay marked.
+    pub fn rename_all(
+        &mut self,
+        pairs: Vec<(PathBuf, PathBuf)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let table = self.table.read(cx);
+        let cursor = table
+            .selected_row()
+            .and_then(|ix| Some(table.delegate().entries.get(ix)?.path.clone()));
+        let count = pairs.len();
+        let busy = t!("note-renaming-many", count = count);
+        self.run_op(busy, Vec::new(), window, cx, move || {
+            let renamed = bulk::rename(&pairs);
+            let select = cursor.map(|path| {
+                let new = renamed.done.iter().find(|(from, _)| *from == path);
+                new.map_or(path, |(_, to)| to.clone())
+            });
+            let failed = renamed.failed.len();
+            let error = renamed.failed.first().map(|(_, why)| {
+                let why = error_text(why);
+                t!(
+                    "note-rename-failed",
+                    failed = failed,
+                    count = count,
+                    why = why
+                )
+            });
+            let last = match &renamed.done[..] {
+                [] => None,
+                [(from, to)] => Some(t!(
+                    "done-rename",
+                    from = file_name(from),
+                    to = file_name(to)
+                )),
+                done => Some(t!("done-rename-many", count = done.len())),
+            };
+            Outcome {
+                select,
+                mark: renamed.failed.into_iter().map(|(path, _)| path).collect(),
+                error,
+                last: last.map(|what| Last::Did(Done::Renamed(renamed.done), what)),
+                prompt: None,
+            }
+        });
+    }
+
+    pub(super) fn new_folder(
+        &mut self,
+        _: &NewFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_in_archive(cx) {
+            return;
+        }
+        self.bar = Some((Bar::NewFolder, self.open_field("", 0..0, window, cx)));
+        cx.notify();
+    }
+
+    /// A focused text field holding `text` with `selected` selected. Focus
+    /// leaving it, such as a click elsewhere, closes it.
+    pub(super) fn open_field(
+        &mut self,
+        text: &str,
+        selected: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            input.set_value(text.to_string(), window, cx);
+            input.set_selected_range(selected, cx);
+            input
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::Blur = ev {
+                this.close_fields(cx);
+            }
+        })
+        .detach();
+        input
+    }
+
+    /// Does what the open field is for with the text typed in it, unless it's
+    /// empty or can't be used.
+    pub(super) fn confirm_field(
+        &mut self,
+        _: &ConfirmField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.go_to.is_some() {
+            self.confirm_go_to(window, cx);
+            return;
+        }
+        let dir = self.dir.clone();
+        match &self.bar {
+            Some((Bar::NewFolder, input)) => {
+                let Some(name) = usable(input, cx, |name| ops::new_folder_problem(&dir, name))
+                else {
+                    return;
+                };
+                self.cancel_field(&CancelField, window, cx);
+                self.run_op(
+                    t!("note-creating-folder"),
+                    Vec::new(),
+                    window,
+                    cx,
+                    move || {
+                        let made = ops::new_folder(&dir, &name);
+                        let last = made.as_ref().ok().map(|(_, made)| {
+                            Last::Did(
+                                Done::MadeFolders(made.clone()),
+                                t!("done-new-folder", name = name.as_str()),
+                            )
+                        });
+                        Outcome {
+                            last,
+                            ..Outcome::landing(made.map(|(listed, _)| listed), None)
+                        }
+                    },
+                );
+                return;
+            }
+            Some((
+                Bar::Transfer {
+                    how,
+                    sources,
+                    on_clash,
+                },
+                input,
+            )) => {
+                let to = input.read(cx).value();
+                let dests = transfer::destinations(sources, &dir, &to);
+                if to.is_empty() || transfer::check(sources, &dests).is_err() {
+                    return;
+                }
+                let (how, sources, on_clash) = (*how, sources.clone(), *on_clash);
+                self.cancel_field(&CancelField, window, cx);
+                let origin = self.origin(cx);
+                self.jobs.update(cx, |jobs, cx| {
+                    jobs.add(how, sources, dests, on_clash, origin, cx);
+                });
+                return;
+            }
+            Some((Bar::Password { .. }, _)) => {
+                self.try_password(window, cx);
+                return;
+            }
+            None => {}
+        }
+        let files = self.table.read(cx).delegate();
+        let Some((row, input)) = &files.rename else {
+            return;
+        };
+        let path = files.entries[*row].path.clone();
+        let Some(name) = usable(input, cx, |name| ops::rename_problem(&path, name)) else {
+            return;
+        };
+        self.cancel_field(&CancelField, window, cx);
+        self.run_op(t!("note-renaming"), Vec::new(), window, cx, move || {
+            let renamed = ops::rename(&path, &name);
+            let last = renamed.as_ref().ok().map(|to| {
+                let what = t!("done-rename", from = file_name(&path), to = name.as_str());
+                Last::Did(Done::Renamed(vec![(path.clone(), to.clone())]), what)
+            });
+            Outcome {
+                last,
+                ..Outcome::landing(renamed, Some(path))
+            }
+        });
+    }
+
+    /// Steps the copy or move bar's clash policy one way or the other, wrapping around.
+    pub(super) fn cycle_clash(&mut self, back: bool, cx: &mut Context<Self>) {
+        const ORDER: [Clash; 5] = [
+            Clash::Ask,
+            Clash::Skip,
+            Clash::Overwrite,
+            Clash::OverwriteOlder,
+            Clash::KeepBoth,
+        ];
+        if let Some((Bar::Transfer { on_clash, .. }, _)) = &mut self.bar {
+            let ix = ORDER.iter().position(|c| c == on_clash).unwrap_or(0);
+            let step = if back { ORDER.len() - 1 } else { 1 };
+            *on_clash = ORDER[(ix + step) % ORDER.len()];
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_field(
+        &mut self,
+        _: &CancelField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_fields(cx);
+        self.focus_handle(cx).focus(window, cx);
+    }
+
+    pub(super) fn close_fields(&mut self, cx: &mut Context<Self>) {
+        self.bar = None;
+        self.go_to = None;
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().rename = None;
+            cx.notify();
+        });
+        cx.notify();
+    }
+}
+
+/// A text field for a file or folder name, a path or a password, with
+/// `message` next to it.
+pub(super) fn name_field(input: &Entity<InputState>, message: Option<Message>, cx: &App) -> Div {
+    let theme = cx.theme();
+    h_flex()
+        .key_context(FIELD)
+        .flex_1()
+        .gap_2()
+        .child(div().flex_1().child(ink::field(input, cx)))
+        .children(message.map(|message| {
+            let (id, color, text) = match message {
+                Message::Problem(text) => ("name-problem", theme.danger, text),
+                Message::Note(text) => ("field-note", theme.muted_foreground, text),
+            };
+            div()
+                .id(id)
+                .aria_label(text.clone())
+                .flex_none()
+                .text_color(color)
+                .child(text)
+                .test_support()
+        }))
+}
+
+/// The label in front of the copy or move bar, such as "Copy 3 items to".
+pub(super) fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
+    let what = match sources {
+        [one] => file_name(one),
+        many => t!("pane-items", count = many.len()),
+    };
+    match how {
+        Transfer::Copy => t!("pane-copy-to", what = what),
+        Transfer::Move => t!("pane-move-to", what = what),
+    }
+}
+
+pub(super) fn clash_name(on_clash: Clash) -> String {
+    t!(match on_clash {
+        Clash::Ask => "pane-clash-ask",
+        Clash::Skip => "pane-clash-skip",
+        Clash::Overwrite => "pane-clash-overwrite",
+        Clash::OverwriteOlder => "pane-clash-overwrite-older",
+        Clash::KeepBoth => "pane-clash-keep-both",
+    })
+}
+
+/// What the copy or move bar says about the path typed in `input`.
+pub(super) fn transfer_message(
+    input: &Entity<InputState>,
+    sources: &[PathBuf],
+    dir: &Path,
+    cx: &App,
+) -> Option<Message> {
+    let to = input.read(cx).value();
+    if to.is_empty() {
+        return None;
+    }
+    match transfer::check(sources, &transfer::destinations(sources, dir, &to)) {
+        Err(problem) => Some(Message::Problem(problem)),
+        Ok(note) => note.map(Message::Note),
+    }
+}
+
+pub(super) fn prompt_text(prompt: &Prompt) -> (String, String) {
+    match prompt {
+        Prompt::DeletePermanently(paths) => (
+            t!("ask-delete-permanently", what = what(paths)),
+            t!("ask-delete-permanently-keys"),
+        ),
+        Prompt::NoBin { paths, .. } => {
+            (t!("ask-no-bin", what = what(paths)), t!("ask-no-bin-keys"))
+        }
+    }
+}
