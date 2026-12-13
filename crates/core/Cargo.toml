@@ -18,6 +18,13 @@ unic-langid.workspace = true
 sys-locale.workspace = true
 icu_collator.workspace = true
 icu_locale_core.workspace = true
+zip.workspace = true
+sevenz-rust2.workspace = true
+tar.workspace = true
+flate2.workspace = true
+lzma-rust2.workspace = true
+zstd.workspace = true
+bzip2.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 trash.workspace = true

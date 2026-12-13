@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::{
         command::{Command, CommandItem, CommandState},
@@ -171,10 +172,12 @@ impl Palette {
     }
 
     /// The palette, listing the commands matching what's typed, best first,
-    /// with ties going to the most recent of `recent`.
+    /// with ties going to the most recent of `recent`. While `in_archive`,
+    /// [`pane::CHANGES`] are drawn quiet; picked, they still run.
     pub fn render(
         &mut self,
         recent: &[&str],
+        in_archive: bool,
         window: &mut Window,
         cx: &mut Context<workspace::Workspace>,
     ) -> impl IntoElement + use<> {
@@ -186,12 +189,14 @@ impl Palette {
                 .highest_precedence_binding_for_action_in(action, &self.origin)
                 .map(|b| keys::show_binding(&b));
             let key = shown.clone().unwrap_or_default();
+            let quiet = in_archive && pane::changes(action);
             CommandItem::new().label(name.clone()).child(move |_, cx| {
                 h_flex()
                     .id(("command", i))
                     .aria_label(format!("{name} {key}"))
                     .w_full()
                     .justify_between()
+                    .when(quiet, |row| row.text_color(rgb(theme::tones(cx).quiet)))
                     .child(name.clone())
                     .children(shown.clone().map(|shown| theme::key_hint(shown, cx)))
                     .test_support()

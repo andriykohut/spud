@@ -115,12 +115,32 @@ pub fn text(language: Language, id: &str, args: Option<&FluentArgs>) -> String {
     id.to_string()
 }
 
-/// Returns what went wrong in `error`, in the current language: spud's own words for the
-/// system's most common errors (not there, access denied, disk full, already there, read-only,
-/// in use), and the system's own text for the rest. An error made with a message of its own
-/// shows that message.
+/// Returns what went wrong in `error`, in the current language: spud's own words for an
+/// archive's [`Problem`](crate::archive::Problem), naming the archive by its file name, and for
+/// the system's most common errors (not there, access denied, disk full, already there,
+/// read-only, in use), and the system's own text for the rest. An error made with a message of
+/// its own shows that message.
 pub fn error_text(error: &std::io::Error) -> String {
+    use crate::archive::Problem;
     use std::io::ErrorKind::*;
+    let name = |archive: &std::path::Path| {
+        let name = archive.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    };
+    match crate::archive::problem(error) {
+        Some(Problem::NeedsPassword(archive)) => {
+            return crate::t!("archive-needs-password", name = name(archive));
+        }
+        Some(Problem::WrongPassword(_)) => return crate::t!("archive-wrong-password"),
+        Some(Problem::Unreadable(archive, reason)) => {
+            return crate::t!(
+                "archive-unreadable",
+                name = name(archive),
+                reason = reason.clone()
+            );
+        }
+        None => {}
+    }
     if error.get_ref().is_some() {
         return error.to_string();
     }
@@ -225,6 +245,13 @@ mod tests {
             let error = std::io::Error::from_raw_os_error(code);
             assert_eq!(error_text(&error), error.to_string(), "{code}");
         }
+    }
+
+    #[test]
+    fn an_archive_problem_names_the_archive_by_its_name() {
+        let archive = std::path::Path::new("backup").join("photos.zip");
+        let error = std::io::Error::other(crate::archive::Problem::NeedsPassword(archive));
+        assert_eq!(error_text(&error), "photos.zip needs a password");
     }
 
     /// Each message's attribute names and the variables it uses anywhere.

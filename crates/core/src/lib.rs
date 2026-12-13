@@ -2,6 +2,7 @@
 //! listings and the queries panes run on them. Keeping it toolkit-free makes
 //! it directly testable and lets it survive a toolkit change.
 
+pub mod archive;
 pub mod bulk;
 pub mod compare;
 pub mod drives;
@@ -41,21 +42,36 @@ pub struct Entry {
     pub lower: String,
     pub path: PathBuf,
     pub is_dir: bool,
-    /// Whether the OS hides it from a plain listing: see [`hidden_by`].
+    /// Whether the OS hides it from a plain listing: see [`hidden_by`]. Inside
+    /// an archive, whose items carry no hidden flag, whether its name starts
+    /// with a dot.
     pub hidden: bool,
-    /// Size in bytes as the OS reports it (0 for folders on Windows).
+    /// Size in bytes as the OS reports it (0 for folders on Windows); inside
+    /// an archive, the unpacked size the archive records (0 for folders).
     pub size: u64,
+    /// Whether `size` is the real size; `false`, with 0 standing in, for the
+    /// file inside a lone compressed file that doesn't record it: a `.gz` or
+    /// `.bz2`, or a `.zst` that leaves it out.
+    pub size_known: bool,
     /// When the item was last modified; `None` if the OS doesn't say.
     pub modified: Option<SystemTime>,
 }
 
 /// Lists `dir` in the order `sort`, leaving out hidden items unless
-/// `show_hidden`.
+/// `show_hidden`. A folder inside an archive (see [`archive::boundary`]) is
+/// listed from the archive, by [`archive::list`].
 ///
 /// Entries the OS fails to return are skipped; an entry whose metadata can't
 /// be read is listed as a file of size 0.
 pub fn list_dir(dir: &Path, sort: Sort, show_hidden: bool) -> io::Result<Vec<Entry>> {
-    let mut entries: Vec<Entry> = std::fs::read_dir(dir)?
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(_) if archive::boundary(dir).is_some() => {
+            return archive::list(dir, sort, show_hidden);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut entries: Vec<Entry> = read
         .filter_map(Result::ok)
         .map(|e| {
             let meta = e.metadata().ok();
@@ -68,6 +84,7 @@ pub fn list_dir(dir: &Path, sort: Sort, show_hidden: bool) -> io::Result<Vec<Ent
                 is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
                 modified: meta.as_ref().and_then(|m| m.modified().ok()),
                 size: meta.map_or(0, |m| m.len()),
+                size_known: true,
             }
         })
         .filter(|e| show_hidden || !e.hidden)

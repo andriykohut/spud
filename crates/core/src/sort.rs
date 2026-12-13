@@ -229,6 +229,7 @@ mod tests {
             is_dir: false,
             hidden: false,
             size,
+            size_known: true,
             modified: modified.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
         }
     }

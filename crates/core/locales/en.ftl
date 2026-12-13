@@ -349,6 +349,12 @@ pane-listed = { $count ->
    *[other] { $count } items
 } · { $size }
 pane-marked = { $count } marked · { $size }
+# The status line when a file's size isn't known, as inside a lone .gz or .bz2.
+pane-in-range-no-size = { $count } in range
+pane-marked-no-size = { $count } marked
+# The status line inside an archive: $count is what the status line says otherwise, $name the
+# archive's file name, such as photos.zip.
+pane-in-archive = { $count } · inside { $name }, read-only
 # While files are dragged over a folder.
 pane-drop-already-in = Already in { $name }
 # $what: a file's name or how many items, as pane-items says it.
@@ -374,6 +380,8 @@ pane-more = { $count } more
 
 note-drag-failed = Couldn't drag out: { $error }
 note-folder-removed = { $name } was removed
+# $name: an archive's file name, such as photos.zip.
+note-archive-removed = { $name } was removed
 note-skipped-gone = Skipped { $name }: it's gone
 note-skipped-gone-many = Skipped { $count } folders that are gone
 note-not-there = { $path } isn't there
@@ -385,6 +393,14 @@ note-bookmarked-not-saved = Bookmarked { $name } (not saved: { $file } has a pro
 note-bookmarked-key = Bookmarked { $name } · { $key } lists bookmarks
 note-bookmarked = Bookmarked { $name }
 note-no-app-opened = No app opened { $name }
+# $name: an archive's file name, such as photos.zip.
+note-opened-copy = Opened a temporary copy; changes won't go back into { $name }
+# $name: a file's name.
+note-extracting = Extracting { $name }...
+note-extracting-many = Extracting { $count ->
+    [one] { $count } item
+   *[other] { $count } items
+}...
 note-deleting = Deleting { $count ->
     [one] { $count } item
    *[other] { $count } items
@@ -542,6 +558,9 @@ note-update-latest = spud { $version } is the latest
 # $reason: one of the update- reasons below.
 note-update-failed = Couldn't check for updates: { $reason }
 note-compare-pick = Mark two files to compare, or put each pane's cursor on one
+note-compare-in-archive = Extract them first to compare them
+# $name: an archive's file name, such as photos.zip.
+note-archive-read-only = { $name } can't be changed; extract first
 note-settings-file-failed = Couldn't make the settings file: { $error }
 note-clipboard-failed = Couldn't use the clipboard: { $error }
 # $what: a file's name or how many items, as pane-items says it; $count: how many items.
@@ -746,6 +765,7 @@ viewer-keys = ←→ items · Esc close
 viewer-keys-tab = Tab { $to } · ←→ items · Esc close
 viewer-counting = Counting...
 viewer-no-preview = No preview for this kind of file
+viewer-extract-first = Extract it first to preview it
 viewer-name = Name
 viewer-kind = Kind
 viewer-size = Size
@@ -809,6 +829,16 @@ error-disk-full = the disk is full
 error-already-exists = something with that name is already there
 error-read-only = the disk is read-only
 error-in-use = another program is using it
+# $name: an archive's file name, such as photos.zip.
+archive-needs-password = { $name } needs a password
+archive-wrong-password = That's not the password
+# $reason: why the archive's reader refused it: one of the archive- reasons below, or else
+# the reader's own words.
+archive-unreadable = Couldn't read { $name }: { $reason }
+archive-not-7z = it isn't a 7z archive
+# $method: the name of the way it's packed, such as BROTLI.
+archive-method = it's packed with { $method }, which spud can't unpack
+archive-cut-short = it's cut short
 
 ## What a row's icon says it is, for screen readers.
 kind-folder = folder

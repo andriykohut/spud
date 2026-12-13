@@ -6,7 +6,11 @@
 //! changes made from elsewhere, and remembering how the window was left for
 //! the next launch.
 
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -15,6 +19,7 @@ use gpui_kit::{
 };
 
 use spud_core::{
+    archive,
     drives::{Details, Kind, Volume},
     i18n::error_text,
     settings::{MENU_BAR, SHOW_HIDDEN, TABS},
@@ -36,12 +41,12 @@ use crate::{
     menu_bar::MenuBar,
     open_with,
     palette::{self, Palette},
-    pane::{self, Changed, Moved, Pane},
+    pane::{self, Changed, Moved, Pane, Then},
     rename_list::{self, RenameList},
     settings::Store,
     settings_screen::{Closed, OpenSettings, OpenSettingsFile, PickFont, SettingsScreen, ShowKeys},
     update::{self, CheckForUpdates, Updates},
-    viewer::{CloseViewer, Viewer},
+    viewer::{CloseViewer, Viewer, file_name},
 };
 
 actions!(
@@ -181,6 +186,10 @@ pub struct Workspace {
     state_file: Option<PathBuf>,
     /// The pane that last had the focus: 0 left, 1 right.
     focused: usize,
+    /// Every tab's place in both panes, and where each pane's open password
+    /// bar leads, when the panes last changed: to tell which archives they
+    /// left (see [`archive::keep_passwords_for`]).
+    places: Vec<PathBuf>,
     /// The releases the footer's update notice tells of.
     updates: Entity<Updates>,
     /// Whether a check for updates the palette asked for still runs.
@@ -232,6 +241,21 @@ impl Workspace {
             cx.observe_in(pane, window, |this, _, window, cx| {
                 this.save_soon(window, cx);
                 Self::line_up_tab_rows(&this.panes, cx);
+                // A password is kept only while some tab is inside its archive, or a password
+                // bar asks on the way to a place inside it.
+                let places: Vec<PathBuf> = (this.panes.iter())
+                    .flat_map(|pane| {
+                        let pane = pane.read(cx);
+                        let asking = pane.password_place().map(PathBuf::from);
+                        pane.remembered(cx)
+                            .tabs
+                            .into_iter()
+                            .map(|tab| tab.dir)
+                            .chain(asking)
+                    })
+                    .collect();
+                archive::keep_passwords_for(&this.places, &places);
+                this.places = places;
             })
             .detach();
         }
@@ -293,6 +317,7 @@ impl Workspace {
             settings: None,
             state_file,
             focused,
+            places: Vec::new(),
             updates,
             checking: false,
             saving: false,
@@ -479,15 +504,51 @@ impl Workspace {
     }
 
     /// Opens the viewer on the focused pane's cursor item, unless Space is
-    /// part of a name being typed there.
+    /// part of a name being typed there. Inside an archive, an item whose
+    /// archive needs a password not given yet opens the password bar instead,
+    /// and the viewer once it's given.
     fn quick_view(&mut self, _: &QuickView, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_and_other(window, cx).0.clone();
         let Some((items, ix)) = active.read(cx).viewable(cx) else {
             cx.propagate();
             return;
         };
+        let path = items[ix].clone();
+        // `locked` would extract all of an archive inside the archive to look at its top.
+        let nested =
+            (path.file_name()).is_some_and(|n| archive::Format::of(&n.to_string_lossy()).is_some());
+        if active.read(cx).archive().is_none() || nested {
+            self.view(items, ix, active, window, cx);
+            return;
+        }
+        let locked = cx
+            .background_executor()
+            .spawn(async move { archive::locked(&path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let locked = locked.await;
+            this.update_in(cx, |this, window, cx| match locked {
+                Ok(Some(archive)) => active.update(cx, |pane, cx| {
+                    pane.ask_password(archive, Then::Preview, window, cx);
+                }),
+                // The viewer tells what's wrong with an archive it can't read.
+                _ => this.view(items, ix, active, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the viewer on `items[ix]`, from `pane`.
+    fn view(
+        &mut self,
+        items: Vec<PathBuf>,
+        ix: usize,
+        pane: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let viewer = cx.new(|cx| Viewer::new(items, ix, window, cx));
-        self.viewer = Some((viewer, active));
+        self.viewer = Some((viewer, pane));
         cx.notify();
     }
 
@@ -503,7 +564,8 @@ impl Workspace {
 
     /// Compares the focused pane's two marked files, or else the file under
     /// each pane's cursor, the left one with the right; says what to do in the
-    /// focused pane when those aren't two files.
+    /// focused pane when those aren't two files, or when either is inside an
+    /// archive.
     fn compare_files(&mut self, _: &CompareFiles, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_and_other(window, cx).0.clone();
         let mut pair = active.read(cx).targets(cx);
@@ -515,7 +577,14 @@ impl Workspace {
                 })
                 .collect();
         }
+        // An archive file itself is a file like any other.
+        let inside = |path: &Path| {
+            archive::boundary(path).is_some_and(|(_, inner)| !inner.as_os_str().is_empty())
+        };
         match <[PathBuf; 2]>::try_from(pair) {
+            Ok([a, b]) if inside(&a) || inside(&b) => active.update(cx, |pane, cx| {
+                pane.set_note(t!("note-compare-in-archive"), cx);
+            }),
             Ok([a, b]) if a.is_file() && b.is_file() => {
                 let compare = cx.new(|cx| Compare::new(a, b, window, cx));
                 self.compare = Some((compare, active));
@@ -652,9 +721,13 @@ impl Workspace {
     }
 
     /// Puts the focused pane's targets on the clipboard to be copied, or
-    /// moved when `cut`, and says so in that pane.
+    /// moved when `cut`, and says so in that pane; inside an archive, leaves
+    /// the clipboard be and says the archive can't be changed.
     fn put_files(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_and_other(window, cx).0.clone();
+        if active.update(cx, |pane, cx| pane.refuse_in_archive(cx)) {
+            return;
+        }
         let paths = active.read(cx).targets(cx);
         if paths.is_empty() {
             return;
@@ -690,8 +763,13 @@ impl Workspace {
 
     /// Pastes the clipboard's files into the focused pane's folder: moves
     /// them when `how` says so or they were cut, copies them otherwise.
+    /// Inside an archive the clipboard is left as it is and the note says
+    /// the archive can't be changed.
     fn paste_files(&mut self, how: Option<Transfer>, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_and_other(window, cx).0.clone();
+        if active.update(cx, |pane, cx| pane.refuse_in_archive(cx)) {
+            return;
+        }
         let Some((listed, cut)) = clipboard::files() else {
             active.update(cx, |pane, cx| {
                 pane.set_note(t!("note-nothing-to-paste"), cx);
@@ -853,8 +931,7 @@ impl Workspace {
     }
 
     /// Closes the Open with picker and opens its items in the app in `row`,
-    /// or in the highlighted row with `None`; the pane's note says why when
-    /// the app couldn't be started. "Other app…" asks for the app first.
+    /// or in the highlighted row with `None`, as [`open_in`] does.
     pub fn open_in_app(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(choice) = self.open_with.as_ref().and_then(|p| p.picked(row, cx)) else {
             return;
@@ -864,22 +941,7 @@ impl Workspace {
         };
         picker.pane.focus_handle(cx).focus(window, cx);
         cx.notify();
-        let (pane, paths) = (picker.pane.downgrade(), picker.paths);
-        let app = match choice {
-            open_with::Choice::App(app) => Task::ready(Some(app.id)),
-            open_with::Choice::Other => other_app(&paths, window, cx),
-        };
-        cx.spawn(async move |_, cx| {
-            let Some(app) = app.await else {
-                return;
-            };
-            let opened = cx.update(|cx| crate::opener::open_with(paths, app, cx));
-            if let Err(e) = opened.await {
-                let note = t!("note-open-with-failed", error = e.to_string());
-                pane.update(cx, |pane, cx| pane.set_note(note, cx)).ok();
-            }
-        })
-        .detach();
+        open_in(picker.pane, picker.paths, choice, window, cx);
     }
 
     /// Closes the Open with picker, leaving focus where it is.
@@ -1212,10 +1274,23 @@ impl Workspace {
         }
     }
 
+    /// Opens the focused pane's bar for copying or moving its targets to the
+    /// other pane. When either pane is inside an archive, the focused pane's
+    /// note says that archive can't be changed instead.
     fn transfer(&mut self, how: Transfer, window: &mut Window, cx: &mut Context<Self>) {
         let (active, other) = self.active_and_other(window, cx);
-        let to = other.read(cx).dir().to_path_buf();
-        active.update(cx, |pane, cx| pane.open_transfer(how, &to, window, cx));
+        let (active, other) = (active.clone(), other.read(cx));
+        let to = other.dir().to_path_buf();
+        let into_archive = other.archive().map(archive::read_only);
+        active.update(cx, |pane, cx| {
+            if pane.refuse_in_archive(cx) {
+                return;
+            }
+            match into_archive {
+                Some(note) => pane.set_note(note, cx),
+                None => pane.open_transfer(how, &to, window, cx),
+            }
+        });
     }
 
     fn copy_to(&mut self, _: &CopyTo, window: &mut Window, cx: &mut Context<Self>) {
@@ -1298,12 +1373,14 @@ impl Render for Workspace {
         {
             self.focused = ix;
         }
+        let in_archive = self.panes[self.focused].read(cx).archive().is_some();
         let shown = menu::Shown {
             tabs: Store::get(cx).switch(&TABS),
             vim: keys::vim(cx),
             sort: self.panes[self.focused].read(cx).sort(cx),
             hidden: Store::get(cx).switch(&SHOW_HIDDEN),
             language: spud_core::i18n::language(),
+            in_archive,
         };
         if self.menus != Some(shown) {
             self.menus = Some(shown);
@@ -1319,7 +1396,7 @@ impl Render for Workspace {
         let palette = self
             .palette
             .as_mut()
-            .map(|palette| palette.render(recent, window, cx));
+            .map(|palette| palette.render(recent, in_archive, window, cx));
         let picker = self.picker.as_mut().map(|picker| picker.render(window, cx));
         let ejecting = self.ejecting();
         let drives = (self.drives.as_mut()).map(|drives| drives.render(&ejecting, window, cx));
@@ -1463,6 +1540,68 @@ impl Render for Workspace {
                     .child(key_menu::view(title, entries, cx))
             }))
     }
+}
+
+/// Opens `paths`, items of `pane`, in the app `choice` stands for; the
+/// pane's note says why when the app couldn't be started. "Other app…" asks
+/// for the app first. Items inside an archive are extracted to the temporary
+/// folder first (see [`Pane::copy_out`]) and their copies opened, which the
+/// note says; while any of them is still being extracted, nothing happens. An
+/// archive that needs a password not given yet opens the pane's password bar,
+/// which opens them once it's given; any other extraction error opens
+/// nothing, and the note says why.
+pub(crate) fn open_in(
+    pane: Entity<Pane>,
+    paths: Vec<PathBuf>,
+    choice: open_with::Choice,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let in_archive = pane.read(cx).archive().map(file_name);
+    let copies = match in_archive {
+        Some(_) => match pane.update(cx, |pane, cx| pane.copy_out(paths.clone(), cx)) {
+            Some(copies) => copies,
+            None => return,
+        },
+        None => Task::ready(Ok(paths.clone())),
+    };
+    let pane = pane.downgrade();
+    window
+        .spawn(cx, async move |cx| {
+            let copies = match copies.await {
+                Ok(copies) => copies,
+                Err(e) => {
+                    let asked = pane.update_in(cx, |pane, window, cx| match archive::problem(&e) {
+                        Some(archive::Problem::NeedsPassword(archive)) => {
+                            let then = Then::OpenWith { paths, choice };
+                            pane.ask_password(archive.clone(), then, window, cx);
+                        }
+                        _ => pane.set_note(error_text(&e), cx),
+                    });
+                    asked.ok();
+                    return;
+                }
+            };
+            let app = match choice {
+                open_with::Choice::App(app) => Task::ready(Some(app.id)),
+                open_with::Choice::Other => cx
+                    .update(|window, cx| other_app(&copies, window, cx))
+                    .unwrap_or_else(|_| Task::ready(None)),
+            };
+            let Some(app) = app.await else {
+                return;
+            };
+            let Ok(opened) = cx.update(|_, cx| crate::opener::open_with(copies, app, cx)) else {
+                return;
+            };
+            let note = match (opened.await, in_archive) {
+                (Err(e), _) => t!("note-open-with-failed", error = e.to_string()),
+                (Ok(()), Some(name)) => t!("note-opened-copy", name = name),
+                (Ok(()), None) => return,
+            };
+            pane.update(cx, |pane, cx| pane.set_note(note, cx)).ok();
+        })
+        .detach();
 }
 
 /// Asks for an app the system doesn't list for `paths`: in a file dialog on

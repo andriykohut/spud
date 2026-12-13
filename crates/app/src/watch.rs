@@ -32,9 +32,10 @@ const RECHECK: Duration = Duration::from_secs(3);
 const GLANCE: Duration = Duration::from_secs(1);
 
 /// Watches the folder last received from `dirs` and sends `()` to `changed`
-/// whenever it may have changed. Returns once `dirs` is closed or `changed`
-/// has no receiver. Meant for a thread of its own: watching can block on a
-/// slow or dead drive.
+/// whenever it may have changed; for a place inside an archive, it watches
+/// the folder holding the archive file, so a change to the archive is heard.
+/// Returns once `dirs` is closed or `changed` has no receiver. Meant for a
+/// thread of its own: watching can block on a slow or dead drive.
 pub fn watch(dirs: Receiver<PathBuf>, changed: UnboundedSender<()>) {
     #[cfg(not(windows))]
     let mut watcher = {
@@ -65,7 +66,12 @@ pub fn watch(dirs: Receiver<PathBuf>, changed: UnboundedSender<()>) {
             dirs.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         let dir = match next {
-            Ok(dir) => dirs.try_iter().last().unwrap_or(dir),
+            Ok(dir) => {
+                let dir = dirs.try_iter().last().unwrap_or(dir);
+                spud_core::archive::boundary(&dir)
+                    .and_then(|(file, _)| file.parent().map(Path::to_path_buf))
+                    .unwrap_or(dir)
+            }
             Err(RecvTimeoutError::Timeout) => {
                 let now = shown.as_deref().and_then(modified);
                 let look = if recheck {

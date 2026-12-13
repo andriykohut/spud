@@ -17,6 +17,7 @@ use std::{
 };
 
 use crate::{
+    archive,
     i18n::error_text,
     ops::{invalid_name, remove},
     recycle::{self, NotBinned},
@@ -189,13 +190,17 @@ pub fn destinations(sources: &[PathBuf], base: &Path, to: &str) -> Vec<PathBuf> 
 }
 
 /// Checks sending `sources`, items of one folder, to `dests`, as given by
-/// [`destinations`]: `Err` with why it can't run, or a note worth showing
-/// before it does, such as a folder it will create.
+/// [`destinations`]: `Err` with why it can't run, such as a destination in
+/// an archive, which nothing changes; or a note worth showing before it does,
+/// such as a folder it will create.
 pub fn check(sources: &[PathBuf], dests: &[PathBuf]) -> Result<Option<String>, String> {
     let (Some(first_src), Some(first_dst)) = (sources.first(), dests.first()) else {
         return Ok(None);
     };
     let folder = first_dst.parent().unwrap_or(first_dst);
+    if let Some((file, _)) = archive::boundary(folder) {
+        return Err(archive::read_only(&file));
+    }
     let (from, into) = (
         resolve(first_src.parent().unwrap_or(first_src)),
         resolve(folder),

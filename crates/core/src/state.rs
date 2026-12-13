@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
-use crate::Sort;
+use crate::{Sort, archive::Format};
 
 /// Everything remembered.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -229,7 +229,9 @@ pub fn folder_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
 /// home folder, without its cursor item; the other tabs are kept as they
 /// were and looked for when shown. Without either, a pane starts in `cwd`.
 /// Panes start in `default_sort` unless they remember theirs, which takes
-/// the default's folders-first.
+/// the default's folders-first. Every tab left inside an archive, as told by
+/// the names along its folder's path, reopens in the folder holding the
+/// outermost archive, with the cursor on that archive.
 pub fn start(
     args: &[PathBuf],
     remembered: Option<State>,
@@ -263,6 +265,23 @@ pub fn start(
         }
         for tab in &mut pane.tabs {
             tab.sort = tab.sort.with_folders_first(default_sort.folders_first);
+            // A tab inside an archive is told by its folder's names alone, so launch never reads
+            // an archive, asks for its password or waits on a drive.
+            // shortcut: a real folder named like an archive reopens a level up, on that folder;
+            // look at the disk here if that bothers anyone.
+            let archive = tab.dir.ancestors().filter(|part| {
+                part.file_name()
+                    .is_some_and(|name| Format::of(&name.to_string_lossy()).is_some())
+            });
+            if let Some(archive) = archive.last()
+                && let (Some(folder), Some(name)) = (archive.parent(), archive.file_name())
+            {
+                tab.cursor = Some(Cursor {
+                    name: name.to_string_lossy().into_owned(),
+                    row: 0,
+                });
+                tab.dir = folder.to_path_buf();
+            }
         }
         let Some(dir) = given[ix] else {
             // Only the shown tab's folder is looked for now, so a drive that's gone holds up
@@ -788,6 +807,37 @@ mod tests {
         assert_eq!(hidden_gone.panes[0].tabs[0].cursor, x);
         assert_eq!(dirs(&shown_gone.panes[0]), [a, b]);
         assert_eq!(shown_gone.panes[0].tabs[0].cursor, None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tabs_left_inside_an_archive_reopen_on_the_archive_shown_or_not() {
+        let dir = scratch("in-archive");
+        let shown = dir.join("a.zip").join("docs");
+        let hidden = dir
+            .join("b")
+            .join("outer.zip")
+            .join("inner.zip")
+            .join("docs");
+        let mut remembered = remembered_tabs(&[&shown, &hidden], 0);
+        remembered.panes[0].as_mut().unwrap().tabs[0].cursor = Some(Cursor {
+            name: "x".into(),
+            row: 4,
+        });
+
+        let start = start(&[], Some(remembered), Sort::default(), &dir, true);
+
+        assert_eq!(
+            start.panes[0].tabs,
+            [
+                pane(&dir, Sort::by(SortBy::Size), Some(("a.zip", 0))),
+                pane(
+                    &dir.join("b"),
+                    Sort::by(SortBy::Size),
+                    Some(("outer.zip", 0))
+                ),
+            ]
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -17,7 +17,7 @@ actions!(menu, [About, Hide, HideOthers, ShowAll, Minimize, Zoom]);
 pub const IN_WINDOW: bool = cfg!(any(test, not(target_os = "macos")));
 
 /// What the menus depend on: which commands are on, and what the focused
-/// pane shows, for the View menu's checkmarks.
+/// pane shows, for the View menu's checkmarks and the greyed-out commands.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shown {
     /// Whether tabs are on, which adds the tab commands.
@@ -30,12 +30,15 @@ pub struct Shown {
     pub hidden: bool,
     /// The language the menus are in.
     pub language: Language,
+    /// Whether the focused pane is inside an archive, which greys out
+    /// [`pane::CHANGES`].
+    pub in_archive: bool,
 }
 
 /// Every menu, in menu bar order. Each command is named as the palette names
 /// it. The spud and Window menus, and the system commands in them, are the
 /// Mac's only; elsewhere Settings and Quit end the File menu and Check for
-/// updates goes in Help.
+/// updates goes in Help. Inside an archive [`pane::CHANGES`] are greyed out.
 pub fn menus(shown: Shown) -> Vec<Menu> {
     let mac = cfg!(target_os = "macos");
     let by = |by| shown.sort.by == by;
@@ -204,6 +207,14 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
         help.push(item(&update::CheckForUpdates));
     }
     all.push(Menu::new(t!("menu-help")).items(help));
+    for item in all.iter_mut().flat_map(|menu| &mut menu.items) {
+        if let MenuItem::Action {
+            action, disabled, ..
+        } = item
+        {
+            *disabled = shown.in_archive && pane::changes(action.as_ref());
+        }
+    }
     all
 }
 
@@ -307,6 +318,7 @@ mod tests {
             sort,
             hidden,
             language: Language::English,
+            in_archive: false,
         }
     }
 

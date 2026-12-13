@@ -18,6 +18,10 @@
 #   eject             вилучити
 #   mount             змонтувати
 #   undo X            скасувати X; що скасовано — віддієслівний іменник: видалення, перейменування
+#   archive           архів
+#   extract           розпакувати
+#   password          пароль
+#   temporary copy    тимчасова копія
 
 ## Розміри
 
@@ -356,6 +360,12 @@ pane-listed = { $count ->
    *[other] { $count } елементів
 } · { $size }
 pane-marked = { $count } позначено · { $size }
+# Рядок стану, коли розмір якогось файлу невідомий, як-от всередині окремого .gz або .bz2.
+pane-in-range-no-size = { $count } у діапазоні
+pane-marked-no-size = { $count } позначено
+# Рядок стану всередині архіву: $count — те, що рядок стану каже інакше, $name — назва файлу
+# архіву, як-от photos.zip.
+pane-in-archive = { $count } · всередині { $name }, лише для читання
 # Поки файли перетягують над папкою.
 pane-drop-already-in = Уже в { $name }
 # $what — назва файлу або скільки елементів, як каже pane-items.
@@ -381,6 +391,8 @@ pane-more = ще { $count }
 
 note-drag-failed = Не вдалося перетягнути: { $error }
 note-folder-removed = Папку { $name } видалено
+# $name — назва файлу архіву, як-от photos.zip.
+note-archive-removed = Архів { $name } видалено
 note-skipped-gone = Пропущено { $name }: цієї папки вже немає
 note-skipped-gone-many = { $count ->
     [one] Пропущено { $count } папку, якої вже немає
@@ -396,6 +408,14 @@ note-bookmarked-not-saved = Додано закладку { $name } (не збе
 note-bookmarked-key = Додано закладку { $name } · { $key } показує закладки
 note-bookmarked = Додано закладку { $name }
 note-no-app-opened = Жодна програма не відкрила { $name }
+# $name — назва файлу архіву, як-от photos.zip.
+note-opened-copy = Відкрито тимчасову копію; зміни не потраплять назад у { $name }
+# $name — назва файлу.
+note-extracting = Розпаковування { $name }...
+note-extracting-many = Розпаковування { $count ->
+    [one] { $count } елемента
+   *[other] { $count } елементів
+}...
 note-deleting = Видалення { $count ->
     [one] { $count } елемента
    *[other] { $count } елементів
@@ -564,6 +584,9 @@ note-update-latest = spud { $version } — найновіша версія
 # $reason — одна з причин update- нижче.
 note-update-failed = Не вдалося перевірити оновлення: { $reason }
 note-compare-pick = Позначте два файли для порівняння або поставте курсор кожної панелі на один
+note-compare-in-archive = Спершу розпакуйте їх, щоб порівняти
+# $name — назва файлу архіву, як-от photos.zip.
+note-archive-read-only = { $name } не можна змінити; спершу розпакуйте
 note-settings-file-failed = Не вдалося створити файл налаштувань: { $error }
 note-clipboard-failed = Не вдалося скористатися буфером обміну: { $error }
 # $what — назва файлу або скільки елементів, як каже pane-items; $count — скільки елементів.
@@ -791,6 +814,7 @@ viewer-keys = ←→ елементи · Esc закрити
 viewer-keys-tab = Tab { $to } · ←→ елементи · Esc закрити
 viewer-counting = Підрахунок...
 viewer-no-preview = Для такого файлу перегляду немає
+viewer-extract-first = Спершу розпакуйте його, щоб переглянути
 viewer-name = Назва
 viewer-kind = Тип
 viewer-size = Розмір
@@ -854,6 +878,16 @@ error-disk-full = диск заповнено
 error-already-exists = щось із такою назвою вже є
 error-read-only = диск лише для читання
 error-in-use = його використовує інша програма
+# $name — назва файлу архіву, як-от photos.zip.
+archive-needs-password = Для { $name } потрібен пароль
+archive-wrong-password = Це не той пароль
+# $reason — чому програма читання архіву його не прийняла: одна з причин archive- нижче
+# або її власні слова.
+archive-unreadable = Не вдалося прочитати { $name }: { $reason }
+archive-not-7z = це не архів 7z
+# $method — назва способу, яким його стиснуто, як-от BROTLI.
+archive-method = його стиснуто способом { $method }, який spud не вміє розпаковувати
+archive-cut-short = він обривається передчасно
 
 ## Що значок рядка каже програмі читання з екрана.
 kind-folder = папка

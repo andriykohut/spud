@@ -91,6 +91,8 @@ embed-resource.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+zip.workspace = true
+sevenz-rust2.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dev-dependencies]
 trash.workspace = true

@@ -87,9 +87,27 @@ fn main() {
             menu::bind_keys(cx);
             // After every default key, which the settings file's keys build on.
             keys::follow(cx);
+            cx.background_executor()
+                .spawn(async { spud_core::archive::clear_stale_temp() })
+                .detach();
+            // Outside macOS, GPUI quits as the last window closes, before the temporary folder
+            // below is cleared.
+            cx.set_quit_mode(QuitMode::Explicit);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
-                    cx.quit();
+                    // Off the UI thread, which would otherwise keep the closed window on screen,
+                    // frozen, while it waits.
+                    // shortcut: waits, with the window already gone, for a copy still being
+                    // extracted to open or preview, which nothing can cancel; cancel it instead
+                    // once extracting runs as a job.
+                    let cleared = cx
+                        .background_executor()
+                        .spawn(async { spud_core::archive::clear_temp() });
+                    cx.spawn(async move |cx| {
+                        cleared.await;
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
                 }
             })
             .detach();

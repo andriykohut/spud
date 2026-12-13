@@ -162,6 +162,23 @@ fn clicking_the_open_title_closes_its_menu_with_keys_back_in_the_pane(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn the_file_menu_greys_out_changes_inside_an_archive(cx: &mut TestAppContext) {
+    let mut ui = inside_photos(cx, "menu-zip");
+    ui.click_menu("File");
+    assert_eq!(
+        ui.disabled_items(),
+        [
+            "New folder",
+            "Rename",
+            "Copy to the other pane",
+            "Move to the other pane",
+            &t!("cmd-delete"),
+            "Delete permanently"
+        ]
+    );
+}
+
+#[gpui_kit::test]
 fn right_opens_the_next_menu(cx: &mut TestAppContext) {
     let mut ui = Ui::open(cx, "menu-right");
     ui.click_menu("File").press("right");

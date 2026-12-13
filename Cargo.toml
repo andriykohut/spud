@@ -72,3 +72,18 @@ icu_collator = "2.4.1"
 icu_locale_core = "2.4.0"
 # Parses the message files in the test that checks every language has every message.
 fluent-syntax = "0.12.0"
+# Reads zip archives, ZipCrypto and AES ones too.
+zip = { version = "9.9.0", default-features = false, features = ["aes-crypto", "bzip2", "deflate-flate2-zlib-rs", "deflate64", "lzma", "xz", "zstd", "ppmd"] }
+# Reads 7z archives, AES ones too.
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["aes256", "bzip2", "compress", "ppmd", "deflate"] }
+# Reads tar archives.
+tar = { version = "0.4.46", default-features = false }
+# Unpacks gzip: .tar.gz and a lone .gz.
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+# Unpacks xz: .tar.xz and a lone .xz.
+lzma-rust2 = "0.26.1"
+# Unpacks zstd: .tar.zst and a lone .zst.
+zstd = "0.14.5"
+# Unpacks bzip2: .tar.bz2 and a lone .bz2. Default features only: the pure-Rust backend, libbz2-rs-sys,
+# not the C one.
+bzip2 = "0.6.1"

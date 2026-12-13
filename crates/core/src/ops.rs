@@ -7,6 +7,7 @@ use std::{
 };
 
 use crate::{
+    archive,
     recycle::{self, NotBinned},
     t,
     transfer::rename_no_replace,
@@ -107,7 +108,8 @@ pub fn rename(path: &Path, name: &str) -> io::Result<PathBuf> {
 
 /// Why `folders` can't be created in `dir`, or `None` if it can. `folders` is
 /// one name or several separated by `/` (or `\` on Windows), each inside the
-/// one before; empty parts are skipped.
+/// one before; empty parts are skipped. Folders running into an archive,
+/// which nothing changes, can't be created.
 pub fn new_folder_problem(dir: &Path, folders: &str) -> Option<String> {
     let mut path = dir.to_path_buf();
     for name in folder_names(folders) {
@@ -119,9 +121,10 @@ pub fn new_folder_problem(dir: &Path, folders: &str) -> Option<String> {
     if path == dir {
         return Some(t!("name-empty"));
     }
-    path.symlink_metadata()
-        .is_ok()
-        .then(|| t!("name-exists", name = folders))
+    if path.symlink_metadata().is_ok() {
+        return Some(t!("name-exists", name = folders));
+    }
+    archive::boundary(&path).map(|(file, _)| archive::read_only(&file))
 }
 
 /// Creates `folders` in `dir`, including any missing folders on the way (see

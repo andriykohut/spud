@@ -23,7 +23,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use spud_core::{format_size, format_time, i18n::error_text, settings::LINE_NUMBERS, t};
+use spud_core::{
+    Entry, archive, format_size, format_time, i18n::error_text, settings::LINE_NUMBERS, t,
+};
 
 actions!(
     viewer,
@@ -47,6 +49,10 @@ pub(crate) const CONTEXT: &str = "Viewer";
 /// The most of a text file shown; the editor stays quick up to about this many lines.
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LINES: usize = 50_000;
+/// The biggest picture inside an archive extracted to be shown, unpacked: each
+/// one stepped through is extracted whole, and a hostile archive's fake
+/// picture could fill the disk.
+const MAX_PICTURE_COPY: u64 = 64 * 1024 * 1024;
 /// Extensions of the pictures GPUI can draw.
 const PICTURES: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "ico", "tga", "qoi", "pbm", "pgm",
@@ -80,6 +86,8 @@ pub struct Viewer {
     focus: FocusHandle,
     /// Scrolls what the text view doesn't scroll itself.
     scroll: ScrollHandle,
+    /// The shown item's size for the title, read with it (see [`size`]).
+    size: Option<u64>,
     _load: Task<()>,
     /// Stops a folder count when the viewer moves on.
     _counting: Option<Stop>,
@@ -97,7 +105,9 @@ enum Shown {
         editor: Entity<EditorState>,
         rendered: bool,
     },
-    Picture,
+    /// The picture at the path, which for one inside an archive is its copy
+    /// in the temporary folder.
+    Picture(PathBuf),
     Card(Card),
 }
 
@@ -121,7 +131,8 @@ impl Drop for Stop {
 /// What the viewer read of an item, off the UI thread.
 enum Loaded {
     Text(String, bool),
-    Picture,
+    Picture(PathBuf),
+    /// A card, and whether the folder it's for is counted on disk next.
     Card(Card, bool),
 }
 
@@ -152,6 +163,7 @@ impl Viewer {
             shown: Shown::Loading,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            size: None,
             _load: Task::ready(()),
             _counting: None,
         };
@@ -174,14 +186,20 @@ impl Viewer {
     /// Reads the current item in the background and shows it.
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = Shown::Loading;
+        self.size = None;
         self._counting = None;
         self.scroll.set_offset(Point::default());
         self.focus.focus(window, cx);
         let path = self.path().to_path_buf();
-        let read = cx.background_executor().spawn(async move { read(&path) });
+        let read = cx
+            .background_executor()
+            .spawn(async move { (read(&path), size(&path)) });
         self._load = cx.spawn_in(window, async move |this, cx| {
-            let loaded = read.await;
-            let _ = this.update_in(cx, |this, window, cx| this.show(loaded, window, cx));
+            let (loaded, size) = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.size = size;
+                this.show(loaded, window, cx);
+            });
         });
         cx.notify();
     }
@@ -190,7 +208,7 @@ impl Viewer {
         let path = self.path().to_path_buf();
         let ext = extension(&path);
         self.shown = match loaded {
-            Loaded::Picture => Shown::Picture,
+            Loaded::Picture(picture) => Shown::Picture(picture),
             Loaded::Card(card, is_dir) => {
                 if is_dir {
                     self.count(path, window, cx);
@@ -329,12 +347,7 @@ impl Viewer {
     /// The header's text: the item's name and what's shown of it.
     fn title(&self) -> String {
         let name = file_name(self.path());
-        let size = self
-            .path()
-            .metadata()
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| format_size(m.len()));
+        let size = self.size.map(format_size);
         let what = match &self.shown {
             Shown::Loading => None,
             Shown::Text {
@@ -349,7 +362,7 @@ impl Viewer {
             } else {
                 t!("viewer-source")
             }),
-            Shown::Picture => Some(t!("viewer-picture")),
+            Shown::Picture(_) => Some(t!("viewer-picture")),
             Shown::Card(_) => None,
         };
         [Some(name), size, what]
@@ -400,13 +413,13 @@ impl Render for Viewer {
             // A flex box: in a block one the picture's full height doesn't resolve, so
             // its aspect ratio sets the height from the width and a tall picture is
             // centred below the window's bottom edge.
-            Shown::Picture => div()
+            Shown::Picture(path) => div()
                 .id("viewer-picture")
                 .flex()
                 .size_full()
                 .p_4()
                 .child(
-                    img(self.path().to_path_buf())
+                    img(path.clone())
                         // GPUI keeps an animated picture's frame in element state, which
                         // only an element with an id has: without one a GIF stays still.
                         .id("viewer-image")
@@ -530,8 +543,12 @@ impl Render for Viewer {
 }
 
 /// Reads what the viewer shows of `path`: a picture, up to [`MAX_BYTES`]
-/// and [`MAX_LINES`] of text, or for anything else a card.
+/// and [`MAX_LINES`] of text, or for anything else a card. An item inside an
+/// archive is read through the archive (see [`read_inside`]).
 fn read(path: &Path) -> Loaded {
+    if inside_archive(path) {
+        return read_inside(path);
+    }
     let meta = match path.metadata() {
         Ok(meta) => meta,
         Err(e) => return Loaded::Card(card(path, None, Some(error_text(&e))), false),
@@ -539,8 +556,8 @@ fn read(path: &Path) -> Loaded {
     if meta.is_dir() {
         return Loaded::Card(card(path, Some(&meta), Some(t!("viewer-counting"))), true);
     }
-    if extension(path).is_some_and(|ext| PICTURES.contains(&ext.as_str())) {
-        return Loaded::Picture;
+    if is_picture(path) {
+        return Loaded::Picture(path.to_path_buf());
     }
     let mut bytes = Vec::new();
     let read = std::fs::File::open(path)
@@ -548,10 +565,47 @@ fn read(path: &Path) -> Loaded {
     if let Err(e) = read {
         return Loaded::Card(card(path, Some(&meta), Some(error_text(&e))), false);
     }
-    // Text never holds a NUL byte; nearly every binary format does early on.
-    if bytes.contains(&0) {
+    text(bytes).unwrap_or_else(|| {
         let note = t!("viewer-no-preview");
-        return Loaded::Card(card(path, Some(&meta), Some(note)), false);
+        Loaded::Card(card(path, Some(&meta), Some(note)), false)
+    })
+}
+
+/// [`read`] for the item at `path` inside an archive, which never opens
+/// `path` itself: a folder's card counts what it holds, a picture is its
+/// copy in the temporary folder, and a file's start is read from the archive.
+/// A picture bigger than [`MAX_PICTURE_COPY`], or whose size the archive
+/// doesn't record, gets its card instead.
+fn read_inside(path: &Path) -> Loaded {
+    let entry = match archive::entry(path) {
+        Ok(entry) => entry,
+        Err(e) => return Loaded::Card(card(path, None, Some(error_text(&e))), false),
+    };
+    let card = |note| Loaded::Card(entry_card(&entry, note), false);
+    if entry.is_dir {
+        return card(match archive::count(path) {
+            Ok((count, bytes)) => t!("viewer-contents", count = count, size = format_size(bytes)),
+            Err(e) => error_text(&e),
+        });
+    }
+    if is_picture(path) {
+        if !entry.size_known || entry.size > MAX_PICTURE_COPY {
+            return card(t!("viewer-extract-first"));
+        }
+        return archive::local_copy(path).map_or_else(|e| card(error_text(&e)), Loaded::Picture);
+    }
+    match archive::read_start(path, MAX_BYTES + 1) {
+        Ok(bytes) => text(bytes).unwrap_or_else(|| card(t!("viewer-no-preview"))),
+        Err(e) => card(error_text(&e)),
+    }
+}
+
+/// `bytes`, the start of a file, as text cut to [`MAX_BYTES`] and
+/// [`MAX_LINES`]; `None` when they hold a NUL byte, which text never does
+/// and nearly every binary format does early on.
+fn text(mut bytes: Vec<u8>) -> Option<Loaded> {
+    if bytes.contains(&0) {
+        return None;
     }
     let mut cut_short = bytes.len() > MAX_BYTES;
     bytes.truncate(MAX_BYTES);
@@ -560,7 +614,53 @@ fn read(path: &Path) -> Loaded {
         text.truncate(end);
         cut_short = true;
     }
-    Loaded::Text(text, cut_short)
+    Some(Loaded::Text(text, cut_short))
+}
+
+/// The size the title gives for `path`: a file's, unpacked for one inside an
+/// archive; `None` for a folder or a size the archive doesn't record.
+fn size(path: &Path) -> Option<u64> {
+    if inside_archive(path) {
+        let entry = archive::entry(path).ok()?;
+        return (!entry.is_dir && entry.size_known).then_some(entry.size);
+    }
+    path.metadata()
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+}
+
+/// Whether `path` leads inside an archive. An archive file itself is a file
+/// on disk.
+fn inside_archive(path: &Path) -> bool {
+    archive::boundary(path).is_some_and(|(_, inner)| !inner.as_os_str().is_empty())
+}
+
+fn is_picture(path: &Path) -> bool {
+    extension(path).is_some_and(|ext| PICTURES.contains(&ext.as_str()))
+}
+
+/// The card for `entry`, an item inside an archive, with `note` under its rows.
+fn entry_card(entry: &Entry, note: String) -> Card {
+    let kind = if entry.is_dir {
+        "viewer-folder"
+    } else {
+        "viewer-file"
+    };
+    let mut rows = vec![
+        ("viewer-name", entry.name.clone()),
+        ("viewer-kind", t!(kind)),
+    ];
+    if !entry.is_dir && entry.size_known {
+        rows.push(("viewer-size", format_size(entry.size)));
+    }
+    if let Some(time) = entry.modified {
+        rows.push(("viewer-modified", format_time(time)));
+    }
+    Card {
+        rows,
+        note: Some(note),
+    }
 }
 
 /// The card for `path`, with `note` under its rows.

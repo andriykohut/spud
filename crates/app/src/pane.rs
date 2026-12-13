@@ -30,7 +30,7 @@ use gpui_kit::{
 #[cfg(any(windows, target_os = "linux"))]
 use raw_window_handle::HasWindowHandle as _;
 use spud_core::{
-    Entry, Marks, Sort, SortBy, bulk,
+    Entry, Marks, Sort, SortBy, archive, bulk,
     drives::space,
     find_prefix, format_modified, format_size, goto,
     history::{History, Step, Way},
@@ -108,6 +108,31 @@ actions!(
         RevealInFileManager
     ]
 );
+
+/// The commands that would change the folder they run in, or that copy out
+/// of it. Inside an archive the menus grey them out and the palette draws
+/// them quiet; run anyway, by their keys or from the palette, they only say
+/// why in the note (see [`Pane::refuse_in_archive`]).
+pub const CHANGES: &[&dyn Action] = &[
+    &Delete,
+    &DeletePermanently,
+    &Rename,
+    &NewFolder,
+    &workspace::MoveTo,
+    &workspace::CutFiles,
+    &workspace::PasteFiles,
+    #[cfg(target_os = "macos")]
+    &workspace::MoveHere,
+    // Copying out of an archive takes extracting, which spud can't do yet; dragging out is refused
+    // for the same reason (see `Files::dragged`).
+    &workspace::CopyTo,
+    &workspace::CopyFiles,
+];
+
+/// Whether `action` is one of [`CHANGES`].
+pub fn changes(action: &dyn Action) -> bool {
+    CHANGES.iter().any(|change| change.partial_eq(action))
+}
 
 /// The key for [`RevealInFileManager`]: VS Code's and Zed's.
 const REVEAL_KEY: &str = if cfg!(target_os = "macos") {
@@ -293,6 +318,9 @@ struct Files {
     /// for names: what the pane knows and the rows are drawn from.
     cursor: Option<usize>,
     active: bool,
+    /// Whether the folder is inside an archive, which nothing changes or
+    /// drags out of.
+    in_archive: bool,
     /// Whether each name has its kind's icon before it, and is drawn in its
     /// kind's colour, as the settings say.
     icons: bool,
@@ -491,6 +519,7 @@ impl TableDelegate for Files {
         if col_ix > 0 {
             let text = match col_ix {
                 1 if e.is_dir => String::new(),
+                1 if !e.size_known => String::new(),
                 // The column's header says it's a size, so plain bytes go without a unit.
                 1 if e.size < 1024 => e.size.to_string(),
                 1 => format_size(e.size),
@@ -864,19 +893,22 @@ impl TableDelegate for Files {
                 return;
             }
             table.delegate_mut().press = None;
-            let paths = table
+            let paths: Vec<PathBuf> = table
                 .delegate()
                 .dragged(row)
                 .map(|e| e.path.clone())
                 .collect();
+            if paths.is_empty() {
+                return;
+            }
             let pane = table.delegate().pane.clone();
             start_drag_out(paths, pane, window, cx);
         }));
         // Elsewhere GPUI runs the drag and hands the files to macOS or Wayland once it leaves the
         // window; on X11 the pane takes it from there (see `Pane::drag_out_of_window`).
         #[cfg(not(windows))]
-        let row = row
-            .on_drag(
+        let row = row.when(!self.in_archive, |row| {
+            row.on_drag(
                 DraggedRows {
                     table: cx.entity().downgrade(),
                     row: row_ix,
@@ -907,7 +939,8 @@ impl TableDelegate for Files {
                     .dragged(dragged.row)
                     .map(|e| (e.path.clone(), e.is_dir));
                 Some(ExternalDragPayload::Files(FileDragPaths::new(paths)))
-            });
+            })
+        });
         row
     }
 
@@ -919,10 +952,12 @@ impl TableDelegate for Files {
 /// The right-click menu for the rows of `files`, whose commands act on the
 /// marks or the cursor row as their keys do: empty (so not shown) while a name
 /// is being edited, when a right-click in the name field gets the field's own.
+/// Inside an archive the [`CHANGES`] are greyed out.
 fn row_menu(files: &Files, menu: PopupMenu, cx: &App) -> PopupMenu {
     let (Some(focus), None) = (&files.focus, &files.rename) else {
         return menu;
     };
+    let archive = files.in_archive;
     menu.action_context(focus.clone())
         .menu(t!("cmd-open"), Box::new(Open))
         .when(Store::get(cx).switch(&TABS), |menu| {
@@ -935,38 +970,43 @@ fn row_menu(files: &Files, menu: PopupMenu, cx: &App) -> PopupMenu {
             Box::new(RevealInFileManager),
         )
         .separator()
-        .menu(
+        .menu_with_disabled(
             t!("cmd-copy-to-the-other-pane"),
             Box::new(workspace::CopyTo),
+            archive,
         )
-        .menu(
+        .menu_with_disabled(
             t!("cmd-move-to-the-other-pane"),
             Box::new(workspace::MoveTo),
+            archive,
         )
         .separator()
-        .menu(t!("cmd-copy"), Box::new(workspace::CopyFiles))
-        .menu(t!("cmd-cut"), Box::new(workspace::CutFiles))
-        .menu(t!("cmd-paste"), Box::new(workspace::PasteFiles))
+        .menu_with_disabled(t!("cmd-copy"), Box::new(workspace::CopyFiles), archive)
+        .menu_with_disabled(t!("cmd-cut"), Box::new(workspace::CutFiles), archive)
+        .menu_with_disabled(t!("cmd-paste"), Box::new(workspace::PasteFiles), archive)
         .menu(t!("cmd-copy-full-paths"), Box::new(workspace::CopyPaths))
         .separator()
-        .menu(t!("cmd-rename"), Box::new(Rename))
-        .menu(t!("cmd-delete"), Box::new(Delete))
+        .menu_with_disabled(t!("cmd-rename"), Box::new(Rename), archive)
+        .menu_with_disabled(t!("cmd-delete"), Box::new(Delete), archive)
         .item(
             PopupMenuItem::new(t!("cmd-delete-permanently"))
                 .action(Box::new(DeletePermanently))
-                .danger(),
+                .danger()
+                .disabled(archive),
         )
 }
 
 /// The right-click menu for the folder `files` shows, past its last row: empty
-/// (so not shown) while a name is being edited.
+/// (so not shown) while a name is being edited. Inside an archive the
+/// [`CHANGES`] are greyed out.
 fn folder_menu(files: &Files, menu: PopupMenu) -> PopupMenu {
     let (Some(focus), None) = (&files.focus, &files.rename) else {
         return menu;
     };
+    let archive = files.in_archive;
     menu.action_context(focus.clone())
-        .menu(t!("cmd-new-folder"), Box::new(NewFolder))
-        .menu(t!("cmd-paste"), Box::new(workspace::PasteFiles))
+        .menu_with_disabled(t!("cmd-new-folder"), Box::new(NewFolder), archive)
+        .menu_with_disabled(t!("cmd-paste"), Box::new(workspace::PasteFiles), archive)
         .separator()
         .menu(t!("cmd-show-or-hide-hidden-files"), Box::new(ToggleHidden))
         .menu(t!("cmd-refresh"), Box::new(Refresh))
@@ -996,10 +1036,12 @@ fn kind_look(kind: Kind, cx: &App) -> (&'static [u8], &'static str, Option<Hsla>
 
 impl Files {
     /// The items a drag from `row` takes: the marked ones when `row` is
-    /// marked, or else `row` alone.
+    /// marked, or else `row` alone; none inside an archive.
     fn dragged(&self, row: usize) -> impl Iterator<Item = &Entry> {
         let marked = self.marks.is_marked(row);
-        let rows: Vec<usize> = if marked {
+        let rows: Vec<usize> = if self.in_archive {
+            Vec::new()
+        } else if marked {
             self.marks.marked().collect()
         } else {
             vec![row]
@@ -1149,6 +1191,29 @@ enum Bar {
         sources: Vec<PathBuf>,
         on_clash: Clash,
     },
+    /// Asking the password of `archive`, an archive as shown, to do `then`
+    /// with; `wrong` once a password tried wasn't it.
+    Password {
+        archive: PathBuf,
+        then: Then,
+        wrong: bool,
+    },
+}
+
+/// What the password bar does once it's given the right password.
+pub(crate) enum Then {
+    /// Lists the place, which runs through the archive.
+    List(PathBuf),
+    /// Opens the file inside the archive in its app.
+    Open(PathBuf),
+    /// Opens the items inside the archive in the app `choice` stands for, as
+    /// [`workspace::open_in`] does.
+    OpenWith {
+        paths: Vec<PathBuf>,
+        choice: crate::open_with::Choice,
+    },
+    /// Previews the cursor's item.
+    Preview,
 }
 
 /// The path bar's text field while a path is being typed to go to.
@@ -1295,6 +1360,13 @@ pub struct Pane {
     /// Free bytes on the shown folder's drive, read with each listing;
     /// `None` until read, or where the OS doesn't say.
     free: Option<u64>,
+    /// What [`Pane::archive`] gives, read with each listing.
+    archive: Option<PathBuf>,
+    /// The files inside an archive being copied to the temporary folder to
+    /// open (see [`Pane::copy_out`]).
+    copying: HashSet<PathBuf>,
+    /// The window the pane is in, for opening the password bar from a listing.
+    window: AnyWindowHandle,
     /// Where copies and moves go to run.
     jobs: Entity<Jobs>,
     /// Tells [`watch`]'s thread which folder to watch.
@@ -1348,6 +1420,7 @@ impl Pane {
             cut: HashSet::new(),
             cursor: None,
             active: false,
+            in_archive: false,
             icons: true,
             colours: false,
             name_width: px(360.),
@@ -1475,6 +1548,10 @@ impl Pane {
             dropping: None,
             show_hidden: Store::get(cx).switch(&SHOW_HIDDEN),
             free: None,
+            archive: None,
+            copying: HashSet::new(),
+            // Not `window.window_handle()`, which on Windows and Linux is raw-window-handle's.
+            window: Window::window_handle(window),
             jobs,
             watching,
             stale: false,
@@ -1529,6 +1606,28 @@ impl Pane {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The innermost archive the shown place is inside, as spud shows it
+    /// (`D:\dl\outer.zip\inner.zip` for `D:\dl\outer.zip\inner.zip\docs`), or
+    /// the outermost when an archive on the way can't be read, as of the last
+    /// listing; `None` outside archives.
+    pub fn archive(&self) -> Option<&Path> {
+        self.archive.as_deref()
+    }
+
+    /// Where the open password bar leads once given the password: the place
+    /// it lists, the file it opens, the first of the items it opens in
+    /// another app, or for a preview the archive; `None` while it isn't open.
+    pub(crate) fn password_place(&self) -> Option<&Path> {
+        match &self.bar {
+            Some((Bar::Password { archive, then, .. }, _)) => Some(match then {
+                Then::List(path) | Then::Open(path) => path,
+                Then::OpenWith { paths, .. } => paths.first()?,
+                Then::Preview => archive,
+            }),
+            _ => None,
+        }
     }
 
     /// Where a job started from this pane now would come from: the pane and
@@ -1638,10 +1737,10 @@ impl Pane {
         }
     }
 
-    /// Opens the folder in row `row`, if it is one, in a new tab.
+    /// Opens the folder or archive in row `row`, if it is one, in a new tab.
     fn open_in_new_tab_at(&mut self, row: usize, cx: &mut Context<Self>) {
         let entry = self.table.read(cx).delegate().entries.get(row);
-        if let Some(path) = entry.filter(|e| e.is_dir).map(|e| e.path.clone()) {
+        if let Some(path) = entry.filter(|e| goes_in(e)).map(|e| e.path.clone()) {
             self.open_tab(path, None, cx);
         }
     }
@@ -1725,27 +1824,27 @@ impl Pane {
                 let up = match &result {
                     Err(e) if gone(e) => nearest_existing_parent(&dir),
                     _ => None,
-                };
-                (result, up, space(&dir).map(|s| s.free))
+                }
+                .map(|up| (removed_note(&dir, &up), up));
+                (result, up, space(&dir).map(|s| s.free), archive_of(&dir))
             }
         });
         self._refresh = cx.spawn(async move |this, cx| {
-            let (result, up, free) = listing.await;
+            let (result, up, free, archive) = listing.await;
             this.update(cx, |this, cx| {
                 // A folder opened meanwhile has a listing of its own coming.
                 if this.dir != dir || this.table.read(cx).delegate().loading {
                     return;
                 }
                 // A folder that couldn't be listed before wasn't seen to go.
-                if let Some(up) = up.filter(|_| this.error.is_none()) {
-                    let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
+                if let Some((note, up)) = up.filter(|_| this.error.is_none()) {
                     this.navigate(up, None, HashSet::new(), cx);
-                    this.set_note(t!("note-folder-removed", name = &*name), cx);
+                    this.set_note(note, cx);
                     return;
                 }
                 // A copy that fills the drive changes nothing else here.
-                if this.free != free {
-                    this.free = free;
+                if (&this.free, &this.archive) != (&free, &archive) {
+                    (this.free, this.archive) = (free, archive);
                     cx.notify();
                 }
                 let shown = &this.table.read(cx).delegate().entries;
@@ -1876,12 +1975,16 @@ impl Pane {
     }
 
     /// Copies the files dragged over the pane, now dropped, where they were
-    /// shown to go: a job per folder they come from.
+    /// shown to go: a job per folder they come from. Inside an archive the
+    /// note says it can't be changed instead.
     fn take_drop(&mut self, cx: &mut Context<Self>) {
         let Some(dropping) = self.dropping.take() else {
             return;
         };
         cx.notify();
+        if self.refuse_in_archive(cx) {
+            return;
+        }
         let DropTarget { folder, going, .. } = self.drop_target(&dropping, cx);
         for (_, sources) in by_folder(going) {
             let dests: Vec<PathBuf> = sources
@@ -1975,7 +2078,11 @@ impl Pane {
         let tab = self.shown_tab();
         let found = cx.background_executor().spawn({
             let dirs = dirs.clone();
-            async move { dirs.iter().position(|dir| dir.is_dir()) }
+            // A place inside an archive counts as there while its archive file is.
+            async move {
+                dirs.iter()
+                    .position(|dir| dir.is_dir() || archive::boundary(dir).is_some())
+            }
         });
         self._travel = cx.spawn(async move |this, cx| {
             let found = found.await;
@@ -2007,7 +2114,8 @@ impl Pane {
         let tab = self.shown_tab();
         let there = cx.background_executor().spawn({
             let dir = dir.clone();
-            async move { dir.is_dir() }
+            // A place inside an archive counts as there while its archive file is.
+            async move { dir.is_dir() || archive::boundary(&dir).is_some() }
         });
         self._travel = cx.spawn(async move |this, cx| {
             let there = there.await;
@@ -2106,7 +2214,10 @@ impl Pane {
     /// Lists `dir` on a background thread, then selects the entry at
     /// `select`, or else row `row`, and marks the entries at `mark` once the
     /// listing arrives. With `up_if_gone`, a `dir` that's gone sends the pane
-    /// to its nearest existing parent, or the home folder, saying so.
+    /// to its nearest existing parent, or the home folder, saying so. A `dir`
+    /// inside an archive that needs a password not given yet shows the folder
+    /// holding that archive instead, and asks for the password (see
+    /// [`Pane::land`]).
     fn list(
         &mut self,
         dir: PathBuf,
@@ -2116,6 +2227,7 @@ impl Pane {
         up_if_gone: bool,
         cx: &mut Context<Self>,
     ) {
+        let (target, window) = (dir.clone(), self.window);
         if dir != self.dir {
             self.table
                 .update(cx, |table, _| table.delegate_mut().visual = None);
@@ -2132,25 +2244,41 @@ impl Pane {
         });
         let (sort, show_hidden) = (self.sort(cx), self.show_hidden);
         let collation = sort::collation();
-        let name = folder_name(&dir);
         let listing = cx.background_executor().spawn(async move {
             let result = list_dir(&dir, sort, show_hidden);
             let up = match &result {
                 Err(e) if up_if_gone && gone(e) => nearest_existing_parent(&dir),
                 _ => None,
-            };
-            (result, up, space(&dir).map(|s| s.free))
+            }
+            .map(|up| (removed_note(&dir, &up), up));
+            (result, up, space(&dir).map(|s| s.free), archive_of(&dir))
         });
         // Replacing the task drops (cancels) any listing still in flight.
         self._load = cx.spawn(async move |this, cx| {
-            let (result, up, free) = listing.await;
+            let (result, up, free, archive) = listing.await;
+            let landing = match result.as_ref().map_err(archive::problem) {
+                Err(Some(archive::Problem::NeedsPassword(locked))) => locked
+                    .parent()
+                    .map(|folder| (folder.to_path_buf(), locked.clone())),
+                _ => None,
+            };
+            if let Some((folder, locked)) = landing {
+                cx.update_window(window, |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        this.land(folder, &locked, &target, cx);
+                        this.ask_password(locked, Then::List(target), window, cx);
+                    })
+                })
+                .ok();
+                return;
+            }
             this.update(cx, |this, cx| {
-                if let Some(up) = up {
+                if let Some((note, up)) = up {
                     this.navigate(up, None, HashSet::new(), cx);
-                    this.set_note(t!("note-folder-removed", name = &*name), cx);
+                    this.set_note(note, cx);
                     return;
                 }
-                this.free = free;
+                (this.free, this.archive) = (free, archive);
                 let in_order = this.in_order(sort, &collation, cx);
                 this.show(result, in_order, select, row, mark, cx);
                 if mem::take(&mut this.stale) {
@@ -2159,6 +2287,30 @@ impl Pane {
             })
             .ok();
         });
+    }
+
+    /// Shows `folder` with the cursor on `archive`, the archive in it whose
+    /// password listing `target` needs, in `target`'s stead: the shown tab's
+    /// place becomes `folder`, with no new step in its history. A step back
+    /// to `folder` itself, which going back would stay put on, is taken back,
+    /// leaving `target` ahead. Each landing goes up, so one under another
+    /// locked archive lands further up and never comes back down.
+    fn land(&mut self, folder: PathBuf, archive: &Path, target: &Path, cx: &mut Context<Self>) {
+        let history = &mut self.tabs[self.shown].history;
+        if history
+            .steps(Way::Back)
+            .next()
+            .is_some_and(|step| step.dir == folder)
+        {
+            let ahead = Step {
+                dir: target.to_path_buf(),
+                select: None,
+                row: None,
+            };
+            history.go(Way::Back, 0, ahead);
+        }
+        let select = Some(archive.to_path_buf());
+        self.list(folder, select, None, HashSet::new(), false, cx);
     }
 
     /// Shows the listing `result` as the folder's rows, or its error, with the
@@ -2225,7 +2377,7 @@ impl Pane {
         cx.notify();
     }
 
-    fn open(&mut self, _: &Open, _: &mut Window, cx: &mut Context<Self>) {
+    fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
         let table = self.table.read(cx);
         let Some(entry) = table
             .selected_row()
@@ -2233,9 +2385,11 @@ impl Pane {
         else {
             return;
         };
-        let (path, is_dir) = (entry.path.clone(), entry.is_dir);
-        if is_dir {
+        let path = entry.path.clone();
+        if goes_in(entry) {
             self.navigate(path, None, HashSet::new(), cx);
+        } else if self.archive.is_some() {
+            self.open_copy(path, window, cx);
         } else {
             let opened = crate::opener::open(&path, cx);
             cx.spawn(async move |this, cx| {
@@ -2248,11 +2402,88 @@ impl Pane {
         }
     }
 
-    /// Shows the first of the [`Pane::targets`] in the system's file manager.
-    fn reveal(&mut self, _: &RevealInFileManager, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.targets(cx).first() {
-            crate::opener::reveal(path, cx);
+    /// Opens the file at `path` inside the shown archive in its app, from its
+    /// copy in the temporary folder (see [`Pane::copy_out`]); the note says
+    /// the copy is temporary. An archive that needs a password not given yet
+    /// opens the password bar instead, which opens the file once it's given.
+    fn open_copy(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, archive) = (file_name(&path), self.archive.as_deref().map(file_name));
+        let Some(copied) = self.copy_out(vec![path.clone()], cx) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let copied = copied.await;
+            let opened = this.update_in(cx, |this, window, cx| match copied {
+                Ok(copies) => Some(crate::opener::open(&copies[0], cx)),
+                Err(e) => {
+                    match archive::problem(&e) {
+                        Some(archive::Problem::NeedsPassword(archive)) => {
+                            this.ask_password(archive.clone(), Then::Open(path), window, cx);
+                        }
+                        _ => this.set_note(error_text(&e), cx),
+                    }
+                    None
+                }
+            });
+            let Ok(Some(opened)) = opened else {
+                return;
+            };
+            let note = if opened.await {
+                t!("note-opened-copy", name = archive.unwrap_or_default())
+            } else {
+                t!("note-no-app-opened", name = name)
+            };
+            this.update(cx, |this, cx| this.set_note(note, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Copies `paths`, files inside the shown archive, to the temporary
+    /// folder off the UI thread, the note saying so meanwhile; the task gives
+    /// the copies. `None`, doing nothing, while any of them is still being
+    /// copied for an earlier open.
+    pub(crate) fn copy_out(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<io::Result<Vec<PathBuf>>>> {
+        if paths.iter().any(|path| self.copying.contains(path)) {
+            return None;
         }
+        self.copying.extend(paths.iter().cloned());
+        let note = match paths.as_slice() {
+            [one] => t!("note-extracting", name = folder_name(one)),
+            many => t!("note-extracting-many", count = many.len()),
+        };
+        self.set_note(note.clone(), cx);
+        let copied = cx.background_executor().spawn({
+            let paths = paths.clone();
+            async move { paths.iter().map(|p| archive::local_copy(p)).collect() }
+        });
+        Some(cx.spawn(async move |this, cx| {
+            let copies = copied.await;
+            this.update(cx, |this, cx| {
+                for path in &paths {
+                    this.copying.remove(path);
+                }
+                this.take_back_note(&note, cx);
+            })
+            .ok();
+            copies
+        }))
+    }
+
+    /// Shows the first of the [`Pane::targets`] in the system's file manager;
+    /// inside an archive, the archive file on disk it is in.
+    fn reveal(&mut self, _: &RevealInFileManager, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.targets(cx).into_iter().next() else {
+            return;
+        };
+        let path = match self.archive {
+            Some(_) => archive::boundary(&path).map_or(path, |(file, _)| file),
+            None => path,
+        };
+        crate::opener::reveal(&path, cx);
     }
 
     /// The paths an operation applies to: the visual range's entries in
@@ -2372,6 +2603,9 @@ impl Pane {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_in_archive(cx) {
+            return;
+        }
         let paths = self.targets(cx);
         self.run_delete(paths, ops::Delete::ToTrash, false, window, cx);
     }
@@ -2382,6 +2616,9 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_in_archive(cx) {
+            return;
+        }
         let paths = self.targets(cx);
         if paths.is_empty() {
             return;
@@ -2613,6 +2850,17 @@ impl Pane {
         cx.notify();
     }
 
+    /// Whether the pane is inside an archive, which nothing changes; if so,
+    /// the note says it can't be changed.
+    pub fn refuse_in_archive(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(archive) = self.archive() else {
+            return false;
+        };
+        let note = archive::read_only(archive);
+        self.set_note(note, cx);
+        true
+    }
+
     /// Clears the status note if it still says `note`.
     pub fn take_back_note(&mut self, note: &str, cx: &mut Context<Self>) {
         if self.note.as_deref() == Some(note) {
@@ -2746,8 +2994,9 @@ impl Pane {
     }
 
     /// Goes where the typed path, or the picked suggestion, leads: into a
-    /// folder, or to a file's folder with the cursor on the file. Says so
-    /// next to the field when it leads nowhere.
+    /// folder, an archive or a folder inside one, or to a file's folder, on
+    /// disk or inside an archive, with the cursor on the file. Says so next
+    /// to the field when it leads nowhere.
     fn confirm_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(go_to) = &mut self.go_to else {
             return;
@@ -2762,7 +3011,14 @@ impl Pane {
         };
         let kind = cx.background_executor().spawn({
             let path = path.clone();
-            async move { std::fs::metadata(&path).map(|m| m.is_dir()).ok() }
+            async move {
+                // Inside an archive a file is gone to as on disk, and anything else gone into: an
+                // archive in it, its top, and what can't be read, whose listing then says why.
+                if archive::boundary(&path).is_some() {
+                    return Some(archive::entry(&path).map_or(true, |entry| goes_in(&entry)));
+                }
+                std::fs::metadata(&path).map(|m| m.is_dir()).ok()
+            }
         });
         go_to._lookup = cx.spawn_in(window, async move |this, cx| {
             let is_dir = kind.await;
@@ -2801,10 +3057,11 @@ impl Pane {
 
     /// Opens the rename field in the cursor row with the name selected up to
     /// its extension; with several items marked, leaves it to the workspace
-    /// to list their names.
+    /// to list their names. Inside an archive the note says it can't be
+    /// changed instead.
     fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
         // A running operation reloads the rows when it finishes, which would move the field.
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.refuse_in_archive(cx) {
             return;
         }
         if self.targets(cx).len() > 1 {
@@ -2880,8 +3137,101 @@ impl Pane {
     }
 
     fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_in_archive(cx) {
+            return;
+        }
         self.bar = Some((Bar::NewFolder, self.open_field("", 0..0, window, cx)));
         cx.notify();
+    }
+
+    /// Opens the password bar, in place of any field open, asking the
+    /// password of `archive`, an archive as shown, then does `then` once the
+    /// right one is given. Esc, or the focus leaving the bar, gives up.
+    pub(crate) fn ask_password(
+        &mut self,
+        archive: PathBuf,
+        then: Then,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // An open field losing the focus to this one would close every field, this one too.
+        self.close_fields(cx);
+        let input = self.open_field("", 0..0, window, cx);
+        input.update(cx, |input, cx| input.set_masked(true, window, cx));
+        self.bar = Some((
+            Bar::Password {
+                archive,
+                then,
+                wrong: false,
+            },
+            input,
+        ));
+        cx.notify();
+    }
+
+    /// Tries the password typed in the password bar off the UI thread. The
+    /// right one closes the bar and does what it was asked for; a wrong one
+    /// empties the field and says so; an error closes the bar and shows as
+    /// a note.
+    fn try_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((Bar::Password { archive, .. }, input)) = &self.bar else {
+            return;
+        };
+        let password = input.read(cx).value().to_string();
+        if password.is_empty() {
+            return;
+        }
+        let archive = archive.clone();
+        let tried = cx
+            .background_executor()
+            .spawn(async move { archive::try_password(&archive, &password) });
+        let field = input.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let tried = tried.await;
+            this.update_in(cx, |this, window, cx| {
+                // The bar closed, or another opened, meanwhile.
+                let Some((Bar::Password { wrong, .. }, input)) = &mut this.bar else {
+                    return;
+                };
+                if *input != field {
+                    return;
+                }
+                match tried {
+                    Ok(true) => {
+                        let Some((Bar::Password { then, .. }, _)) = this.bar.take() else {
+                            return;
+                        };
+                        this.cancel_field(&CancelField, window, cx);
+                        match then {
+                            Then::List(place) => this.navigate(place, None, HashSet::new(), cx),
+                            Then::Open(file) => this.open_copy(file, window, cx),
+                            Then::OpenWith { paths, choice } => {
+                                // `open_in` reads the pane, which can't be read while it's
+                                // being updated here.
+                                let pane = cx.entity();
+                                window.defer(cx, move |window, cx| {
+                                    workspace::open_in(pane, paths, choice, window, cx);
+                                });
+                            }
+                            Then::Preview => {
+                                window.dispatch_action(workspace::QuickView.boxed_clone(), cx);
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        *wrong = true;
+                        field.update(cx, |input, cx| input.set_value("", window, cx));
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.cancel_field(&CancelField, window, cx);
+                        this.set_note(error_text(&e), cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A focused text field holding `text` with `selected` selected. Focus
@@ -2964,6 +3314,10 @@ impl Pane {
                 self.jobs.update(cx, |jobs, cx| {
                     jobs.add(how, sources, dests, on_clash, origin, cx);
                 });
+                return;
+            }
+            Some((Bar::Password { .. }, _)) => {
+                self.try_password(window, cx);
                 return;
             }
             None => {}
@@ -3157,20 +3511,26 @@ impl Render for Pane {
         let count = files.entries.len();
         let (summary, marked) = match (files.range(table.selected_row()), files.marks.count()) {
             (Some(range), _) => {
-                let size = range.clone().map(|ix| files.entries[ix].size).sum();
-                let n = range.count();
-                let size = format_size(size);
-                (t!("pane-in-range", count = n, size = size), true)
+                let n = range.clone().count();
+                let summary = match total_size(range.map(|ix| &files.entries[ix])) {
+                    Some(size) => t!("pane-in-range", count = n, size = size),
+                    None => t!("pane-in-range-no-size", count = n),
+                };
+                (summary, true)
             }
             (None, 0) => {
-                let files = files.entries.iter().filter(|e| !e.is_dir);
-                let size = format_size(files.map(|e| e.size).sum());
-                (t!("pane-listed", count = count, size = size), false)
+                let summary = match total_size(files.entries.iter().filter(|e| !e.is_dir)) {
+                    Some(size) => t!("pane-listed", count = count, size = size),
+                    None => t!("pane-items", count = count),
+                };
+                (summary, false)
             }
             (None, marked) => {
-                let size = files.marks.marked().map(|ix| files.entries[ix].size).sum();
-                let size = format_size(size);
-                (t!("pane-marked", count = marked, size = size), true)
+                let summary = match total_size(files.marks.marked().map(|ix| &files.entries[ix])) {
+                    Some(size) => t!("pane-marked", count = marked, size = size),
+                    None => t!("pane-marked-no-size", count = marked),
+                };
+                (summary, true)
             }
         };
         let position = match table.selected_row() {
@@ -3179,11 +3539,11 @@ impl Render for Pane {
         };
         let cursor = table.selected_row();
         // Files dragged over the pane, while a drag is on: a drag that ended elsewhere may not
-        // have said so here.
+        // have said so here. Nothing can be dropped inside an archive.
         let drop_to = self
             .dropping
             .as_ref()
-            .filter(|_| cx.has_active_drag())
+            .filter(|_| cx.has_active_drag() && self.archive.is_none())
             .map(|dropping| self.drop_target(dropping, cx));
         let drop_row = drop_to.as_ref().and_then(|to| to.row);
         let found = self.find_text(cx);
@@ -3195,6 +3555,7 @@ impl Render for Pane {
                 t!("pane-drop-copy", what = what(&to.going), name = name)
             }
         });
+        let in_archive = self.archive.is_some();
         let settings = Store::get(cx);
         let (icons, colours) = (settings.switch(&ICONS), settings.switch(&COLOUR_BY_KIND));
         let scaled = |pixels: f32| ink::scaled_px(pixels, window);
@@ -3227,6 +3588,7 @@ impl Render for Pane {
             let files = table.delegate_mut();
             files.cursor = cursor;
             files.active = active;
+            files.in_archive = in_archive;
             files.icons = icons;
             files.colours = colours;
             files.drop_row = drop_row;
@@ -3288,6 +3650,16 @@ impl Render for Pane {
         }
         let last = parts.len() - 1;
         // The status's summary and free space, which take only the room the rest of it leaves.
+        // Inside an archive, which nothing can be put into, the summary names the archive instead
+        // of telling the free space.
+        let summary = match self.archive() {
+            Some(archive) => t!(
+                "pane-in-archive",
+                count = summary,
+                name = file_name(archive)
+            ),
+            None => summary,
+        };
         let summary = div()
             .id("pane-summary")
             .min_w_0()
@@ -3296,7 +3668,7 @@ impl Render for Pane {
             .when(marked, |summary| summary.text_color(theme.yellow))
             .child(summary)
             .test_support();
-        let free = self.free.map(|free| {
+        let free = self.free.filter(|_| self.archive.is_none()).map(|free| {
             let free = t!("pane-free", size = format_size(free));
             div()
                 .id("pane-free")
@@ -3615,7 +3987,7 @@ impl Render for Pane {
                     Some((bar, input)) => {
                         let (label, message, on_clash) = match bar {
                             Bar::NewFolder => (
-                                t!("cmd-new-folder"),
+                                t!("cmd-new-folder").into_any_element(),
                                 problem(input, cx, |name| ops::new_folder_problem(&self.dir, name))
                                     .map(Message::Problem),
                                 None,
@@ -3625,10 +3997,23 @@ impl Render for Pane {
                                 sources,
                                 on_clash,
                             } => (
-                                transfer_label(*how, sources),
+                                transfer_label(*how, sources).into_any_element(),
                                 transfer_message(input, sources, &self.dir, cx),
                                 Some(*on_clash),
                             ),
+                            Bar::Password { archive, wrong, .. } => {
+                                let question = if *wrong {
+                                    t!("archive-wrong-password")
+                                } else {
+                                    t!("archive-needs-password", name = file_name(archive))
+                                };
+                                let label = div()
+                                    .id("pane-password")
+                                    .aria_label(question.clone())
+                                    .child(question)
+                                    .test_support();
+                                (label.into_any_element(), None, None)
+                            }
                         };
                         h_flex()
                             .id("pane-bar")
@@ -4089,6 +4474,20 @@ pub(crate) fn tab_name(dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Whether opening `entry` goes into it as into a folder: a folder, or an
+/// archive spud can read.
+fn goes_in(entry: &Entry) -> bool {
+    entry.is_dir || archive::Format::of(&entry.name).is_some()
+}
+
+/// The innermost archive the place `dir` is inside, as spud shows it, or the
+/// outermost when an archive on the way to it can't be read; `None` outside
+/// archives. May read the archives on the way.
+fn archive_of(dir: &Path) -> Option<PathBuf> {
+    let (outermost, _) = archive::boundary(dir)?;
+    Some(archive::shown_archive(dir).unwrap_or(outermost))
+}
+
 /// The nearest folder above `dir` that's still there, or the home folder.
 fn nearest_existing_parent(dir: &Path) -> Option<PathBuf> {
     dir.ancestors()
@@ -4164,7 +4563,8 @@ enum Message {
     Note(String),
 }
 
-/// A text field for a file or folder name or a path, with `message` next to it.
+/// A text field for a file or folder name, a path or a password, with
+/// `message` next to it.
 fn name_field(input: &Entity<InputState>, message: Option<Message>, cx: &App) -> Div {
     let theme = cx.theme();
     h_flex()
@@ -4179,6 +4579,7 @@ fn name_field(input: &Entity<InputState>, message: Option<Message>, cx: &App) ->
             };
             div()
                 .id(id)
+                .aria_label(text.clone())
                 .flex_none()
                 .text_color(color)
                 .child(text)
@@ -4241,6 +4642,33 @@ pub fn what(paths: &[PathBuf]) -> String {
         ),
         many => t!("pane-items", count = many.len()),
     }
+}
+
+/// The note saying what went from under `dir` when the pane goes up to `up`
+/// for it: the archive file, when an archive `dir` was inside is no longer
+/// there, or else `dir` itself, as when the archive was rewritten without it.
+/// Checks the disk.
+fn removed_note(dir: &Path, up: &Path) -> String {
+    let gone = dir.ancestors().find(|a| a.parent() == Some(up));
+    let archive = gone.filter(|gone| {
+        let name = gone.file_name().unwrap_or_default().to_string_lossy();
+        archive::Format::of(&name).is_some() && !gone.exists()
+    });
+    match archive {
+        Some(archive) => t!("note-archive-removed", name = folder_name(archive)),
+        None => t!("note-folder-removed", name = folder_name(dir)),
+    }
+}
+
+/// The total size of `entries`, as the status line shows it, or `None` when
+/// one's size isn't known (see [`Entry::size_known`]).
+fn total_size<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Option<String> {
+    // Saturating: sizes inside an archive are what it records, which a hostile zip64 can make
+    // anything.
+    let sum = entries.into_iter().try_fold(0, |sum: u64, e| {
+        e.size_known.then(|| sum.saturating_add(e.size))
+    })?;
+    Some(format_size(sum))
 }
 
 /// How messages name the folder at `path`: its name, or the whole path for a drive's root.
@@ -4584,6 +5012,13 @@ mod tests {
             remembering: bool,
             settings: &str,
         ) -> Self {
+            // Copies extracted from archives go to a scratch folder rather than the user's cache
+            // folder; what earlier runs left there is cleared once per process.
+            static SESSION_ROOT: std::sync::Once = std::sync::Once::new();
+            SESSION_ROOT.call_once(|| {
+                archive::set_session_root(std::env::temp_dir().join("spud-tests"));
+                archive::clear_stale_temp();
+            });
             // The panes' watch threads wake them from outside the test's scheduler.
             cx.executor().allow_parking();
             let mut config = dir.clone().into_os_string();
@@ -5096,6 +5531,21 @@ mod tests {
                     let items = window.within("popup-menu").find_all_by_role(Role::MenuItem);
                     items
                         .iter()
+                        .filter_map(|item| item.label().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap()
+        }
+
+        /// The items of the open menu that are greyed out.
+        fn disabled_items(&mut self) -> Vec<String> {
+            self.cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let items = window.within("popup-menu").find_all_by_role(Role::MenuItem);
+                    items
+                        .iter()
+                        .filter(|item| item.disabled() == Some(true))
                         .filter_map(|item| item.label().map(str::to_owned))
                         .collect()
                 })
@@ -12977,5 +13427,721 @@ three
             ui.icons()
         );
         assert_eq!(ui.listed().len(), 8);
+    }
+
+    /// The bytes of a zip holding `items`, each a path inside it and its bytes.
+    fn zipped(items: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (name, data) in items {
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// Writes `dir/name`, a zip holding `items`, each a path inside it and its bytes.
+    fn zip_in(dir: &Path, name: &str, items: &[(&str, &[u8])]) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, zipped(items)).unwrap();
+        path
+    }
+
+    /// A fresh empty folder.
+    fn empty_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("spud-pane-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A fresh folder holding only `photos.zip`, which holds `2024/beach.jpg` and `notes.txt`.
+    fn photos_dir(name: &str) -> PathBuf {
+        let dir = empty_dir(name);
+        zip_in(
+            &dir,
+            "photos.zip",
+            &[("2024/beach.jpg", b"jpg"), ("notes.txt", b"hi")],
+        );
+        dir
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_zip_lists_what_is_inside(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, photos_dir("zip-enter"));
+        ui.press("enter");
+        assert_eq!(ui.listed(), ["2024", "notes.txt"]);
+        let status = ui.left("pane-summary");
+        assert!(status.contains("inside photos.zip, read-only"), "{status}");
+        assert_eq!(ui.left_bounds("pane-free"), None, "no free space is told");
+    }
+
+    #[gpui_kit::test]
+    fn the_status_line_inside_a_lone_bz2_leaves_out_the_size_it_does_not_know(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = empty_dir("status-lone-bz2");
+        // A lone .bz2 records no size, and listing it reads none of it.
+        fs::write(dir.join("notes.txt.bz2"), "").unwrap();
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("enter");
+        let inside = "inside notes.txt.bz2, read-only";
+        assert_eq!(ui.left("pane-summary"), format!("1 item · {inside}"));
+        ui.press("insert");
+        assert_eq!(ui.left("pane-summary"), format!("1 marked · {inside}"));
+    }
+
+    #[gpui_kit::test]
+    fn backspace_at_the_top_of_an_archive_leaves_it_onto_the_archive(cx: &mut TestAppContext) {
+        let dir = photos_dir("zip-leave");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter").press("backspace");
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+        assert_eq!(ui.targets(), ["photos.zip"]);
+    }
+
+    #[gpui_kit::test]
+    fn back_and_forward_go_in_and_out_of_an_archive(cx: &mut TestAppContext) {
+        let dir = photos_dir("zip-history");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter").press("enter");
+        assert_eq!(ui.listed(), ["beach.jpg"]);
+        ui.press(BACK).press(BACK);
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+        ui.press(FORWARD);
+        assert_eq!(
+            ui.left("pane-path"),
+            dir.join("photos.zip").display().to_string()
+        );
+        assert_eq!(ui.note(), "", "nothing on the way counts as gone");
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_an_archive_inside_an_archive_opens_it(cx: &mut TestAppContext) {
+        let dir = empty_dir("zip-nested");
+        let inner = zipped(&[("deep.txt", b"deep")]);
+        zip_in(&dir, "photos.zip", &[("inner.zip", &inner)]);
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter").press("enter");
+        assert_eq!(ui.listed(), ["deep.txt"]);
+        let shown = ui.cx.read(|cx| ui.pane.read(cx).dir().to_path_buf());
+        assert!(
+            shown.ends_with("photos.zip/inner.zip"),
+            "{}",
+            shown.display()
+        );
+        let status = ui.left("pane-summary");
+        assert!(status.contains("inside inner.zip, read-only"), "{status}");
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_rar_still_opens_it_in_its_app(cx: &mut TestAppContext) {
+        let dir = empty_dir("rar");
+        fs::write(dir.join("x.rar"), "").unwrap();
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter");
+        assert_eq!(crate::opener::opened(), [dir.join("x.rar")]);
+    }
+
+    #[gpui_kit::test]
+    fn an_archive_removed_while_inside_sends_the_pane_up(cx: &mut TestAppContext) {
+        let dir = photos_dir("zip-removed");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter").press("enter").watching();
+        fs::remove_file(dir.join("photos.zip")).unwrap();
+        assert!(ui.until(|ui| ui.left("pane-path") == dir.display().to_string()));
+        assert_eq!(ui.note(), t!("note-archive-removed", name = "photos.zip"));
+    }
+
+    #[gpui_kit::test]
+    fn an_archive_rewritten_without_the_folder_names_the_folder(cx: &mut TestAppContext) {
+        let dir = photos_dir("zip-rewritten");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter").press("enter").watching();
+        zip_in(&dir, "photos.zip", &[("notes.txt", b"hi")]);
+        assert!(ui.until(|ui| ui.left("pane-path") == dir.display().to_string()));
+        assert_eq!(ui.note(), "2024 was removed");
+    }
+
+    #[gpui_kit::test]
+    fn a_broken_archive_says_why(cx: &mut TestAppContext) {
+        let dir = empty_dir("zip-broken");
+        fs::write(dir.join("bad.zip"), "nope").unwrap();
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("enter");
+        let why = ui.left("pane-error");
+        assert!(why.starts_with("Couldn't read bad.zip"), "{why}");
+        assert!(!ui.shows("pane-password"));
+    }
+
+    #[gpui_kit::test]
+    fn going_to_a_path_or_a_bookmark_inside_an_archive_lists_it(cx: &mut TestAppContext) {
+        let dir = photos_dir("zip-go-to");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        let inside = dir.join("photos.zip").join("2024");
+        ui.press("secondary-l")
+            .type_text(&inside.display().to_string())
+            .press("enter");
+        assert_eq!(ui.listed(), ["beach.jpg"]);
+        ui.go(&dir.join("photos.zip"));
+        assert_eq!(ui.listed(), ["2024", "notes.txt"]);
+        assert_eq!(ui.note(), "");
+    }
+
+    #[gpui_kit::test]
+    fn going_to_a_file_inside_an_archive_puts_the_cursor_on_it(cx: &mut TestAppContext) {
+        let dir = photos_dir("zip-go-to-file");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        let folder = dir.join("photos.zip").join("2024");
+        ui.press("secondary-l")
+            .type_text(&folder.join("beach.jpg").display().to_string())
+            .press("enter");
+        assert_eq!(ui.left("pane-path"), folder.display().to_string());
+        assert_eq!(ui.targets(), ["beach.jpg"]);
+    }
+
+    #[gpui_kit::test]
+    fn reveal_inside_an_archive_shows_the_archive_file(cx: &mut TestAppContext) {
+        let mut ui = inside_photos(cx, "zip-reveal");
+        ui.press(REVEAL_KEY);
+        assert_eq!(crate::opener::revealed(), [ui.dir.join("photos.zip")]);
+    }
+
+    #[gpui_kit::test]
+    fn an_archive_opens_in_a_new_tab(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, photos_dir("zip-new-tab"));
+        let name = ui.name();
+        ui.press("secondary-enter");
+        assert_eq!(ui.tabs(), [name, "photos.zip (shown)".into()]);
+        assert_eq!(ui.listed(), ["2024", "notes.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_place_under_a_broken_archive_still_says_it_is_inside_it(cx: &mut TestAppContext) {
+        let dir = empty_dir("zip-broken-under");
+        fs::write(dir.join("bad.zip"), "nope").unwrap();
+        let mut ui = Ui::open_in(cx, dir.clone());
+        let under = dir.join("bad.zip").join("inner.zip");
+        ui.press("secondary-l")
+            .type_text(&under.display().to_string())
+            .press("enter");
+        let why = ui.left("pane-error");
+        assert!(why.starts_with("Couldn't read bad.zip"), "{why}");
+        let status = ui.left("pane-summary");
+        assert!(status.contains("inside bad.zip, read-only"), "{status}");
+    }
+
+    /// What a command that would change `photos.zip` says instead.
+    const READ_ONLY: &str = "photos.zip can't be changed; extract first";
+
+    /// A focused pane inside `photos.zip`, which holds `a.txt` and `b.txt`,
+    /// with the cursor on `a.txt`.
+    fn inside_photos<'a>(cx: &'a mut TestAppContext, name: &str) -> Ui<'a> {
+        let dir = empty_dir(name);
+        zip_in(&dir, "photos.zip", &[("a.txt", b"a"), ("b.txt", b"b")]);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("enter");
+        ui
+    }
+
+    #[gpui_kit::test]
+    fn keys_that_would_change_an_archive_say_so_and_change_nothing(cx: &mut TestAppContext) {
+        let mut ui = inside_photos(cx, "zip-keys");
+        let zip = ui.dir.join("photos.zip");
+        let before = fs::read(&zip).unwrap();
+        for key in [
+            "delete",
+            "shift-delete",
+            "f2",
+            "secondary-shift-n",
+            "alt-m",
+            "secondary-x",
+            "secondary-v",
+        ] {
+            // Copying the paths, which works inside an archive, changes the note before each key.
+            ui.press(workspace::COPY_PATHS).press(key);
+            assert_eq!(ui.note(), READ_ONLY, "{key}");
+            assert_eq!(ui.prompt(), "", "{key}");
+            assert!(!ui.shows("pane-bar"), "{key}");
+        }
+        assert_eq!(fs::read(&zip).unwrap(), before);
+    }
+
+    #[gpui_kit::test]
+    fn copying_out_of_an_archive_waits_for_extract(cx: &mut TestAppContext) {
+        let mut ui = inside_photos(cx, "zip-copy-out");
+        ui.press("alt-c");
+        assert_eq!(ui.note(), READ_ONLY);
+        assert!(!ui.shows("pane-bar"));
+        ui.press("secondary-c");
+        assert_eq!(ui.note(), READ_ONLY);
+        assert_eq!(ui.clipboard(), Held::Nothing);
+    }
+
+    #[gpui_kit::test]
+    fn the_row_menu_inside_an_archive_greys_out_what_would_change_it(cx: &mut TestAppContext) {
+        let mut ui = inside_photos(cx, "zip-row-menu");
+        let row = ui.on_row(0);
+        ui.menu_at(row);
+        assert_eq!(
+            ui.disabled_items(),
+            [
+                "Copy to the other pane",
+                "Move to the other pane",
+                "Copy",
+                "Cut",
+                "Paste",
+                "Rename",
+                &t!("cmd-delete"),
+                "Delete permanently"
+            ]
+        );
+        ui.press("escape");
+        let below = ui.below_rows();
+        ui.menu_at(below);
+        assert_eq!(ui.disabled_items(), ["New folder", "Paste"]);
+    }
+
+    #[gpui_kit::test]
+    fn copying_into_a_pane_inside_an_archive_is_refused(cx: &mut TestAppContext) {
+        let other = empty_dir("zip-copy-in-to");
+        zip_in(&other, "photos.zip", &[("a.txt", b"a"), ("b.txt", b"b")]);
+        let mut ui = Ui::open_pair(cx, sample_dir("zip-copy-in"), other);
+        ui.press("tab enter tab");
+        assert_eq!(ui.other_listed(), ["a.txt", "b.txt"]);
+        ui.press("down insert");
+        for key in ["alt-c", "alt-m"] {
+            ui.press(key);
+            assert!(!ui.shows("pane-bar"), "{key}");
+            assert_eq!(ui.left("pane-note"), READ_ONLY, "{key}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_destination_typed_inside_an_archive_is_refused(cx: &mut TestAppContext) {
+        let mut ui = Ui::open(cx, "zip-copy-typed");
+        zip_in(&ui.other, "photos.zip", &[("a.txt", b"a")]);
+        let to = ui.other_folder(&["photos.zip", "2024"]);
+        ui.press("down alt-c secondary-a").type_text(&to);
+        assert_eq!(ui.label_of("name-problem"), READ_ONLY);
+        ui.press("enter");
+        assert!(!ui.shows("jobs-strip"));
+    }
+
+    #[gpui_kit::test]
+    fn a_new_folder_typed_inside_an_archive_is_refused(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, photos_dir("zip-new-folder-typed"));
+        let zip = ui.dir.join("photos.zip");
+        let before = fs::read(&zip).unwrap();
+        ui.press("secondary-shift-n").type_text("photos.zip/2024");
+        assert_eq!(ui.label_of("name-problem"), READ_ONLY);
+        ui.press("enter");
+        assert_eq!(fs::read(&zip).unwrap(), before);
+    }
+
+    #[gpui_kit::test]
+    fn files_dropped_inside_an_archive_are_refused(cx: &mut TestAppContext) {
+        let mut ui = inside_photos(cx, "zip-drop");
+        let zip = ui.dir.join("photos.zip");
+        let before = fs::read(&zip).unwrap();
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let at = ui.below_rows();
+        ui.drop_files(&files, at);
+        assert!(!ui.shows("jobs-strip"));
+        assert_eq!(ui.note(), READ_ONLY);
+        assert_eq!(fs::read(&zip).unwrap(), before);
+    }
+
+    #[gpui_kit::test]
+    fn files_over_a_pane_inside_an_archive_light_nothing_and_say_nothing(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, photos_dir("zip-drop-hover"));
+        ui.press("enter");
+        let files = ui.files_elsewhere(&["x.txt"]);
+        let folder = ui.on_row(0);
+        ui.hover_files(&files, folder);
+        assert!(ui.lit_for_drop().is_empty());
+        assert!(!ui.outlined());
+        assert_eq!(ui.drop_hint(), "");
+    }
+
+    #[gpui_kit::test]
+    fn compare_inside_an_archive_says_to_extract_first(cx: &mut TestAppContext) {
+        let mut ui = inside_photos(cx, "zip-compare");
+        ui.press("insert insert").compare();
+        assert!(!ui.shows("compare"));
+        assert_eq!(ui.note(), "Extract them first to compare them");
+    }
+
+    #[gpui_kit::test]
+    fn two_archive_files_still_compare_as_files(cx: &mut TestAppContext) {
+        let dir = photos_dir("zip-compare-files");
+        zip_in(&dir, "more.zip", &[("x.txt", b"x")]);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("insert insert").compare();
+        assert!(ui.shows("compare"));
+    }
+
+    /// Writes `dir/names-locked.7z`, whose names and contents are locked with the password
+    /// "secret"; it holds `hello.txt`.
+    fn locked_7z(dir: &Path) {
+        locked_7z_at(&dir.join("names-locked.7z"), "secret", "hello.txt", b"hi");
+    }
+
+    /// Writes `path`, a 7z whose names and contents are locked with `password`, holding the file
+    /// `name` with `bytes` in it.
+    fn locked_7z_at(path: &Path, password: &str, name: &str, bytes: &[u8]) {
+        let mut sz = sevenz_rust2::ArchiveWriter::create(path).unwrap();
+        sz.set_content_methods(vec![
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(password.into()).into(),
+            sevenz_rust2::EncoderMethod::LZMA2.into(),
+        ]);
+        sz.push_archive_entry(sevenz_rust2::ArchiveEntry::new_file(name), Some(bytes))
+            .unwrap();
+        sz.finish().unwrap();
+    }
+
+    /// A fresh folder holding only `outer.7z`, locked with "outer-secret", which holds
+    /// `inner.7z`, locked with "inner-secret", which holds `hello.txt`.
+    fn nested_locked_dir(name: &str) -> PathBuf {
+        let dir = empty_dir(name);
+        let inner = dir.join("inner.7z");
+        locked_7z_at(&inner, "inner-secret", "hello.txt", b"hi");
+        let bytes = fs::read(&inner).unwrap();
+        fs::remove_file(&inner).unwrap();
+        locked_7z_at(&dir.join("outer.7z"), "outer-secret", "inner.7z", &bytes);
+        dir
+    }
+
+    #[gpui_kit::test]
+    fn going_from_a_locked_7z_to_another_asks_only_for_its_password(cx: &mut TestAppContext) {
+        let dir = empty_dir("password-two");
+        locked_7z_at(&dir.join("a.7z"), "a-secret", "a.txt", b"a");
+        locked_7z_at(&dir.join("b.7z"), "b-secret", "b.txt", b"b");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter").type_text("a-secret").press("enter");
+        assert_eq!(ui.listed(), ["a.txt"]);
+        ui.press("secondary-l")
+            .type_text(&dir.join("b.7z").display().to_string())
+            .press("enter");
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+        assert_eq!(ui.targets(), ["b.7z"]);
+        assert_eq!(ui.label_of("pane-password"), "b.7z needs a password");
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_switched_to_inside_a_locked_7z_asks_for_the_password_next_to_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = empty_dir("password-tab");
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        locked_7z(&dir);
+        let other = empty_dir("password-tab-to");
+        let tabs = vec![
+            tab_state(&elsewhere),
+            tab_state(&dir.join("names-locked.7z")),
+        ];
+        let start = Start {
+            panes: [PaneTabs { tabs, shown: 0 }, one(tab_state(&other))],
+            focused: 0,
+            window: None,
+            hidden_update: None,
+        };
+        let mut ui = Ui::open_started(cx, dir.clone(), other, start, false, "");
+        ui.press("ctrl-tab");
+        assert_eq!(ui.left("pane-path"), dir.display().to_string());
+        assert_eq!(ui.targets(), ["names-locked.7z"]);
+        assert_eq!(
+            ui.label_of("pane-password"),
+            "names-locked.7z needs a password"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_locked_7z_inside_a_locked_7z_takes_both_passwords(cx: &mut TestAppContext) {
+        let dir = nested_locked_dir("password-nested");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        let inner = dir.join("outer.7z").join("inner.7z");
+        ui.press("secondary-l")
+            .type_text(&inner.display().to_string())
+            .press("enter");
+        assert_eq!(ui.label_of("pane-password"), "outer.7z needs a password");
+        ui.type_text("outer-secret").press("enter");
+        assert_eq!(ui.label_of("pane-password"), "inner.7z needs a password");
+        ui.type_text("inner-secret").press("enter");
+        assert_eq!(ui.listed(), ["hello.txt"]);
+        assert_eq!(ui.note(), "", "the outer archive's password is still known");
+    }
+
+    #[gpui_kit::test]
+    fn entering_a_7z_with_locked_names_asks_for_the_password(cx: &mut TestAppContext) {
+        let dir = empty_dir("password-ask");
+        locked_7z(&dir);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("enter");
+        assert_eq!(
+            ui.label_of("pane-password"),
+            "names-locked.7z needs a password"
+        );
+        ui.type_text("secret").press("enter");
+        assert_eq!(ui.listed(), ["hello.txt"]);
+        assert!(!ui.shows("pane-password"));
+    }
+
+    #[gpui_kit::test]
+    fn a_wrong_password_keeps_the_bar_and_says_so(cx: &mut TestAppContext) {
+        let dir = empty_dir("password-wrong");
+        locked_7z(&dir);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("enter").type_text("nope").press("enter");
+        assert_eq!(ui.label_of("pane-password"), "That's not the password");
+        assert_eq!(ui.listed(), ["names-locked.7z"], "the pane stays outside");
+    }
+
+    #[gpui_kit::test]
+    fn escape_on_the_password_bar_stays_outside(cx: &mut TestAppContext) {
+        let dir = empty_dir("password-escape");
+        let inner = dir.join("inner");
+        fs::create_dir(&inner).unwrap();
+        locked_7z(&inner);
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter").press("enter").press("escape");
+        assert_eq!(ui.left("pane-path"), inner.display().to_string());
+        assert_eq!(ui.targets(), ["names-locked.7z"]);
+        assert!(!ui.shows("pane-password"));
+        ui.press(BACK);
+        assert_eq!(
+            ui.left("pane-path"),
+            dir.display().to_string(),
+            "back goes where it went before the archive"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_password_field_hides_what_is_typed(cx: &mut TestAppContext) {
+        let dir = empty_dir("password-masked");
+        locked_7z(&dir);
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("enter").type_text("secret");
+        assert!(ui.shows("pane-password"));
+        // The painted glyphs aren't recorded for tests; a masked field also keeps its text from
+        // screen readers, which see it as a password field.
+        let field = ui
+            .cx
+            .update_window(ui.window, |_, window, cx| {
+                window.render_frame(cx);
+                let elements = window.elements();
+                let field = elements
+                    .iter()
+                    .find(|e| e.role().is_some() && e.focused() == Some(true))?;
+                Some((field.role(), field.value().map(str::to_owned)))
+            })
+            .unwrap();
+        assert_eq!(field, Some((Some(Role::PasswordInput), None)));
+    }
+
+    /// A fresh folder holding only `photos.zip`, which holds `docs` with two files of 3 B in all,
+    /// `notes.md` with "# Hi", and `pic.png`, a 1×1 picture.
+    fn previews_dir(name: &str) -> PathBuf {
+        let dir = empty_dir(name);
+        let mut png = Vec::new();
+        image::RgbImage::new(1, 1)
+            .write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        zip_in(
+            &dir,
+            "photos.zip",
+            &[
+                ("docs/a.txt", b"1"),
+                ("docs/b.txt", b"22"),
+                ("notes.md", b"# Hi"),
+                ("pic.png", &png),
+            ],
+        );
+        dir
+    }
+
+    /// A fresh folder holding only `s.zip`, whose one file, `s.txt` holding "hush", is encrypted
+    /// with the password "secret".
+    fn locked_zip_dir(name: &str) -> PathBuf {
+        use std::io::Write as _;
+        let dir = empty_dir(name);
+        let mut zip = zip::ZipWriter::new(fs::File::create(dir.join("s.zip")).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .with_aes_encryption(zip::AesMode::Aes256, "secret");
+        zip.start_file("s.txt", options).unwrap();
+        zip.write_all(b"hush").unwrap();
+        zip.finish().unwrap();
+        dir
+    }
+
+    /// Asserts that `opened` is one temporary copy of `photos.zip`'s `notes.md`, outside `dir`.
+    fn is_copy_of_notes(opened: &[PathBuf], dir: &Path) {
+        let [copy] = opened else {
+            panic!("{opened:?}");
+        };
+        assert_eq!(copy.file_name().unwrap(), "notes.md");
+        assert!(!copy.starts_with(dir), "{}", copy.display());
+        assert_eq!(fs::read(copy).unwrap(), b"# Hi");
+    }
+
+    #[gpui_kit::test]
+    fn space_previews_a_text_file_inside_an_archive(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, previews_dir("preview-text"));
+        ui.press("enter").press("down").press("space").press("tab");
+        assert_eq!(ui.viewer_text("notes.md").as_deref(), Some("# Hi"));
+        let title = ui.viewer_title();
+        assert!(title.starts_with("notes.md · 4 B"), "{title}");
+    }
+
+    #[gpui_kit::test]
+    fn space_on_a_folder_inside_an_archive_shows_its_card_with_what_is_inside(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ui = Ui::open_in(cx, previews_dir("preview-folder"));
+        ui.press("enter").press("space");
+        let card = ui.card();
+        assert!(card.contains(&"Kind: Folder".to_string()), "{card:?}");
+        assert_eq!(card.last().map(String::as_str), Some("2 items, 3 B"));
+    }
+
+    #[gpui_kit::test]
+    fn space_shows_a_picture_inside_an_archive(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, previews_dir("preview-picture"));
+        ui.press("enter").press("down").press("down").press("space");
+        assert!(ui.shows("viewer-picture"));
+        let title = ui.viewer_title();
+        assert!(title.starts_with("pic.png"), "{title}");
+    }
+
+    #[gpui_kit::test]
+    fn enter_opens_a_temporary_copy_and_says_so(cx: &mut TestAppContext) {
+        let dir = previews_dir("open-copy");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter").press("down").press("enter");
+        is_copy_of_notes(&crate::opener::opened(), &dir);
+        assert_eq!(
+            ui.note(),
+            "Opened a temporary copy; changes won't go back into photos.zip"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_file_being_extracted_says_so_and_opens_it_once(cx: &mut TestAppContext) {
+        let dir = previews_dir("open-copy-once");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter").press("down").press_now("enter");
+        assert_eq!(ui.note(), "Extracting notes.md...");
+        ui.press_now("enter").wait();
+        is_copy_of_notes(&crate::opener::opened(), &dir);
+        assert_eq!(
+            ui.note(),
+            "Opened a temporary copy; changes won't go back into photos.zip"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn space_on_a_huge_picture_inside_an_archive_shows_its_card_without_extracting_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = empty_dir("preview-huge-picture");
+        // A picture the zip says is about 4 GiB unpacked: the size its central directory records,
+        // 24 bytes into the file's record there.
+        let mut zip = zipped(&[("huge.png", b"png")]);
+        let record = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        zip[record + 24..record + 28].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        fs::write(dir.join("photos.zip"), zip).unwrap();
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("enter").press("space");
+        assert!(!ui.shows("viewer-picture"));
+        let card = ui.card();
+        assert_eq!(
+            card.last().map(String::as_str),
+            Some("Extract it first to preview it"),
+            "{card:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn space_on_a_picture_of_unknown_size_inside_an_archive_shows_its_card(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = empty_dir("preview-unknown-picture");
+        // A lone .gz records no size, and listing it reads none of it.
+        fs::write(dir.join("pic.png.gz"), "").unwrap();
+        let mut ui = Ui::open_in(cx, dir);
+        ui.press("enter").press("space");
+        let card = ui.card();
+        assert_eq!(
+            card.last().map(String::as_str),
+            Some("Extract it first to preview it"),
+            "{card:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn open_with_on_a_file_inside_an_archive_opens_a_temporary_copy(cx: &mut TestAppContext) {
+        crate::opener::offer(vec![program("TextEdit", true)]);
+        let dir = previews_dir("open-with-copy");
+        let mut ui = Ui::open_in(cx, dir.clone());
+        ui.press("enter");
+        ui.menu_on(1);
+        ui.pick("Open with…").press("enter");
+        let opened = crate::opener::opened_with();
+        let [(paths, app)] = &opened[..] else {
+            panic!("{opened:?}");
+        };
+        assert_eq!(app, "/Apps/TextEdit");
+        is_copy_of_notes(paths, &dir);
+        assert_eq!(
+            ui.note(),
+            "Opened a temporary copy; changes won't go back into photos.zip"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn previewing_an_encrypted_file_asks_for_the_password_first(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, locked_zip_dir("preview-locked"));
+        ui.press("enter").press("space");
+        assert_eq!(ui.label_of("pane-password"), "s.zip needs a password");
+        assert!(!ui.shows("viewer"));
+        ui.type_text("secret").press("enter");
+        assert_eq!(ui.viewer_text("s.txt").as_deref(), Some("hush"));
+    }
+
+    #[gpui_kit::test]
+    fn open_with_on_an_encrypted_file_asks_for_the_password_first(cx: &mut TestAppContext) {
+        crate::opener::offer(vec![program("TextEdit", true)]);
+        let mut ui = Ui::open_in(cx, locked_zip_dir("open-with-locked"));
+        ui.press("enter");
+        ui.menu_on(0);
+        ui.pick("Open with…").press("enter");
+        assert_eq!(ui.label_of("pane-password"), "s.zip needs a password");
+        assert!(crate::opener::opened_with().is_empty());
+        ui.type_text("secret").press("enter");
+        let opened = crate::opener::opened_with();
+        let [(paths, app)] = &opened[..] else {
+            panic!("{opened:?}");
+        };
+        assert_eq!(app, "/Apps/TextEdit");
+        let [copy] = &paths[..] else {
+            panic!("{paths:?}");
+        };
+        assert_eq!(fs::read(copy).unwrap(), b"hush");
+    }
+
+    #[gpui_kit::test]
+    fn opening_an_encrypted_file_asks_for_the_password_first(cx: &mut TestAppContext) {
+        let mut ui = Ui::open_in(cx, locked_zip_dir("open-locked"));
+        ui.press("enter").press("enter");
+        assert_eq!(ui.label_of("pane-password"), "s.zip needs a password");
+        assert_eq!(crate::opener::opened(), Vec::<PathBuf>::new());
+        ui.type_text("secret").press("enter");
+        let opened = crate::opener::opened();
+        let [copy] = &opened[..] else {
+            panic!("{opened:?}");
+        };
+        assert_eq!(fs::read(copy).unwrap(), b"hush");
     }
 }
