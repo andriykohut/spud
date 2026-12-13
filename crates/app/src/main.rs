@@ -122,23 +122,29 @@ fn main() {
                 ..TitleBar::window_options()
             };
             let state_file = state_file.clone();
-            let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
+            let opened = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| Workspace::new(start, state_file, window, cx))
-            })
-            .expect("failed to open window");
-            // The workspace hears Quit only through what has the focus inside it, and the
-            // quit key and the Mac's menu work with nothing focused too.
-            cx.on_action(move |_: &workspace::Quit, cx| {
-                let workspace = workspace.clone();
-                // An action runs while its window is being updated, which can't be updated
-                // again until that ends.
-                cx.defer(move |cx| {
-                    let _ = window.update(cx, |_, window, cx| {
-                        workspace.update(cx, |this, cx| this.quit(&workspace::Quit, window, cx))
-                    });
-                });
             });
-            cx.activate(true);
+            cx.spawn(async move |cx| {
+                let (window, workspace) = opened.await.expect("failed to open window");
+                cx.update(|cx| {
+                    // The workspace hears Quit only through what has the focus inside it, and the
+                    // quit key and the Mac's menu work with nothing focused too.
+                    cx.on_action(move |_: &workspace::Quit, cx| {
+                        let workspace = workspace.clone();
+                        // An action runs while its window is being updated, which can't be updated
+                        // again until that ends.
+                        cx.defer(move |cx| {
+                            let _ = window.update(cx, |_, window, cx| {
+                                workspace
+                                    .update(cx, |this, cx| this.quit(&workspace::Quit, window, cx))
+                            });
+                        });
+                    });
+                    cx.activate(true);
+                });
+            })
+            .detach();
         });
 }
 

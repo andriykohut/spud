@@ -4595,7 +4595,7 @@ mod tests {
                 fs::write(config.join("settings.toml"), settings).unwrap();
             }
             let state_file = remembering.then(|| config.join("state.toml"));
-            let (window, workspace) = cx.update(|cx| {
+            let opened = cx.update(|cx| {
                 gpui_kit::init(cx);
                 crate::theme::init(cx);
                 Store::init(Some(config.clone()), cx);
@@ -4619,8 +4619,8 @@ mod tests {
                 gpui_kit::open_window(options, cx, |window, cx| {
                     cx.new(|cx| Workspace::new(start, state_file, window, cx))
                 })
-                .unwrap()
             });
+            let (window, workspace) = cx.foreground_executor().block_test(opened).unwrap();
             cx.run_until_parked();
             let [pane, other_pane] = cx.read(|cx| workspace.read(cx).panes.clone());
             Self {

@@ -288,6 +288,7 @@ pub fn set(defaults: &[KeyBinding], cx: &App) -> Vec<KeyBinding> {
         (format!("{} > {input}", viewer::CONTEXT), preview()),
         (jobs::CONTEXT.to_owned(), jobs_drawer()),
         (PICKER.to_owned(), picker()),
+        (format!("{PICKER} > {input}"), picker()),
         (
             format!("{} > {} > {input}", pane::PATH_BAR, pane::FIELD),
             path_bar(),
