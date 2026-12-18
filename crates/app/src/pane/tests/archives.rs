@@ -376,6 +376,17 @@ fn a_clash_while_extracting_waits_in_the_conflict_list(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn a_clash_while_extracting_a_whole_archive_names_the_item_alone(cx: &mut TestAppContext) {
+    let dir = empty_dir("extract-whole-clash");
+    zip_in(&dir, "a.zip", &[("a.txt", b"new")]);
+    let mut ui = Ui::open_in(cx, dir);
+    fs::write(ui.other.join("a.txt"), "old file").unwrap();
+    ui.press("secondary-a alt-x enter secondary-j");
+    let row = ui.conflict(0).unwrap_or_default();
+    assert!(row.starts_with("a.txt: new"), "{row}");
+}
+
+#[gpui_kit::test]
 fn the_row_menu_inside_an_archive_greys_out_what_would_change_it(cx: &mut TestAppContext) {
     let mut ui = inside_photos(cx, "zip-row-menu");
     let row = ui.on_row(0);

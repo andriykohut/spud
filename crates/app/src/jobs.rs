@@ -954,7 +954,11 @@ impl Jobs {
         let Some(job) = self.list.get(self.selected) else {
             return Vec::new();
         };
-        let base = job.dests.first().and_then(|d| d.parent());
+        // A whole extraction's destination is the folder its items land in, not an item.
+        let base = match job.dests.first() {
+            Some(folder) if job.whole => Some(folder.as_path()),
+            first => first.and_then(|d| d.parent()),
+        };
         let count = job.conflicts().len();
         let conflicts = &job.conflicts()[range.start.min(count)..range.end.min(count)];
         let failures = job.failures();
