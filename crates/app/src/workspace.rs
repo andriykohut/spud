@@ -57,6 +57,7 @@ actions!(
         RightPane,
         CopyTo,
         MoveTo,
+        Extract,
         Undo,
         OpenPalette,
         CopyFiles,
@@ -89,6 +90,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", SwitchPane, Some(CONTEXT)),
         KeyBinding::new("alt-c", CopyTo, Some(pane::LIST)),
         KeyBinding::new("alt-m", MoveTo, Some(pane::LIST)),
+        KeyBinding::new("alt-x", Extract, Some(pane::LIST)),
         // Text fields bind Ctrl+Z deeper, so typing undoes text, not files.
         KeyBinding::new(secondary!("z"), Undo, Some(CONTEXT)),
         KeyBinding::new(secondary!("shift-p"), OpenPalette, Some(pane::LIST)),
@@ -137,7 +139,8 @@ pub fn bind_keys(cx: &mut App) {
 /// Files spud put on the clipboard.
 struct Put {
     items: Vec<PathBuf>,
-    /// How the clipboard lists them: on macOS and Linux with links resolved.
+    /// How the clipboard lists them: on macOS and Linux with links resolved;
+    /// empty for items inside an archive, which spud empties the clipboard for.
     listed: Vec<PathBuf>,
     cut: bool,
 }
@@ -186,9 +189,10 @@ pub struct Workspace {
     state_file: Option<PathBuf>,
     /// The pane that last had the focus: 0 left, 1 right.
     focused: usize,
-    /// Every tab's place in both panes, and where each pane's open password
-    /// bar leads, when the panes last changed: to tell which archives they
-    /// left (see [`archive::keep_passwords_for`]).
+    /// Every tab's place in both panes, the places each pane still needs
+    /// passwords for (see [`Pane::password_places`]), and the sources of the
+    /// extractions in the jobs drawer, when they last changed: to tell which
+    /// archives they left (see [`archive::keep_passwords_for`]).
     places: Vec<PathBuf>,
     /// The releases the footer's update notice tells of.
     updates: Entity<Updates>,
@@ -241,24 +245,12 @@ impl Workspace {
             cx.observe_in(pane, window, |this, _, window, cx| {
                 this.save_soon(window, cx);
                 Self::line_up_tab_rows(&this.panes, cx);
-                // A password is kept only while some tab is inside its archive, or a password
-                // bar asks on the way to a place inside it.
-                let places: Vec<PathBuf> = (this.panes.iter())
-                    .flat_map(|pane| {
-                        let pane = pane.read(cx);
-                        let asking = pane.password_place().map(PathBuf::from);
-                        pane.remembered(cx)
-                            .tabs
-                            .into_iter()
-                            .map(|tab| tab.dir)
-                            .chain(asking)
-                    })
-                    .collect();
-                archive::keep_passwords_for(&this.places, &places);
-                this.places = places;
+                this.keep_passwords(cx);
             })
             .detach();
         }
+        cx.observe(&jobs, |this, _, cx| this.keep_passwords(cx))
+            .detach();
         Self::line_up_tab_rows(&panes, cx);
         cx.observe_window_bounds(window, |this, window, cx| this.save_soon(window, cx))
             .detach();
@@ -292,7 +284,7 @@ impl Workspace {
             // Back from another app, which may have changed the clipboard.
             if window.is_window_active()
                 && let Some(put) = &this.put
-                && clipboard::files().is_none_or(|(listed, _)| listed != put.listed)
+                && clipboard::files().unwrap_or_default().0 != put.listed
             {
                 this.set_put(None, cx);
             }
@@ -721,11 +713,13 @@ impl Workspace {
     }
 
     /// Puts the focused pane's targets on the clipboard to be copied, or
-    /// moved when `cut`, and says so in that pane; inside an archive, leaves
-    /// the clipboard be and says the archive can't be changed.
+    /// moved when `cut`, and says so in that pane. Items copied inside an
+    /// archive, which other apps can't read, empty the clipboard instead and
+    /// are kept for spud's own paste, which extracts them; cutting them
+    /// leaves the clipboard be and says the archive can't be changed.
     fn put_files(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_and_other(window, cx).0.clone();
-        if active.update(cx, |pane, cx| pane.refuse_in_archive(cx)) {
+        if cut && active.update(cx, |pane, cx| pane.refuse_in_archive(cx)) {
             return;
         }
         let paths = active.read(cx).targets(cx);
@@ -734,13 +728,22 @@ impl Workspace {
         }
         let what = pane::what(&paths);
         let count = paths.len();
-        let put = clipboard::put_files(&paths, cut).map(|()| Put {
-            listed: clipboard::files()
-                .map(|(listed, _)| listed)
-                .unwrap_or_default(),
-            items: paths,
-            cut,
-        });
+        let put = if active.read(cx).archive().is_some() {
+            clipboard::empty(cx);
+            Ok(Put {
+                items: paths,
+                listed: Vec::new(),
+                cut: false,
+            })
+        } else {
+            clipboard::put_files(&paths, cut).map(|()| Put {
+                listed: clipboard::files()
+                    .map(|(listed, _)| listed)
+                    .unwrap_or_default(),
+                items: paths,
+                cut,
+            })
+        };
         let note = match &put {
             Err(e) => t!("note-clipboard-failed", error = e.to_string()),
             Ok(_) if cut => match crate::keys::shown(&PasteFiles, cx) {
@@ -762,7 +765,9 @@ impl Workspace {
     }
 
     /// Pastes the clipboard's files into the focused pane's folder: moves
-    /// them when `how` says so or they were cut, copies them otherwise.
+    /// them when `how` says so or they were cut, copies them otherwise; items
+    /// copied inside an archive are extracted (see [`Pane::paste`]) while
+    /// nothing has been copied since.
     /// Inside an archive the clipboard is left as it is and the note says
     /// the archive can't be changed.
     fn paste_files(&mut self, how: Option<Transfer>, window: &mut Window, cx: &mut Context<Self>) {
@@ -770,16 +775,20 @@ impl Workspace {
         if active.update(cx, |pane, cx| pane.refuse_in_archive(cx)) {
             return;
         }
-        let Some((listed, cut)) = clipboard::files() else {
+        let (listed, cut) = clipboard::files().unwrap_or_default();
+        // While the clipboard still lists what spud put there, spud pastes its own items,
+        // links and all; items copied inside an archive, while nothing was copied since.
+        let ours = self
+            .put
+            .as_ref()
+            .filter(|p| p.listed == listed && (!listed.is_empty() || clipboard::holds_nothing(cx)));
+        if ours.is_none() && listed.is_empty() {
             active.update(cx, |pane, cx| {
                 pane.set_note(t!("note-nothing-to-paste"), cx);
             });
             self.set_put(None, cx);
             return;
-        };
-        // While the clipboard still lists what spud put there, spud pastes its own items,
-        // links and all.
-        let ours = self.put.as_ref().filter(|p| p.listed == listed);
+        }
         let moving = how == Some(Transfer::Move) || cut || ours.is_some_and(|p| p.cut);
         let copying_ours = ours.is_some() && !moving;
         let sources = ours.map_or(listed, |p| p.items.clone());
@@ -788,7 +797,7 @@ impl Workspace {
         } else {
             Transfer::Copy
         };
-        active.update(cx, |pane, cx| pane.paste(how, sources, cx));
+        active.update(cx, |pane, cx| pane.paste(how, sources, window, cx));
         // Moved items aren't there to paste again, so the clipboard lets them go, as in Explorer.
         if moving {
             clipboard::clear();
@@ -1222,6 +1231,28 @@ impl Workspace {
         }
     }
 
+    /// Forgets the passwords of the archives that nothing needs any more. A
+    /// password is kept while some tab is inside its archive, a password bar
+    /// asks on the way to a place inside it, an extraction waits on its
+    /// password checks or bar, or a job in the drawer reads it (queued,
+    /// running, or finished with conflicts left).
+    fn keep_passwords(&mut self, cx: &App) {
+        let places: Vec<PathBuf> = (self.panes.iter())
+            .flat_map(|pane| {
+                let pane = pane.read(cx);
+                let asking: Vec<PathBuf> = pane.password_places().cloned().collect();
+                pane.remembered(cx)
+                    .tabs
+                    .into_iter()
+                    .map(|tab| tab.dir)
+                    .chain(asking)
+            })
+            .chain(self.jobs.read(cx).reading())
+            .collect();
+        archive::keep_passwords_for(&self.places, &places);
+        self.places = places;
+    }
+
     /// Unmarks what a job finished in the pane it came from, then reloads
     /// the panes that show folders it changed.
     fn on_job_done(&mut self, _: Entity<Jobs>, done: &JobDone, cx: &mut Context<Self>) {
@@ -1274,18 +1305,23 @@ impl Workspace {
         }
     }
 
-    /// Opens the focused pane's bar for copying or moving its targets to the
-    /// other pane. When either pane is inside an archive, the focused pane's
-    /// note says that archive can't be changed instead.
+    /// Opens the focused pane's bar for copying, moving or extracting its
+    /// targets to the other pane; a copy inside an archive extracts. When the
+    /// other pane is inside an archive, or the focused one is and it's a move,
+    /// the focused pane's note says that archive can't be changed instead.
     fn transfer(&mut self, how: Transfer, window: &mut Window, cx: &mut Context<Self>) {
         let (active, other) = self.active_and_other(window, cx);
         let (active, other) = (active.clone(), other.read(cx));
         let to = other.dir().to_path_buf();
         let into_archive = other.archive().map(archive::read_only);
         active.update(cx, |pane, cx| {
-            if pane.refuse_in_archive(cx) {
+            if how == Transfer::Move && pane.refuse_in_archive(cx) {
                 return;
             }
+            let how = match how {
+                Transfer::Copy if pane.archive().is_some() => Transfer::Extract,
+                how => how,
+            };
             match into_archive {
                 Some(note) => pane.set_note(note, cx),
                 None => pane.open_transfer(how, &to, window, cx),
@@ -1299,6 +1335,10 @@ impl Workspace {
 
     fn move_to(&mut self, _: &MoveTo, window: &mut Window, cx: &mut Context<Self>) {
         self.transfer(Transfer::Move, window, cx);
+    }
+
+    fn extract(&mut self, _: &Extract, window: &mut Window, cx: &mut Context<Self>) {
+        self.transfer(Transfer::Extract, window, cx);
     }
 
     fn switch_pane(&mut self, _: &SwitchPane, window: &mut Window, cx: &mut Context<Self>) {
@@ -1427,6 +1467,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::right_pane))
             .on_action(cx.listener(Self::copy_to))
             .on_action(cx.listener(Self::move_to))
+            .on_action(cx.listener(Self::extract))
             .on_action(cx.listener(Self::toggle_jobs))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::open_palette))

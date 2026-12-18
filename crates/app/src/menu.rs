@@ -80,6 +80,8 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
         item(&pane::Rename),
         item(&workspace::CopyTo),
         item(&workspace::MoveTo),
+        item(&workspace::Extract),
+        item(&pane::ExtractHere),
         MenuItem::separator(),
         item(&pane::Delete),
         item(&pane::DeletePermanently),

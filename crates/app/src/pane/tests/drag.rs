@@ -321,6 +321,30 @@ fn a_row_dragged_within_its_folder_goes_nowhere(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn rows_dragged_out_of_an_archive_to_the_other_pane_are_extracted(cx: &mut TestAppContext) {
+    let mut ui = inside_photos(cx, "drag-zip");
+    let (from, to) = (ui.on_row(0), ui.below_other_rows());
+    ui.drag_mouse(from, to);
+    let right = ui.other_pane.entity_id();
+    let folder = ui.other.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        ui.label_in(right, "pane-drop"),
+        format!("Extract a.txt to {folder}")
+    );
+    ui.release_mouse(to);
+    assert_eq!(ui.other_says("a.txt"), "a");
+    let undo = if cfg!(target_os = "macos") {
+        "⌘Z"
+    } else {
+        "Ctrl+Z"
+    };
+    assert_eq!(
+        ui.label_in(right, "pane-note"),
+        format!("Extracted a.txt to {folder} \u{b7} {undo} undoes")
+    );
+}
+
+#[gpui_kit::test]
 fn files_dropped_right_after_a_key_press_still_land(cx: &mut TestAppContext) {
     let mut ui = Ui::open(cx, "drop-after-key");
     ui.press("down");

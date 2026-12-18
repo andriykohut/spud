@@ -1042,7 +1042,6 @@ impl<'a> Ui<'a> {
     }
 
     /// Drags with the mouse from `from` to `to`, holding the button.
-    #[cfg(not(windows))]
     fn drag_mouse(&mut self, from: Point<Pixels>, to: Point<Pixels>) -> &mut Self {
         self.cx
             .update_window(self.window, |_, window, cx| {

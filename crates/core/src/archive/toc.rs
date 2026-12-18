@@ -20,17 +20,34 @@ pub(super) struct Item {
     /// Its record's position among the archive's records, which reading its
     /// bytes goes by; 0 for a folder that only deeper entries imply.
     pub index: usize,
+    /// What kind of link it is, if it is one.
+    pub link: Option<Link>,
+    /// Its permission bits (at most `0o7777`), where the format stores them.
+    pub mode: Option<u32>,
 }
 
 impl Item {
-    const FOLDER: Item = Item {
+    pub(super) const FOLDER: Item = Item {
         is_dir: true,
         size: 0,
         size_known: true,
         modified: None,
         encrypted: false,
         index: 0,
+        link: None,
+        mode: None,
     };
+}
+
+/// How an item links to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Link {
+    /// A link by path: a zip or 7z keeps the path as the item's bytes, a tar
+    /// in its header.
+    Symbolic,
+    /// A tar's second name for an item recorded before it, named in its
+    /// header.
+    Hard,
 }
 
 /// The items of one archive, as a tree of folders.
@@ -44,6 +61,9 @@ pub(super) struct Toc {
     /// Whether reading the names took a password: a 7z whose names are
     /// encrypted.
     pub needs_password: bool,
+    /// How many items [`Toc::add`] left out for a name that reaches outside
+    /// the archive's top.
+    pub left_out: usize,
 }
 
 #[derive(Debug)]
@@ -58,16 +78,19 @@ impl Toc {
         Toc {
             folders: vec![HashMap::new()],
             needs_password: false,
+            left_out: 0,
         }
     }
 
     /// Adds the item the archive records as `name`, along with the folders
     /// on its way. A name that is absolute, has a drive (`C:`) in any part,
-    /// or climbs above the archive's top is left out. A folder stays a folder
-    /// whatever else the archive records by its name; any other name recorded
-    /// twice keeps the later record.
+    /// or climbs above the archive's top is left out and counted in
+    /// [`Toc::left_out`]; one that names the top itself, such as `./`, is
+    /// passed over. A folder stays a folder whatever else the archive records
+    /// by its name; any other name recorded twice keeps the later record.
     pub(super) fn add(&mut self, name: &str, item: Item) {
         let Some(parts) = normalised(name) else {
+            self.left_out += 1;
             return;
         };
         let Some((name, on_the_way)) = parts.split_last() else {
@@ -149,12 +172,30 @@ impl Toc {
         }
         Some((items, bytes))
     }
+
+    /// Every item inside the folder at `path`, at any depth, with its
+    /// `/`-separated path from that folder; a folder comes before what it
+    /// holds. `None` if `path` isn't a folder.
+    pub(super) fn under(&self, path: &str) -> Option<Vec<(String, Item)>> {
+        let mut items = Vec::new();
+        let mut folders = vec![(String::new(), self.find(path)?)];
+        while let Some((prefix, folder)) = folders.pop() {
+            for (name, node) in &self.folders[folder] {
+                let path = format!("{prefix}{name}");
+                if let Some(sub) = node.folder {
+                    folders.push((format!("{path}/"), sub));
+                }
+                items.push((path, node.item));
+            }
+        }
+        Some(items)
+    }
 }
 
 /// The parts of `name`'s path from the archive's top, taking `\` as a
-/// separator too and resolving `.` and `..`; `None` if it is empty, absolute,
-/// has a drive (`C:`) in any part, or climbs above the top.
-fn normalised(name: &str) -> Option<Vec<&str>> {
+/// separator too and resolving `.` and `..`, none for the top itself; `None`
+/// if it is absolute, has a drive (`C:`) in any part, or climbs above the top.
+pub(super) fn normalised(name: &str) -> Option<Vec<&str>> {
     if name.starts_with(['/', '\\']) {
         return None;
     }
@@ -171,5 +212,5 @@ fn normalised(name: &str) -> Option<Vec<&str>> {
             _ => parts.push(part),
         }
     }
-    (!parts.is_empty()).then_some(parts)
+    Some(parts)
 }

@@ -192,7 +192,7 @@ impl TableDelegate for Files {
     /// the last row, is [`folder_menu`].
     fn context_menu(
         &mut self,
-        _: usize,
+        row: usize,
         menu: PopupMenu,
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
@@ -201,7 +201,7 @@ impl TableDelegate for Files {
         // already shows it; the menu is built once, as it opens, so it no longer needs the row.
         let table = cx.entity();
         cx.defer(move |cx| table.update(cx, |table, cx| table.set_right_clicked_row(None, cx)));
-        row_menu(self, menu, cx)
+        row_menu(self, row, menu, cx)
     }
 
     fn render_td(
@@ -523,10 +523,9 @@ impl TableDelegate for Files {
         }
         // The pane decides whether the row is a folder's that takes the files (see
         // `Pane::drop_target`).
-        let row = row.on_drag_move(cx.listener(claim_drop::<ExternalPaths>(row_ix)));
-        #[cfg(not(windows))]
-        let row = row.on_drag_move(cx.listener(claim_drop::<DraggedRows>(row_ix)));
         let row = row
+            .on_drag_move(cx.listener(claim_drop::<ExternalPaths>(row_ix)))
+            .on_drag_move(cx.listener(claim_drop::<DraggedRows>(row_ix)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |table, _, window, cx| {
@@ -580,6 +579,10 @@ impl TableDelegate for Files {
             );
         #[cfg(windows)]
         let row = row.on_mouse_move(cx.listener(|table, ev: &MouseMoveEvent, window, cx| {
+            // Rows inside an archive drag only within the window (see below).
+            if table.delegate().in_archive {
+                return;
+            }
             let Some((row, start)) = table.delegate().press else {
                 return;
             };
@@ -604,13 +607,15 @@ impl TableDelegate for Files {
             start_drag_out(paths, pane, window, cx);
         }));
         // Elsewhere GPUI runs the drag and hands the files to macOS or Wayland once it leaves the
-        // window; on X11 the pane takes it from there (see `Pane::drag_out_of_window`).
-        #[cfg(not(windows))]
-        let row = row.when(!self.in_archive, |row| {
+        // window; on X11 the pane takes it from there (see `Pane::drag_out_of_window`). Items
+        // inside an archive, which other apps can't open, drag only within the window, on every
+        // OS.
+        row.when(cfg!(not(windows)) || self.in_archive, |row| {
             row.on_drag(
                 DraggedRows {
                     table: cx.entity().downgrade(),
                     row: row_ix,
+                    in_archive: self.in_archive,
                 },
                 |dragged, offset, _, cx| {
                     let label =
@@ -632,6 +637,9 @@ impl TableDelegate for Files {
                 },
             )
             .external_drag_payload(|dragged: &DraggedRows, _, cx| {
+                if dragged.in_archive {
+                    return None;
+                }
                 let table = dragged.table.upgrade()?;
                 let files = table.read(cx).delegate();
                 let paths = files
@@ -639,8 +647,7 @@ impl TableDelegate for Files {
                     .map(|e| (e.path.clone(), e.is_dir));
                 Some(ExternalDragPayload::Files(FileDragPaths::new(paths)))
             })
-        });
-        row
+        })
     }
 
     fn loading(&self, _: &App) -> bool {
@@ -650,12 +657,10 @@ impl TableDelegate for Files {
 
 impl Files {
     /// The items a drag from `row` takes: the marked ones when `row` is
-    /// marked, or else `row` alone; none inside an archive.
+    /// marked, or else `row` alone.
     pub(super) fn dragged(&self, row: usize) -> impl Iterator<Item = &Entry> {
         let marked = self.marks.is_marked(row);
-        let rows: Vec<usize> = if self.in_archive {
-            Vec::new()
-        } else if marked {
+        let rows: Vec<usize> = if marked {
             self.marks.marked().collect()
         } else {
             vec![row]
@@ -668,11 +673,16 @@ impl Files {
 /// marks or the cursor row as their keys do: empty (so not shown) while a name
 /// is being edited, when a right-click in the name field gets the field's own.
 /// Inside an archive the [`CHANGES`] are greyed out.
-pub(super) fn row_menu(files: &Files, menu: PopupMenu, cx: &App) -> PopupMenu {
+pub(super) fn row_menu(files: &Files, row: usize, menu: PopupMenu, cx: &App) -> PopupMenu {
     let (Some(focus), None) = (&files.focus, &files.rename) else {
         return menu;
     };
     let archive = files.in_archive;
+    let extractable = archive
+        || files
+            .entries
+            .get(row)
+            .is_some_and(|e| !e.is_dir && spud_core::archive::Format::of(&e.name).is_some());
     menu.action_context(focus.clone())
         .menu(t!("cmd-open"), Box::new(Open))
         .when(Store::get(cx).switch(&TABS), |menu| {
@@ -685,18 +695,24 @@ pub(super) fn row_menu(files: &Files, menu: PopupMenu, cx: &App) -> PopupMenu {
             Box::new(RevealInFileManager),
         )
         .separator()
-        .menu_with_disabled(
+        .menu(
             t!("cmd-copy-to-the-other-pane"),
             Box::new(workspace::CopyTo),
-            archive,
         )
         .menu_with_disabled(
             t!("cmd-move-to-the-other-pane"),
             Box::new(workspace::MoveTo),
             archive,
         )
+        .when(extractable, |menu| {
+            menu.separator()
+                .when(!archive, |menu| {
+                    menu.menu(t!("cmd-extract-here"), Box::new(ExtractHere))
+                })
+                .menu(t!("cmd-extract"), Box::new(workspace::Extract))
+        })
         .separator()
-        .menu_with_disabled(t!("cmd-copy"), Box::new(workspace::CopyFiles), archive)
+        .menu(t!("cmd-copy"), Box::new(workspace::CopyFiles))
         .menu_with_disabled(t!("cmd-cut"), Box::new(workspace::CutFiles), archive)
         .menu_with_disabled(t!("cmd-paste"), Box::new(workspace::PasteFiles), archive)
         .menu(t!("cmd-copy-full-paths"), Box::new(workspace::CopyPaths))

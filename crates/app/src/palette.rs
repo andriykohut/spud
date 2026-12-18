@@ -50,6 +50,8 @@ pub const LIST: &[Entry] = &[
     ("cmd-go-to-a-folder", &pane::GoToPath),
     ("cmd-copy-to-the-other-pane", &workspace::CopyTo),
     ("cmd-move-to-the-other-pane", &workspace::MoveTo),
+    ("cmd-extract", &workspace::Extract),
+    ("cmd-extract-here", &pane::ExtractHere),
     ("cmd-copy", &workspace::CopyFiles),
     ("cmd-cut", &workspace::CutFiles),
     ("cmd-paste", &workspace::PasteFiles),

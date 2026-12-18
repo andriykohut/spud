@@ -44,6 +44,8 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("go_to_a_folder", &pane::GoToPath),
     ("copy_to_the_other_pane", &workspace::CopyTo),
     ("move_to_the_other_pane", &workspace::MoveTo),
+    ("extract", &workspace::Extract),
+    ("extract_here", &pane::ExtractHere),
     ("copy", &workspace::CopyFiles),
     ("cut", &workspace::CutFiles),
     ("paste", &workspace::PasteFiles),

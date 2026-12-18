@@ -1,15 +1,14 @@
-//! Copies and moves running in the background. Jobs on different disks run at
-//! once; jobs sharing a disk wait their turn. A strip at the bottom of the
-//! window sums them up while any are left, and Ctrl+J opens a drawer above it
-//! with one row per job to pause or cancel it. A job that met items already at
-//! their destination finishes everything else first; its row then expands into
-//! a list of those conflicts, each settled with a key that starts a new job.
-//! Jobs also keeps the last file operation, from either pane or a job, for
-//! Ctrl+Z to undo as a job of its own.
+//! Copies, moves and extractions running in the background. Jobs on different
+//! disks run at once; jobs sharing a disk wait their turn. A strip at the
+//! bottom of the window sums them up while any are left, and Ctrl+J opens a
+//! drawer above it with one row per job to pause or cancel it. A job that met
+//! items already at their destination finishes everything else first; its row
+//! then expands into a list of those conflicts, each settled with a key that
+//! starts a new job. Jobs also keeps the last file operation, from either pane
+//! or a job, for Ctrl+Z to undo as a job of its own.
 
 use std::{
     collections::VecDeque,
-    fs::Metadata,
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
@@ -22,8 +21,8 @@ use gpui_kit::{
     *,
 };
 use spud_core::{
-    format_size, format_time, t,
-    transfer::{self, Clash, Conflict, Progress, Report, Transfer},
+    archive, format_size, format_time, t,
+    transfer::{self, Clash, Conflict, Facts, Progress, Report, Transfer},
     undo::{self, Done},
 };
 
@@ -140,6 +139,9 @@ struct Job {
     /// a moved folder moves a nested item; the folders it leaves empty are
     /// removed up to here.
     within: PathBuf,
+    /// Whether it extracts archive files whole, each into the folder its
+    /// destination names, rather than items to their destinations.
+    whole: bool,
     disks: Vec<String>,
     origin: Origin,
     progress: Arc<Progress>,
@@ -294,18 +296,20 @@ impl Jobs {
         self.queue(Job::new(how, sources, dests, on_clash, origin, within), cx);
     }
 
-    /// Queues copying `sources`, dropped on `origin`, to `dests`, as
-    /// [`Jobs::add`] does with clashes left to decide on; once it finishes
-    /// without problems, it tells `origin` what it copied.
+    /// Queues copying or extracting `sources`, dropped on `origin`, to
+    /// `dests`, as [`Jobs::add`] does with clashes left to decide on; once it
+    /// finishes without problems, it tells `origin` what it copied or
+    /// extracted.
     pub fn add_dropped(
         &mut self,
+        how: Transfer,
         sources: Vec<PathBuf>,
         dests: Vec<PathBuf>,
         origin: Origin,
         cx: &mut Context<Self>,
     ) {
         let within = picked_in(&sources);
-        let mut job = Job::new(Transfer::Copy, sources, dests, Clash::Ask, origin, within);
+        let mut job = Job::new(how, sources, dests, Clash::Ask, origin, within);
         job.says_done = true;
         self.queue(job, cx);
     }
@@ -331,6 +335,16 @@ impl Jobs {
             .filter(|job| !matches!(job.state, State::Finished(_)) || !job.conflicts().is_empty())
             .filter(|job| job.sources.iter().chain(&job.dests).any(on))
             .count()
+    }
+
+    /// The sources of the extractions still in the drawer: running, paused,
+    /// queued, or finished with conflicts left to settle.
+    pub fn reading(&self) -> Vec<PathBuf> {
+        (self.list.iter())
+            .filter(|job| job.how == Transfer::Extract && job.undo.is_none())
+            .filter(|job| !matches!(job.state, State::Finished(_)) || !job.conflicts().is_empty())
+            .flat_map(|job| job.sources.clone())
+            .collect()
     }
 
     /// Starts undoing the last file operation as a job whose outcome goes to
@@ -484,12 +498,13 @@ impl Jobs {
         let (changed, mut message) = match &job.undo {
             Some((done, what)) => (done.folders(), Some(undone(what, &report))),
             None => {
-                let moved_from = job.sources.iter().filter(|_| job.how == Transfer::Move);
-                let mut changed: Vec<PathBuf> = job
-                    .dests
-                    .iter()
+                let moved_from = (job.sources.iter())
+                    .filter(|_| job.how == Transfer::Move)
+                    .filter_map(|p| p.parent());
+                let mut changed: Vec<PathBuf> = (job.dests.iter())
+                    .filter_map(|d| job.folder_of(d))
                     .chain(moved_from)
-                    .filter_map(|p| p.parent().map(Path::to_path_buf))
+                    .map(Path::to_path_buf)
                     .collect();
                 if job.how == Transfer::Move {
                     changed.push(job.within.clone());
@@ -507,7 +522,11 @@ impl Jobs {
             self.last = if job.undo.is_none() && !(placed.is_empty() && made.is_empty()) {
                 let what = job.done_what();
                 let done = Done::Transferred {
-                    how: job.how,
+                    // Undoing an extraction takes back what it made, as undoing a copy does.
+                    how: match job.how {
+                        Transfer::Extract => Transfer::Copy,
+                        how => how,
+                    },
                     placed,
                     made,
                     at,
@@ -520,14 +539,18 @@ impl Jobs {
         }
         if job.says_done && clean {
             let what = crate::pane::what(&job.sources);
-            let to = job.dests.first().and_then(|d| d.parent());
+            let to = job.dests.first().and_then(|d| job.folder_of(d));
             let to = to.map(folder_name).unwrap_or_default();
             let key = undoable
                 .then(|| crate::keys::shown(&workspace::Undo, cx))
                 .flatten();
+            let (said, said_undo) = match job.how {
+                Transfer::Extract => ("note-extracted-to", "note-extracted-to-undo"),
+                _ => ("note-copied-to", "note-copied-to-undo"),
+            };
             message = Some(match key {
-                Some(key) => t!("note-copied-to-undo", what = what, to = to, key = key),
-                None => t!("note-copied-to", what = what, to = to),
+                Some(key) => t!(said_undo, what = what, to = to, key = key),
+                None => t!(said, what = what, to = to),
             });
         }
         // An undo, and a copy that says it's done, tell of it in a pane's note instead.
@@ -1087,13 +1110,13 @@ fn undone(what: &str, report: &Report) -> String {
 }
 
 /// The size and the modification time of an item in a conflict list.
-fn describe(meta: &Metadata) -> (String, String) {
-    let size = if meta.is_dir() {
+fn describe(facts: &Facts) -> (String, String) {
+    let size = if facts.is_dir {
         t!("job-folder")
     } else {
-        format_size(meta.len())
+        format_size(facts.size)
     };
-    let date = meta.modified().map_or_else(|_| "?".into(), format_time);
+    let date = facts.modified.map_or_else(|| "?".into(), format_time);
     (size, date)
 }
 
@@ -1107,11 +1130,21 @@ impl Job {
         origin: Origin,
         within: PathBuf,
     ) -> Self {
-        let folders = [sources.first(), dests.first()];
-        let mut disks: Vec<String> = folders
+        // An extraction reads the archive file the first source is in, or is.
+        let inside = (sources.first())
+            .filter(|_| how == Transfer::Extract)
+            .and_then(|s| archive::boundary(s));
+        let whole = (inside.as_ref()).is_some_and(|(_, inner)| inner.as_os_str().is_empty());
+        let from = match &inside {
+            Some((file, _)) => Some(file.as_path()),
+            None => sources.first().and_then(|s| s.parent()),
+        };
+        // The folder it puts things in, as `folder_of` gives it: a whole archive's destination
+        // can be a drive's root or a mount point, whose parent is on another disk or none.
+        let to = (dests.first()).and_then(|d| if whole { Some(d.as_path()) } else { d.parent() });
+        let mut disks: Vec<String> = [from, to]
             .into_iter()
             .flatten()
-            .filter_map(|p| p.parent())
             .flat_map(transfer::disks)
             .collect();
         disks.sort();
@@ -1125,6 +1158,7 @@ impl Job {
             undo: None,
             says_done: false,
             within,
+            whole,
             disks,
             origin,
             progress: Arc::default(),
@@ -1142,6 +1176,7 @@ impl Job {
         let verb = match self.how {
             Transfer::Copy => t!("job-copy"),
             Transfer::Move => t!("job-move"),
+            Transfer::Extract => t!("job-extract"),
         };
         let what = match self.sources.as_slice() {
             [one] => one
@@ -1154,9 +1189,20 @@ impl Job {
         let to = self
             .dests
             .first()
-            .and_then(|d| d.parent())
+            .and_then(|d| self.folder_of(d))
             .map_or(String::new(), |d| d.display().to_string());
         (verb, what, to)
+    }
+
+    /// The folder `dest`, one of the job's destinations, puts things in: the
+    /// destination itself for an archive extracted whole, else the folder
+    /// it's in.
+    fn folder_of<'a>(&self, dest: &'a Path) -> Option<&'a Path> {
+        if self.whole {
+            Some(dest)
+        } else {
+            dest.parent()
+        }
     }
 
     /// The job in words with `status` after it, as a screen reader says it:
@@ -1175,18 +1221,21 @@ impl Job {
         }
     }
 
-    /// What a copy or move did, as undoing names it: "copy of a.txt to D:\backup".
+    /// What a copy, move or extraction did, as undoing names it: "copy of
+    /// a.txt to D:\backup".
     fn done_what(&self) -> String {
         let to = self
             .dests
             .first()
-            .and_then(|d| d.parent())
+            .and_then(|d| self.folder_of(d))
             .map_or(String::new(), |d| d.display().to_string());
         let id = match (self.how, self.sources.len()) {
             (Transfer::Copy, 1) => "done-copy",
             (Transfer::Copy, _) => "done-copy-many",
             (Transfer::Move, 1) => "done-move",
             (Transfer::Move, _) => "done-move-many",
+            (Transfer::Extract, 1) => "done-extract",
+            (Transfer::Extract, _) => "done-extract-many",
         };
         let name = self.sources.first().and_then(|s| s.file_name());
         let name = name.unwrap_or_default().to_string_lossy();

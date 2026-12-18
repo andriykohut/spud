@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use crate::{
@@ -30,6 +30,9 @@ pub(crate) use os::rename_no_replace;
 pub enum Transfer {
     Copy,
     Move,
+    /// Copies out of archives: an item inside one to its destination, or a
+    /// whole archive file into the folder its destination names.
+    Extract,
 }
 
 /// What a transfer does with an item whose destination already exists.
@@ -53,13 +56,118 @@ pub enum Clash {
 pub struct Conflict {
     pub source: PathBuf,
     pub dest: PathBuf,
-    /// The source's metadata when the clash was found.
-    pub new: fs::Metadata,
-    /// The existing item's metadata when the clash was found.
-    pub existing: fs::Metadata,
+    /// The source's facts when the clash was found.
+    pub new: Facts,
+    /// The existing item's facts when the clash was found.
+    pub existing: Facts,
     /// Whether replacing it was tried and it can't go to the Recycle Bin, so
     /// replacing it deletes it for good.
     pub no_bin: bool,
+}
+
+/// What a conflict list shows of an item, held apart from any file so that an
+/// item inside an archive can state it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Facts {
+    pub is_dir: bool,
+    /// Size in bytes.
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl From<&fs::Metadata> for Facts {
+    fn from(meta: &fs::Metadata) -> Self {
+        Facts {
+            is_dir: meta.is_dir(),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+/// What to do with an item whose destination exists, as [`settle`] decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settle {
+    Ask,
+    Skip,
+    Replace,
+    KeepBoth,
+}
+
+/// What `on_clash` makes of an incoming item `new` whose destination
+/// `existing` is there: decided before anything is written. Under
+/// [`Clash::OverwriteOlder`] an incoming item that is older than `existing`, or
+/// as old, is skipped.
+pub(crate) fn settle(on_clash: Clash, new: &Facts, existing: &Path) -> Settle {
+    match on_clash {
+        Clash::Ask => Settle::Ask,
+        Clash::Skip => Settle::Skip,
+        Clash::Overwrite => Settle::Replace,
+        Clash::OverwriteOlder => {
+            let modified = existing.symlink_metadata().and_then(|m| m.modified()).ok();
+            if new.modified > modified {
+                Settle::Replace
+            } else {
+                Settle::Skip
+            }
+        }
+        Clash::KeepBoth => Settle::KeepBoth,
+    }
+}
+
+/// Why [`swap_in`] left the old item where it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Swap {
+    /// The old item can't go to the Recycle Bin and deleting it for good wasn't allowed.
+    NoBin,
+    /// What went wrong, in spud's words.
+    Failed(String),
+}
+
+/// Puts the finished item `temp` in place of the existing `dst`: `dst` goes to
+/// the Recycle Bin, or is deleted for good where it can't go there and
+/// `for_good` allows it, and `temp` is renamed to `dst`. `Ok(true)` means the
+/// old item went to the bin, `Ok(false)` that it was deleted. When `dst`
+/// stays, `put_back` runs to take `temp` away, and the error says why; if the
+/// final rename fails, `dst` is already gone and the error names where the new
+/// item is.
+pub(crate) fn swap_in(
+    temp: &Path,
+    dst: &Path,
+    for_good: bool,
+    put_back: impl FnOnce(),
+) -> Result<bool, Swap> {
+    let refused = recycle::to_bin(&[dst.to_path_buf()])
+        .pop()
+        .map(|(_, why)| why);
+    match &refused {
+        None => {}
+        Some(NotBinned::CantGo) if for_good => {
+            if let Err(e) = remove(dst) {
+                put_back();
+                let error = error_text(&e);
+                return Err(Swap::Failed(t!("transfer-cant-delete-old", error = error)));
+            }
+        }
+        Some(NotBinned::CantGo) => {
+            put_back();
+            return Err(Swap::NoBin);
+        }
+        Some(NotBinned::Failed(e)) => {
+            put_back();
+            let error = e.to_string();
+            return Err(Swap::Failed(t!("transfer-cant-bin-old", error = error)));
+        }
+    }
+    if let Err(e) = os::rename_no_replace(temp, dst) {
+        let (error, path) = (error_text(&e), temp.display().to_string());
+        return Err(Swap::Failed(t!(
+            "transfer-new-one-at",
+            error = error,
+            path = path
+        )));
+    }
+    Ok(refused.is_none())
 }
 
 /// An item a transfer put in place, and where it came from.
@@ -93,7 +201,7 @@ pub struct Progress {
 
 impl Progress {
     /// Waits while the transfer is paused; false once it's cancelled.
-    fn proceed(&self) -> bool {
+    pub(crate) fn proceed(&self) -> bool {
         while self.paused.load(Relaxed) && !self.cancelled.load(Relaxed) {
             thread::sleep(Duration::from_millis(50));
         }
@@ -229,11 +337,42 @@ pub fn check(sources: &[PathBuf], dests: &[PathBuf]) -> Result<Option<String>, S
     }
     if let ([src], [dst]) = (sources, dests)
         && dst.symlink_metadata().is_ok()
-        && !(is_dir(src) && is_dir(dst))
+        && !(is_folder(src) && is_dir(dst))
     {
         return Ok(Some(t!("name-exists", name = name(dst))));
     }
     Ok(None)
+}
+
+/// Checks extracting into `folder`: `Err` with why nothing can be written
+/// there, which is a folder inside an archive (an archive file included) or a
+/// last name the OS refuses; a note that it will be created when it's missing.
+pub fn check_into(folder: &Path) -> Result<Option<String>, String> {
+    if let Some((file, _)) = archive::boundary(folder) {
+        return Err(archive::read_only(&file));
+    }
+    if let Some(problem) = folder
+        .file_name()
+        .and_then(|n| invalid_name(&n.to_string_lossy()))
+    {
+        return Err(problem);
+    }
+    Ok(folder.symlink_metadata().is_err().then(|| {
+        t!(
+            "transfer-will-create",
+            folder = folder.display().to_string()
+        )
+    }))
+}
+
+/// Whether `path` is a folder, one inside an archive included.
+fn is_folder(path: &Path) -> bool {
+    match archive::boundary(path) {
+        Some((_, inner)) if !inner.as_os_str().is_empty() => {
+            archive::entry(path).is_ok_and(|e| e.is_dir)
+        }
+        _ => is_dir(path),
+    }
 }
 
 /// `dir` spelled the way the OS stores it, as far as it exists, so that two
@@ -249,6 +388,12 @@ fn resolve(dir: &Path) -> PathBuf {
 /// `on_clash`, and reports how it went. Does nothing when [`check`] finds a
 /// problem. Follows the pause and cancel requests in `progress`.
 ///
+/// [`Transfer::Extract`] reads each source that is an item inside an archive
+/// like a copied file, and each that is an archive file whole, into the folder
+/// its destination names: its one top-level item straight in, several in a new
+/// folder named after the archive. It checks each folder it writes into with
+/// [`check_into`] rather than running [`check`].
+///
 /// A move within one drive renames; across drives each file is copied, its
 /// size checked against the original, and only then is the original deleted.
 /// An item being replaced that can't go to the Recycle Bin is deleted for good
@@ -261,6 +406,9 @@ pub fn run(
     for_good: bool,
     progress: &Progress,
 ) -> Report {
+    if how == Transfer::Extract {
+        return archive::extract(sources, dests, on_clash, for_good, progress);
+    }
     let mut copier = Copier {
         how,
         on_clash,
@@ -336,6 +484,7 @@ impl Copier<'_> {
         match self.how {
             Transfer::Copy => self.copy(src, dst),
             Transfer::Move => self.move_item(src, dst),
+            Transfer::Extract => unreachable!("run hands extracting to archive::extract"),
         }
     }
 
@@ -357,25 +506,28 @@ impl Copier<'_> {
     /// Settles `src`, whose destination `dst` already exists, the way
     /// `on_clash` says; false when `src` is left where it is.
     fn clash(&mut self, src: &Path, dst: &Path) -> bool {
-        match self.on_clash {
-            Clash::Ask => {
+        let new = match src.symlink_metadata() {
+            Ok(meta) => Facts::from(&meta),
+            Err(e) => {
+                self.fail(src, error_text(&e));
+                return false;
+            }
+        };
+        match settle(self.on_clash, &new, dst) {
+            Settle::Ask => {
                 self.conflict(src, dst, false);
                 false
             }
-            Clash::OverwriteOlder if !newer(src, dst) => {
+            Settle::Skip => {
                 self.skipped += 1;
                 false
             }
-            Clash::Skip => {
-                self.skipped += 1;
-                false
-            }
-            Clash::Overwrite | Clash::OverwriteOlder => {
+            Settle::Replace => {
                 self.replace(src, dst);
                 true
             }
-            Clash::KeepBoth => {
-                self.transfer(src, &free_name(dst, is_dir(src)));
+            Settle::KeepBoth => {
+                self.transfer(src, &free_name(dst, new.is_dir));
                 true
             }
         }
@@ -387,8 +539,8 @@ impl Copier<'_> {
             (Ok(new), Ok(existing)) => self.report.conflicts.push(Conflict {
                 source: src.to_path_buf(),
                 dest: dst.to_path_buf(),
-                new,
-                existing,
+                new: Facts::from(&new),
+                existing: Facts::from(&existing),
                 no_bin,
             }),
             (Err(e), _) | (_, Err(e)) => self.fail(src, error_text(&e)),
@@ -423,32 +575,11 @@ impl Copier<'_> {
                 remove(&temp)
             };
         };
-        let refused = recycle::to_bin(&[dst.to_path_buf()])
-            .pop()
-            .map(|(_, why)| why);
-        match &refused {
-            None => {}
-            Some(NotBinned::CantGo) if self.for_good => {
-                if let Err(e) = remove(dst) {
-                    put_back();
-                    let error = error_text(&e);
-                    return self.fail(src, t!("transfer-cant-delete-old", error = error));
-                }
-            }
-            Some(NotBinned::CantGo) => {
-                put_back();
-                return self.conflict(src, dst, true);
-            }
-            Some(NotBinned::Failed(e)) => {
-                put_back();
-                let error = e.to_string();
-                return self.fail(src, t!("transfer-cant-bin-old", error = error));
-            }
-        }
-        if let Err(e) = os::rename_no_replace(&temp, dst) {
-            let (error, path) = (error_text(&e), temp.display().to_string());
-            return self.fail(src, t!("transfer-new-one-at", error = error, path = path));
-        }
+        let binned = match swap_in(&temp, dst, self.for_good, put_back) {
+            Ok(binned) => binned,
+            Err(Swap::NoBin) => return self.conflict(src, dst, true),
+            Err(Swap::Failed(why)) => return self.fail(src, why),
+        };
         if self.how == Transfer::Move && !renamed {
             if tree_size(dst) != tree_size(src) {
                 return self.fail(src, t!("transfer-size-differs"));
@@ -457,7 +588,7 @@ impl Copier<'_> {
                 return self.fail(src, error_text(&e));
             }
         }
-        self.place(src, dst, refused.is_none());
+        self.place(src, dst, binned);
     }
 
     /// Waits while paused; false, noting the interruption, once cancelled.
@@ -590,6 +721,15 @@ pub fn disks(path: &Path) -> Vec<String> {
 /// `path` if nothing is there, or else the first free `name (n).ext` next to
 /// it from n = 2; for a folder, `name (n)`.
 pub fn free_name(path: &Path, is_dir: bool) -> PathBuf {
+    free_name_except(path, is_dir, |_| false)
+}
+
+/// [`free_name`], also passing over each name `taken` holds for.
+pub(crate) fn free_name_except(
+    path: &Path,
+    is_dir: bool,
+    taken: impl Fn(&Path) -> bool,
+) -> PathBuf {
     let numbered = |n: u32| match (path.file_stem(), path.extension()) {
         (Some(stem), Some(ext)) if !is_dir => {
             format!("{} ({n}).{}", stem.to_string_lossy(), ext.to_string_lossy())
@@ -598,14 +738,8 @@ pub fn free_name(path: &Path, is_dir: bool) -> PathBuf {
     };
     std::iter::once(path.to_path_buf())
         .chain((2..).map(|n| path.with_file_name(numbered(n))))
-        .find(|p| p.symlink_metadata().is_err())
+        .find(|p| !taken(p) && p.symlink_metadata().is_err())
         .expect("the numbers never run out")
-}
-
-/// Whether `src` was modified later than `dst`.
-fn newer(src: &Path, dst: &Path) -> bool {
-    let modified = |p: &Path| p.symlink_metadata().and_then(|m| m.modified()).ok();
-    modified(src) > modified(dst)
 }
 
 /// Removes the folders above `path` that are empty, up to but not including
@@ -1258,6 +1392,50 @@ mod tests {
         let wanted = crate::i18n::text(crate::i18n::Language::English, "error-not-found", None);
         assert!(reason.contains(&wanted), "{reason}");
         assert!(!reason.contains("os error"), "{reason}");
+        fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    /// A zip in `dir` holding the file `2024/beach.jpg`.
+    fn photos_zip(dir: &Path) -> PathBuf {
+        use std::io::Write;
+        let path = dir.join("photos.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("2024/beach.jpg", options).unwrap();
+        zip.write_all(b"x").unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn a_folder_inside_an_archive_onto_a_folder_merges_without_a_note() {
+        let (from, to) = scratch("archive-merge");
+        let zip = photos_zip(&from);
+        fs::create_dir(to.join("2024")).unwrap();
+        assert_eq!(check(&[zip.join("2024")], &[to.join("2024")]), Ok(None));
+        fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_folder_inside_an_archive_cant_be_extracted_into() {
+        let (from, _) = scratch("archive-into");
+        let zip = photos_zip(&from);
+        let wanted = Err(archive::read_only(&zip));
+        assert_eq!(check_into(&zip.join("2024")), wanted);
+        assert_eq!(check_into(&zip), wanted);
+        fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_missing_folder_will_be_created() {
+        let (from, _) = scratch("will-create");
+        let new = from.join("new");
+        let folder = new.display().to_string();
+        assert_eq!(
+            check_into(&new),
+            Ok(Some(t!("transfer-will-create", folder = folder)))
+        );
+        assert_eq!(check_into(&from), Ok(None));
         fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 

@@ -1,19 +1,21 @@
 //! The archive formats spud reads, told apart by name, and a reader per
-//! format for its table of contents and for one item's bytes. zip and 7z keep
-//! a table of their own; a tar has none, so its whole stream is read; a lone
-//! compressed file holds one file and is listed without unpacking it. Only zip
-//! and 7z encrypt; a zip never its names.
+//! format for its table of contents and for the bytes of one item, or of many
+//! in one pass through the archive. zip and 7z keep a table of their own; a
+//! tar has none, so its whole stream is read; a lone compressed file holds one
+//! file and is listed without unpacking it. Only zip and 7z encrypt; a zip
+//! never its names.
 
 use super::{
     Problem,
-    toc::{Item, Toc},
+    toc::{Item, Link, Toc},
 };
 use sevenz_rust2::Password;
 use std::{
     borrow::Cow,
+    collections::HashSet,
     fs::File,
     io::{self, BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 use zip::result::ZipError;
@@ -40,7 +42,7 @@ pub enum Packing {
 }
 
 /// Name endings and their formats, the tar ones before the lone ones they end with.
-const ENDINGS: [(&str, Format); 16] = [
+pub(super) const ENDINGS: [(&str, Format); 16] = [
     (".tar", Format::Tar(Packing::Plain)),
     (".tar.gz", Format::Tar(Packing::Gzip)),
     (".tgz", Format::Tar(Packing::Gzip)),
@@ -111,61 +113,163 @@ pub(super) fn read_item<T>(
     password: Option<&str>,
     each: impl FnOnce(&mut dyn Read) -> io::Result<T>,
 ) -> io::Result<T> {
+    let (mut each, mut result) = (Some(each), None);
+    self::each(
+        path,
+        shown,
+        format,
+        password,
+        &HashSet::from([item.index]),
+        |_, _, reader| {
+            if let Some(each) = each.take() {
+                result = Some(each(reader));
+            }
+            Ok(())
+        },
+    )?;
+    result.unwrap_or_else(|| Err(io::ErrorKind::NotFound.into()))
+}
+
+/// Hands `each` the bytes of every item whose index is in `wanted`, in
+/// archive order, from the archive file at `path` in `format`, decrypted with
+/// `password` where encrypted; `shown` is the archive as spud shows it, which
+/// a [`Problem`] names. For a tar link, `each` also gets the target its header
+/// names; a zip or 7z link's target is its bytes. The archive is read
+/// once: a tar or lone file as one stream, up to the last wanted item, and
+/// each 7z block that holds a wanted item once, up to its last wanted item.
+/// An index past the last record, as when the archive changed since its
+/// table of contents was read, is passed over in a tar or 7z.
+///
+/// Fails as [`read_item`] does, at the first item that fails, having handed
+/// over the items before it; errors `each` returns pass through and stop it.
+/// A zip fails at an index past its last record.
+pub(super) fn each(
+    path: &Path,
+    shown: &Path,
+    format: Format,
+    password: Option<&str>,
+    wanted: &HashSet<usize>,
+    mut each: impl FnMut(usize, Option<&Path>, &mut dyn Read) -> io::Result<()>,
+) -> io::Result<()> {
     let file = File::open(path)?;
+    let mut order: Vec<usize> = wanted.iter().copied().collect();
+    order.sort_unstable();
     match format {
         Format::Zip => {
             let mut zip =
                 zip::ZipArchive::new(BufReader::new(file)).map_err(|e| zip_problem(shown, e))?;
-            let entry = match password {
-                Some(password) => zip.by_index_decrypt(item.index, password.as_bytes()),
-                None => zip.by_index(item.index),
+            for index in order {
+                let entry = match password {
+                    Some(password) => zip.by_index_decrypt(index, password.as_bytes()),
+                    None => zip.by_index(index),
+                }
+                .map_err(|e| zip_problem(shown, e))?;
+                let encrypted = entry.encrypted();
+                each(
+                    index,
+                    None,
+                    &mut Checked {
+                        reader: entry,
+                        shown,
+                        encrypted,
+                    },
+                )?;
             }
-            .map_err(|e| zip_problem(shown, e))?;
-            each(&mut Checked::new(entry, shown, item))
+            Ok(())
         }
         Format::SevenZ => {
             let password = password.map_or_else(Password::empty, Password::from);
             let mut file = BufReader::new(file);
             let archive = sevenz_rust2::Archive::read(&mut file, &password)
                 .map_err(|e| seven_z_problem(shown, e))?;
-            let Some(block) = archive.stream_map.file_block_index[item.index] else {
-                // An empty file has no bytes stored.
-                return each(&mut io::empty());
-            };
-            let target = &archive.files[item.index];
-            let (mut each, mut result) = (Some(each), None);
-            sevenz_rust2::BlockDecoder::new(1, block, &archive, &password, &mut file)
-                .for_each_entries(&mut |entry, reader| {
-                    if !std::ptr::eq(entry, target) {
-                        io::copy(reader, &mut io::sink())?;
-                        return Ok(true);
-                    }
-                    if let Some(each) = each.take() {
-                        result = Some(each(&mut Checked::new(reader, shown, item)));
-                    }
-                    Ok(false)
-                })
-                .map_err(|e| seven_z_problem(shown, e))?;
-            result.unwrap_or_else(|| Err(io::ErrorKind::NotFound.into()))
+            let blocks = &archive.stream_map.file_block_index;
+            let mut next = 0;
+            while let Some(&index) = order.get(next) {
+                // Past the last record: the archive changed since its table of contents was read.
+                let Some(&block) = blocks.get(index) else {
+                    break;
+                };
+                let Some(block) = block else {
+                    // An empty file has no bytes stored.
+                    each(index, None, &mut io::empty())?;
+                    next += 1;
+                    continue;
+                };
+                // The decoder hands over every entry of the block in turn, from its first.
+                let mut at = archive.stream_map.block_first_file_index[block];
+                let mut result = Ok(());
+                sevenz_rust2::BlockDecoder::new(1, block, &archive, &password, &mut file)
+                    .for_each_entries(&mut |_, reader| {
+                        let this = at;
+                        at += 1;
+                        if order.get(next) != Some(&this) {
+                            return Ok(true);
+                        }
+                        next += 1;
+                        let encrypted = archive.is_file_encrypted(this);
+                        result = each(
+                            this,
+                            None,
+                            &mut Checked {
+                                reader,
+                                shown,
+                                encrypted,
+                            },
+                        );
+                        Ok(result.is_ok()
+                            && order
+                                .get(next)
+                                .is_some_and(|&i| blocks.get(i) == Some(&Some(block))))
+                    })
+                    .map_err(|e| seven_z_problem(shown, e))?;
+                result?;
+            }
+            Ok(())
         }
         Format::Tar(packing) => {
             let stream = unpacked(file, packing).map_err(|e| unreadable(shown, &e))?;
             let mut tar = tar::Archive::new(stream);
+            let mut next = 0;
             for (index, entry) in tar
                 .entries()
                 .map_err(|e| unreadable(shown, &e))?
                 .enumerate()
             {
                 let entry = entry.map_err(|e| unreadable(shown, &e))?;
-                if index == item.index {
-                    return each(&mut Checked::new(entry, shown, item));
+                if order[next] != index {
+                    continue;
+                }
+                next += 1;
+                let kind = entry.header().entry_type();
+                // Lossy, as the table of contents' names are, so a hard link's target is the
+                // name its item is listed by.
+                let link = (kind.is_symlink() || kind.is_hard_link())
+                    .then(|| entry.link_name_bytes())
+                    .flatten()
+                    .map(|name| PathBuf::from(String::from_utf8_lossy(&name).into_owned()));
+                let mut data = Checked {
+                    reader: entry,
+                    shown,
+                    encrypted: false,
+                };
+                each(index, link.as_deref(), &mut data)?;
+                if next == order.len() {
+                    break;
                 }
             }
-            Err(io::ErrorKind::NotFound.into())
+            Ok(())
         }
         Format::Lone(packing) => {
-            let stream = unpacked(file, packing).map_err(|e| unreadable(shown, &e))?;
-            each(&mut Checked::new(stream, shown, item))
+            if wanted.contains(&0) {
+                let stream = unpacked(file, packing).map_err(|e| unreadable(shown, &e))?;
+                let mut data = Checked {
+                    reader: stream,
+                    shown,
+                    encrypted: false,
+                };
+                each(0, None, &mut data)?;
+            }
+            Ok(())
         }
     }
 }
@@ -280,16 +384,6 @@ struct Checked<'a, R> {
     encrypted: bool,
 }
 
-impl<'a, R> Checked<'a, R> {
-    fn new(reader: R, shown: &'a Path, item: &Item) -> Self {
-        Checked {
-            reader,
-            shown,
-            encrypted: item.encrypted,
-        }
-    }
-}
-
 impl<R: Read> Read for Checked<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.reader.read(buf).map_err(|e| match self.encrypted {
@@ -332,6 +426,13 @@ fn zip_toc(file: File) -> zip::result::ZipResult<Toc> {
                 modified: entry.last_modified().and_then(local_time),
                 encrypted: entry.encrypted(),
                 index: i,
+                link: entry.is_symlink().then_some(Link::Symbolic),
+                // Only a zip made on unix stores a mode; for the rest, zip makes one up from DOS
+                // attributes, which would override the umask.
+                mode: entry
+                    .unix_mode()
+                    .filter(|_| entry.system() == zip::System::Unix)
+                    .map(|mode| mode & 0o7777),
             },
         );
     }
@@ -374,6 +475,9 @@ fn seven_z_toc(path: &Path, password: Option<&str>) -> Result<Toc, sevenz_rust2:
         if entry.is_anti_item {
             continue;
         }
+        // 7-Zip keeps a unix mode, its file type included, in the high 16 bits, flagged by 0x8000.
+        let unix = (entry.has_windows_attributes && entry.windows_attributes & 0x8000 != 0)
+            .then_some(entry.windows_attributes >> 16);
         toc.add(
             &entry.name,
             Item {
@@ -385,6 +489,11 @@ fn seven_z_toc(path: &Path, password: Option<&str>) -> Result<Toc, sevenz_rust2:
                     .then(|| entry.last_modified_date.into()),
                 encrypted: archive.is_file_encrypted(index),
                 index,
+                // S_IFMT and S_IFLNK.
+                link: unix
+                    .is_some_and(|mode| mode & 0o170000 == 0o120000)
+                    .then_some(Link::Symbolic),
+                mode: unix.map(|mode| mode & 0o7777),
             },
         );
     }
@@ -396,14 +505,20 @@ fn tar_toc(stream: Box<dyn Read>) -> io::Result<Toc> {
     for (index, entry) in tar::Archive::new(stream).entries()?.enumerate() {
         let entry = entry?;
         let header = entry.header();
+        let kind = header.entry_type();
         // Settings for the entries after it, not an entry itself.
-        if header.entry_type().is_pax_global_extensions() {
+        if kind.is_pax_global_extensions() {
+            continue;
+        }
+        // Devices and FIFOs hold no bytes: as files they would extract empty, and made as what
+        // they are, a device takes root and a FIFO hangs whatever opens it.
+        if kind.is_character_special() || kind.is_block_special() || kind.is_fifo() {
             continue;
         }
         toc.add(
             &String::from_utf8_lossy(&entry.path_bytes()),
             Item {
-                is_dir: header.entry_type().is_dir(),
+                is_dir: kind.is_dir(),
                 size: entry.size(),
                 size_known: true,
                 modified: header
@@ -412,6 +527,12 @@ fn tar_toc(stream: Box<dyn Read>) -> io::Result<Toc> {
                     .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
                 encrypted: false,
                 index,
+                link: match kind {
+                    tar::EntryType::Symlink => Some(Link::Symbolic),
+                    tar::EntryType::Link => Some(Link::Hard),
+                    _ => None,
+                },
+                mode: header.mode().ok().map(|mode| mode & 0o7777),
             },
         );
     }
@@ -443,6 +564,8 @@ fn lone_toc(path: &Path, mut file: File, packing: Packing) -> io::Result<Toc> {
             modified,
             encrypted: false,
             index: 0,
+            link: None,
+            mode: None,
         },
     );
     Ok(toc)

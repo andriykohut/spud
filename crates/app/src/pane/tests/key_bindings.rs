@@ -10,6 +10,15 @@ fn a_key_from_the_settings_file_runs_its_command(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn extract_can_be_given_a_key_in_the_settings_file(cx: &mut TestAppContext) {
+    let dir = empty_dir("keys-extract");
+    zip_in(&dir, "photos.zip", &[("notes.txt", b"hi")]);
+    let mut ui = Ui::open_in_set(cx, dir, "[keys]\nextract = \"F9\"\n");
+    ui.press("f9");
+    assert!(ui.label_of("pane-transfer").starts_with("Extract"));
+}
+
+#[gpui_kit::test]
 fn a_command_given_keys_loses_its_default_ones(cx: &mut TestAppContext) {
     let mut ui = with_keys(cx, "keys-replace", r#"rename = "F6""#);
     // With no name field open, typing finds an item.

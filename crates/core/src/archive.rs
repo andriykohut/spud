@@ -12,10 +12,12 @@
 //! [`Problem`]. Passwords are kept in memory only, by archive as shown, until
 //! the places inside that archive have all left it.
 
+mod extract;
 mod formats;
 mod temp;
 mod toc;
 
+pub(crate) use extract::extract;
 pub use formats::{Format, Packing};
 
 use crate::{Entry, Sort};
@@ -84,6 +86,20 @@ pub fn boundary(path: &Path) -> Option<(PathBuf, PathBuf)> {
         file.to_path_buf(),
         path.strip_prefix(file).ok()?.to_path_buf(),
     ))
+}
+
+/// `name` without its archive ending, in the case it has: `photos.tar.gz` gives
+/// `photos`, `notes.txt.gz` gives `notes.txt`, and `X.ZIP` gives `X`; any other
+/// name as it is.
+pub fn stem(name: &str) -> &str {
+    formats::ENDINGS
+        .iter()
+        .find_map(|(ending, _)| {
+            let start = name.len().checked_sub(ending.len())?;
+            let end = name.get(start..)?;
+            end.eq_ignore_ascii_case(ending).then(|| &name[..start])
+        })
+        .unwrap_or(name)
 }
 
 /// The note saying that the archive at `archive` can't be changed, naming it
@@ -207,6 +223,43 @@ pub fn locked(path: &Path) -> io::Result<Option<PathBuf>> {
     let locked =
         toc.item(&at.inner).is_some_and(|item| item.encrypted) && password(&at.shown).is_none();
     Ok(locked.then_some(at.shown))
+}
+
+/// The first archive as shown that an item at or below one of `sources` needs
+/// a password for that hasn't been given, as extracting them reads them; `None`
+/// when none does. Reads the tables of contents of the archives on the way
+/// and of the zips and 7zs that hold the sources, so it takes as long as
+/// listing them; a tar or lone file, which can't be encrypted, isn't read.
+///
+/// Fails with the errors reading the archives gives, apart from that password.
+pub fn locked_under(sources: &[PathBuf]) -> io::Result<Option<PathBuf>> {
+    let needs = |e: io::Error| match problem(&e) {
+        Some(Problem::NeedsPassword(archive)) => Ok(Some(archive.clone())),
+        _ => Err(e),
+    };
+    for source in sources {
+        let at = match inside(source, false, None) {
+            Ok(at) => at,
+            Err(e) => return needs(e),
+        };
+        // Reading a tar's table of contents reads its whole stream.
+        if matches!(format(&at.file)?, Format::Tar(_) | Format::Lone(_)) {
+            continue;
+        }
+        let toc = match toc(&at.file, &at.shown) {
+            Ok(toc) => toc,
+            Err(e) => return needs(e),
+        };
+        let below = toc.under(&at.inner).unwrap_or_default();
+        let mut items = toc
+            .item(&at.inner)
+            .into_iter()
+            .chain(below.iter().map(|(_, i)| i));
+        if items.any(|item| item.encrypted) && password(&at.shown).is_none() {
+            return Ok(Some(at.shown));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `password` is the password of `archive`, an archive as shown, and
@@ -542,9 +595,9 @@ fn entry_of(path: PathBuf, name: &str, item: &Item) -> Entry {
 mod tests {
     use super::*;
     use crate::list_dir;
-    use std::{fs, io::Write as _, time::UNIX_EPOCH};
+    use std::{collections::HashSet, fs, io::Write as _, time::UNIX_EPOCH};
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> PathBuf {
         // Copies made in this run's temporary folder go to a scratch folder rather than the
         // user's cache folder, as in the app's tests.
         set_session_root(std::env::temp_dir().join("spud-tests"));
@@ -559,52 +612,106 @@ mod tests {
     }
 
     /// Writes `dir/name`, an archive in the format `name`'s extension names, holding `items`; a
-    /// name ending in `/` is a folder. A lone file holds the one item's bytes.
-    fn make(dir: &Path, name: &str, items: &[(&str, &[u8])]) -> PathBuf {
+    /// name ending in `/` is a folder, `l -> t` a symbolic link `l` to `t`, and in a tar `h => t`
+    /// a hard link `h` to `t` and `f|` a FIFO `f`. A name ending in ` 0o755` gives its item that
+    /// mode. Every entry is dated [`dated`]. A tar holds names its crate refuses, such as
+    /// `../up.txt`, as they are; a 7z holds everything in one solid block. A lone file holds the
+    /// one item's bytes.
+    pub(super) fn make(dir: &Path, name: &str, items: &[(&str, &[u8])]) -> PathBuf {
         let path = dir.join(name);
+        let moded = items
+            .iter()
+            .map(|&(name, data)| match name.rsplit_once(" 0o") {
+                Some((name, mode)) => (name, Some(u32::from_str_radix(mode, 8).unwrap()), data),
+                None => (name, None, data),
+            });
         match Format::of(name).unwrap() {
             Format::Zip => {
                 let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
-                let options = zip::write::SimpleFileOptions::default();
-                for (name, data) in items {
-                    if name.ends_with('/') {
-                        zip.add_directory(*name, options).unwrap();
+                for (name, mode, data) in moded {
+                    let date = zip::DateTime::from_date_and_time(2020, 1, 2, 0, 0, 0).unwrap();
+                    let mut options =
+                        zip::write::SimpleFileOptions::default().last_modified_time(date);
+                    // A zip made on Windows stores DOS attributes, not a unix mode.
+                    if let Some(mode) = mode {
+                        options = options.unix_permissions(mode).system(zip::System::Unix);
+                    }
+                    if let Some((link, target)) = name.split_once(" -> ") {
+                        zip.add_symlink(link, target, options).unwrap();
+                    } else if name.ends_with('/') {
+                        zip.add_directory(name, options).unwrap();
                     } else {
-                        zip.start_file(*name, options).unwrap();
+                        zip.start_file(name, options).unwrap();
                         zip.write_all(data).unwrap();
                     }
                 }
                 zip.finish().unwrap();
             }
             Format::SevenZ => {
-                let mut sz = sevenz_rust2::ArchiveWriter::create(&path).unwrap();
-                for (name, data) in items {
-                    match name.strip_suffix('/') {
-                        Some(folder) => sz.push_archive_entry::<&[u8]>(
-                            sevenz_rust2::ArchiveEntry::new_directory(folder),
-                            None,
-                        ),
-                        None => sz.push_archive_entry(
-                            sevenz_rust2::ArchiveEntry::new_file(name),
-                            Some(*data),
-                        ),
+                let (mut entries, mut readers) = (Vec::new(), Vec::new());
+                for (name, mode, data) in moded {
+                    let (mut entry, data, kind) =
+                        match (name.split_once(" -> "), name.strip_suffix('/')) {
+                            (Some((link, target)), _) => (
+                                sevenz_rust2::ArchiveEntry::new_file(link),
+                                target.as_bytes(),
+                                0o120000,
+                            ),
+                            (None, Some(folder)) => (
+                                sevenz_rust2::ArchiveEntry::new_directory(folder),
+                                &b""[..],
+                                0o040000,
+                            ),
+                            (None, None) => {
+                                (sevenz_rust2::ArchiveEntry::new_file(name), data, 0o100000)
+                            }
+                        };
+                    entry.has_last_modified_date = true;
+                    entry.last_modified_date = dated().try_into().unwrap();
+                    // As 7-Zip stores a unix mode: in the high 16 bits, flagged by 0x8000. A link
+                    // always gets one, as that is where its type is.
+                    if let Some(mode) = mode.or((kind == 0o120000).then_some(0o777)) {
+                        entry.has_windows_attributes = true;
+                        entry.windows_attributes = (kind | mode) << 16 | 0x8000;
                     }
-                    .unwrap();
+                    entries.push(entry);
+                    readers.push(sevenz_rust2::SourceReader::from(data));
                 }
+                let mut sz = sevenz_rust2::ArchiveWriter::create(&path).unwrap();
+                sz.push_archive_entries(entries, readers).unwrap();
                 sz.finish().unwrap();
             }
             Format::Tar(packing) => {
                 let mut tar = tar::Builder::new(Vec::new());
-                for (name, data) in items {
+                for (name, mode, data) in moded {
                     let mut header = tar::Header::new_gnu();
-                    header.set_entry_type(if name.ends_with('/') {
-                        tar::EntryType::Directory
-                    } else {
-                        tar::EntryType::Regular
-                    });
                     header.set_size(data.len() as u64);
-                    header.set_mode(0o644);
-                    tar.append_data(&mut header, name, *data).unwrap();
+                    header.set_mode(mode.unwrap_or(0o644));
+                    header.set_mtime(dated().duration_since(UNIX_EPOCH).unwrap().as_secs());
+                    let link = [
+                        (" -> ", tar::EntryType::Symlink),
+                        (" => ", tar::EntryType::Link),
+                    ]
+                    .into_iter()
+                    .find_map(|(arrow, kind)| Some((name.split_once(arrow)?, kind)));
+                    if let Some(((link, target), kind)) = link {
+                        header.set_entry_type(kind);
+                        tar.append_link(&mut header, link, target).unwrap();
+                        continue;
+                    }
+                    let (name, kind) = match (name.ends_with('/'), name.strip_suffix('|')) {
+                        (true, _) => (name, tar::EntryType::Directory),
+                        (false, Some(fifo)) => (fifo, tar::EntryType::Fifo),
+                        (false, None) => (name, tar::EntryType::Regular),
+                    };
+                    header.set_entry_type(kind);
+                    if tar.append_data(&mut header, name, data).is_err() {
+                        let field = &mut header.as_old_mut().name;
+                        field.fill(0);
+                        field[..name.len()].copy_from_slice(name.as_bytes());
+                        header.set_cksum();
+                        tar.append(&header, data).unwrap();
+                    }
                 }
                 fs::write(&path, packed(packing, &tar.into_inner().unwrap())).unwrap();
             }
@@ -621,7 +728,7 @@ mod tests {
     /// Writes `dir/name`: a zip whose one file, `s.txt` holding "hush", is encrypted with the
     /// password "secret", or a 7z whose contents are, holding `hello.txt` with "hi"; the 7z's
     /// names are encrypted too unless `name` starts with `names-plain`.
-    fn secret(dir: &Path, name: &str) -> PathBuf {
+    pub(super) fn secret(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         if name.ends_with(".zip") {
             let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
@@ -652,7 +759,7 @@ mod tests {
     }
 
     /// Whether `path` went to the Recycle Bin or Trash; takes it out of there for good if so.
-    fn unbin(path: &Path) -> bool {
+    pub(super) fn unbin(path: &Path) -> bool {
         #[cfg(target_os = "macos")]
         {
             let went = crate::recycle::trashed()
@@ -677,8 +784,18 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn zone(path: &Path) -> String {
+    pub(super) fn zone(path: &Path) -> String {
         format!("{}:Zone.Identifier", path.display())
+    }
+
+    /// 2020-01-02 at midnight, this computer's time: the date [`make`] gives every entry, as a
+    /// zip stores the time it was made in local time.
+    pub(super) fn dated() -> SystemTime {
+        let civil = jiff::civil::date(2020, 1, 2).at(0, 0, 0, 0);
+        let zoned = civil
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .unwrap();
+        SystemTime::try_from(zoned).unwrap()
     }
 
     fn packed(packing: Packing, bytes: &[u8]) -> Vec<u8> {
@@ -845,6 +962,168 @@ mod tests {
             names(&list(&archive.join("c"), Sort::default(), false).unwrap()),
             ["in-c"]
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tar_links_are_told_apart_and_specials_left_out() {
+        let dir = scratch("tar-links");
+        let archive = make(
+            &dir,
+            "a.tar",
+            &[
+                ("a.txt", b"x"),
+                ("l -> a.txt", b""),
+                ("h => a.txt", b""),
+                ("f|", b""),
+            ],
+        );
+        let toc = toc(&archive, &archive).unwrap();
+
+        assert_eq!(
+            names(&list(&archive, Sort::default(), true).unwrap()),
+            ["a.txt", "h", "l"]
+        );
+        assert_eq!(toc.item("l").unwrap().link, Some(toc::Link::Symbolic));
+        assert_eq!(toc.item("h").unwrap().link, Some(toc::Link::Hard));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn zip_and_7z_symlinks_are_told_apart() {
+        let dir = scratch("links");
+        for ext in ["zip", "7z"] {
+            let archive = make(
+                &dir,
+                &format!("a.{ext}"),
+                &[("a.txt 0o644", b"x"), ("l -> a.txt", b"")],
+            );
+            let toc = toc(&archive, &archive).unwrap();
+
+            assert_eq!(
+                toc.item("l").unwrap().link,
+                Some(toc::Link::Symbolic),
+                "{ext}"
+            );
+            assert_eq!(toc.item("a.txt").unwrap().link, None, "{ext}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn modes_come_from_every_format_that_stores_them() {
+        let dir = scratch("modes");
+        for ext in ["zip", "tar", "7z"] {
+            let archive = make(&dir, &format!("m.{ext}"), &[("run.sh 0o755", b"")]);
+
+            assert_eq!(
+                toc(&archive, &archive)
+                    .unwrap()
+                    .item("run.sh")
+                    .unwrap()
+                    .mode,
+                Some(0o755),
+                "{ext}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_zip_entry_made_off_unix_has_no_mode() {
+        let dir = scratch("dos-mode");
+        let archive = dir.join("a.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        let dos = zip::write::SimpleFileOptions::default().system(zip::System::Dos);
+        zip.start_file("a.txt", dos).unwrap();
+        zip.finish().unwrap();
+
+        assert_eq!(
+            toc(&archive, &archive).unwrap().item("a.txt").unwrap().mode,
+            None
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn everything_under_a_folder_comes_with_folders_before_their_contents() {
+        let dir = scratch("under");
+        let archive = make(
+            &dir,
+            "a.zip",
+            &[
+                ("docs/sub/b.txt", b""),
+                ("docs/a.txt", b""),
+                ("top.txt", b""),
+            ],
+        );
+        let toc = toc(&archive, &archive).unwrap();
+
+        let under: Vec<String> = toc
+            .under("docs")
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+
+        let mut sorted = under.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["a.txt", "sub", "sub/b.txt"]);
+        assert!(
+            under.iter().position(|p| p == "sub") < under.iter().position(|p| p == "sub/b.txt")
+        );
+        assert!(toc.under("top.txt").is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_gives_the_wanted_items_and_only_them() {
+        let dir = scratch("each");
+        let items: &[(&str, &[u8])] = &[("a", b"1"), ("b", b"22"), ("c", b"333")];
+        for ext in ["zip", "7z", "tar.gz"] {
+            let archive = make(&dir, &format!("e.{ext}"), items);
+            let toc = toc(&archive, &archive).unwrap();
+            let index = |name| toc.item(name).unwrap().index;
+            let mut got = Vec::new();
+
+            formats::each(
+                &archive,
+                &archive,
+                format(&archive).unwrap(),
+                None,
+                &HashSet::from([index("a"), index("c")]),
+                |i, _, data| {
+                    let name = ["a", "b", "c"]
+                        .into_iter()
+                        .find(|&n| index(n) == i)
+                        .unwrap();
+                    let mut bytes = Vec::new();
+                    data.read_to_end(&mut bytes)?;
+                    got.push((name, bytes));
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(got, [("a", b"1".to_vec()), ("c", b"333".to_vec())], "{ext}");
+        }
+        let lone = make(&dir, "n.txt.gz", &[("", b"lone")]);
+        let mut got = Vec::new();
+        formats::each(
+            &lone,
+            &lone,
+            format(&lone).unwrap(),
+            None,
+            &HashSet::from([0]),
+            |i, _, data| {
+                let mut bytes = Vec::new();
+                data.read_to_end(&mut bytes)?;
+                got.push((i, bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(got, [(0, b"lone".to_vec())]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

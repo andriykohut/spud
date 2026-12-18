@@ -4,6 +4,25 @@
 #[cfg(not(test))]
 pub use spud_platform::clipboard::{clear, files, put_files, put_text};
 
+/// Empties the clipboard in a way [`holds_nothing`] sees on every OS. On
+/// Linux spud keeps the clipboard, offering other apps an empty text.
+#[cfg(not(test))]
+pub fn empty(cx: &mut gpui_kit::App) {
+    // Through GPUI rather than `clear`: on Linux `clear` goes through X11, and under GNOME on
+    // Wayland that leaves a Wayland app's text in place. GPUI takes the selection itself.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem {
+        entries: Vec::new(),
+    });
+}
+
+/// Whether the clipboard holds nothing GPUI can read, as after [`empty`]:
+/// text, images and, on Windows and macOS, files count; other formats don't.
+#[cfg(not(test))]
+pub fn holds_nothing(cx: &gpui_kit::App) -> bool {
+    cx.read_from_clipboard()
+        .is_none_or(|item| item.entries().is_empty())
+}
+
 #[cfg(test)]
 pub use stand_in::*;
 
@@ -51,5 +70,13 @@ mod stand_in {
 
     pub fn clear() {
         HELD.set(Held::Nothing);
+    }
+
+    pub fn empty(_: &mut gpui_kit::App) {
+        clear();
+    }
+
+    pub fn holds_nothing(_: &gpui_kit::App) -> bool {
+        HELD.with_borrow(|held| *held == Held::Nothing)
     }
 }

@@ -4,13 +4,13 @@
 use super::*;
 
 /// Rows being dragged out of a file list, by the row the drag started on.
-#[cfg(not(windows))]
 pub(crate) struct DraggedRows {
     pub(super) table: WeakEntity<TableState<Files>>,
     pub(super) row: usize,
+    /// Whether the list is inside an archive: its items can only be extracted.
+    pub(super) in_archive: bool,
 }
 
-#[cfg(not(windows))]
 impl DraggedRows {
     /// The items being dragged; none once their list is gone.
     pub(super) fn paths(&self, cx: &App) -> Vec<PathBuf> {
@@ -23,14 +23,12 @@ impl DraggedRows {
 
 /// What a drag out of a file list shows at the pointer while inside the
 /// window: the file's name, or how many items go.
-#[cfg(not(windows))]
 pub(super) struct DragLabel {
     pub(super) label: SharedString,
     /// Where the pointer was within the row when the drag started.
     pub(super) offset: Point<Pixels>,
 }
 
-#[cfg(not(windows))]
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -62,6 +60,8 @@ pub(super) struct Dropping {
     paths: Vec<PathBuf>,
     /// The row under the pointer.
     row: Option<usize>,
+    /// Whether they're items inside an archive, to be extracted.
+    extract: bool,
 }
 
 /// Where files dragged over a pane would go.
@@ -71,15 +71,27 @@ pub(super) struct DropTarget {
     pub(super) row: Option<usize>,
     /// The ones that would be copied: those not in `folder` already.
     pub(super) going: Vec<PathBuf>,
+    /// Whether they'd be extracted rather than copied.
+    pub(super) extract: bool,
 }
 
 impl Pane {
-    /// Notes the files at `paths` being dragged over the pane, or with
-    /// `None` that none are; a drag without files counts as none.
-    pub(super) fn drag_over(&mut self, paths: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
+    /// Notes the files at `paths` being dragged over the pane, items inside
+    /// an archive when `extract`, or with `None` that none are; a drag
+    /// without files counts as none.
+    pub(super) fn drag_over(
+        &mut self,
+        paths: Option<Vec<PathBuf>>,
+        extract: bool,
+        cx: &mut Context<Self>,
+    ) {
         let dropping = paths
             .filter(|paths| !paths.is_empty())
-            .map(|paths| Dropping { paths, row: None });
+            .map(|paths| Dropping {
+                paths,
+                row: None,
+                extract,
+            });
         if self.dropping.is_none() && dropping.is_none() {
             return;
         }
@@ -112,13 +124,19 @@ impl Pane {
             .filter(|p| p.parent() != Some(folder.as_path()))
             .cloned()
             .collect();
-        DropTarget { folder, row, going }
+        DropTarget {
+            folder,
+            row,
+            going,
+            extract: dropping.extract,
+        }
     }
 
     /// Copies the files dragged over the pane, now dropped, where they were
-    /// shown to go: a job per folder they come from. Inside an archive the
-    /// note says it can't be changed instead.
-    fn take_drop(&mut self, cx: &mut Context<Self>) {
+    /// shown to go, or extracts them when they're items inside an archive (see
+    /// [`Pane::extract`]): a job per folder they come from. Inside an archive
+    /// the note says it can't be changed instead.
+    fn take_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dropping) = self.dropping.take() else {
             return;
         };
@@ -126,7 +144,12 @@ impl Pane {
         if self.refuse_in_archive(cx) {
             return;
         }
-        let DropTarget { folder, going, .. } = self.drop_target(&dropping, cx);
+        let DropTarget {
+            folder,
+            going,
+            extract,
+            ..
+        } = self.drop_target(&dropping, cx);
         for (_, sources) in by_folder(going) {
             let dests: Vec<PathBuf> = sources
                 .iter()
@@ -136,16 +159,26 @@ impl Pane {
                 self.set_note(problem, cx);
                 continue;
             }
+            if extract {
+                let e = Extraction {
+                    sources,
+                    dests,
+                    on_clash: Clash::Ask,
+                    dropped: true,
+                };
+                self.extract(e, window, cx);
+                continue;
+            }
             let origin = self.origin(cx);
             self.jobs.update(cx, |jobs, cx| {
-                jobs.add_dropped(sources, dests, origin, cx);
+                jobs.add_dropped(Transfer::Copy, sources, dests, origin, cx);
             });
         }
     }
 
     /// Carries on a drag of rows that leaves the window on X11, where GPUI
     /// can't hand files to other apps, with spud's own XDND drag; on Wayland
-    /// GPUI does that itself.
+    /// GPUI does that itself. Rows inside an archive stay in the window.
     #[cfg(target_os = "linux")]
     pub(super) fn drag_out_of_window(
         &mut self,
@@ -154,7 +187,9 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         use raw_window_handle::RawWindowHandle;
-        if Bounds::new(Point::default(), window.viewport_size()).contains(&ev.event.position) {
+        if ev.drag(cx).in_archive
+            || Bounds::new(Point::default(), window.viewport_size()).contains(&ev.event.position)
+        {
             return;
         }
         let own = match window.window_handle().map(|h| h.as_raw()) {
@@ -162,9 +197,7 @@ impl Pane {
             Ok(RawWindowHandle::Xlib(h)) => h.window as u32,
             _ => return,
         };
-        let row = ev.drag(cx).row;
-        let files = self.table.read(cx).delegate();
-        let paths: Vec<PathBuf> = files.dragged(row).map(|e| e.path.clone()).collect();
+        let paths = ev.drag(cx).paths(cx);
         cx.stop_active_drag(window);
         cx.spawn(async move |this, cx| {
             let drag = async move { spud_platform::xdnd::drag_files_out(own, &paths) };
@@ -187,12 +220,12 @@ pub(super) fn drop_catcher(pane: WeakEntity<Pane>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && cx.has_active_drag()
                     && bounds.contains(&ev.position)
                 {
-                    let _ = pane.update(cx, Pane::take_drop);
+                    let _ = pane.update(cx, |pane, cx| pane.take_drop(window, cx));
                 }
             });
         },

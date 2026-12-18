@@ -627,6 +627,19 @@ fn space_shows_the_leader_keys_after_a_moment(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn space_z_x_extracts_in_vim_keys(cx: &mut TestAppContext) {
+    let dir = empty_dir("vim-extract");
+    zip_in(&dir, "photos.zip", &[("notes.txt", b"hi")]);
+    let mut ui = Ui::open_pair_set(cx, dir, sample_dir("vim-extract-other"), VIM);
+    ui.press("space").advance(Duration::from_millis(200));
+    assert!(ui.key_menu_rows().contains(&"z +archive".to_string()));
+    ui.press("z");
+    assert_eq!(ui.label_of("key-menu"), "SPACE Z");
+    ui.press("escape space z x");
+    assert!(ui.label_of("pane-transfer").starts_with("Extract"));
+}
+
+#[gpui_kit::test]
 fn shift_tab_still_steps_the_clash_policy_in_vim_mode(cx: &mut TestAppContext) {
     let mut ui = vim(cx, "vim-clash-back");
     let _cleanup = BinCleanup(ui.other.clone());

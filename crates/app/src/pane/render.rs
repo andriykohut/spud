@@ -58,6 +58,8 @@ impl Render for Pane {
             let name = folder_name(&to.folder);
             if to.going.is_empty() {
                 t!("pane-drop-already-in", name = name)
+            } else if to.extract {
+                t!("pane-drop-extract", what = what(&to.going), name = name)
             } else {
                 t!("pane-drop-copy", what = what(&to.going), name = name)
             }
@@ -229,6 +231,7 @@ impl Render for Pane {
             .on_action(cx.listener(Self::cancel_prompt))
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::new_folder))
+            .on_action(cx.listener(Self::extract_here))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .on_action(cx.listener(|this, _: &GoToPath, window, cx| this.open_go_to(window, cx)))
             .on_action(cx.listener(Self::fill_in))
@@ -314,18 +317,16 @@ impl Render for Pane {
                 cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                     let inside = ev.bounds.contains(&ev.event.position);
                     let paths = inside.then(|| ev.drag(cx).paths().to_vec());
-                    this.drag_over(paths, cx);
+                    this.drag_over(paths, false, cx);
                 }),
             )
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DraggedRows>, _, cx| {
+                let inside = ev.bounds.contains(&ev.event.position);
+                let rows = ev.drag(cx);
+                let paths = inside.then(|| rows.paths(cx));
+                this.drag_over(paths, rows.in_archive, cx);
+            }))
             .map(|root| {
-                #[cfg(not(windows))]
-                let root = root.on_drag_move(cx.listener(
-                    |this, ev: &DragMoveEvent<DraggedRows>, _, cx| {
-                        let inside = ev.bounds.contains(&ev.event.position);
-                        let paths = inside.then(|| ev.drag(cx).paths(cx));
-                        this.drag_over(paths, cx);
-                    },
-                ));
                 #[cfg(target_os = "linux")]
                 let root = root.on_drag_move(cx.listener(Self::drag_out_of_window));
                 root
@@ -503,11 +504,20 @@ impl Render for Pane {
                                 how,
                                 sources,
                                 on_clash,
-                            } => (
-                                transfer_label(*how, sources).into_any_element(),
-                                transfer_message(input, sources, &self.dir, cx),
-                                Some(*on_clash),
-                            ),
+                                whole,
+                            } => {
+                                let label = transfer_label(*how, sources);
+                                let label = div()
+                                    .id("pane-transfer")
+                                    .aria_label(label.clone())
+                                    .child(label)
+                                    .test_support();
+                                (
+                                    label.into_any_element(),
+                                    transfer_message(input, sources, *whole, &self.dir, cx),
+                                    Some(*on_clash),
+                                )
+                            }
                             Bar::Password { archive, wrong, .. } => {
                                 let question = if *wrong {
                                     t!("archive-wrong-password")

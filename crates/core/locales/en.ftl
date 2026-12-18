@@ -162,6 +162,8 @@ cmd-default-text-size = Default text size
 cmd-go-to-a-folder = Go to a folder
 cmd-copy-to-the-other-pane = Copy to the other pane
 cmd-move-to-the-other-pane = Move to the other pane
+cmd-extract = Extract to…
+cmd-extract-here = Extract here
 cmd-copy = Copy
 cmd-cut = Cut
 cmd-paste = Paste
@@ -314,6 +316,7 @@ keys-group-search = +search
 keys-group-tabs = +tabs
 keys-group-panes = +panes
 keys-group-quit = +quit
+keys-group-archive = +archive
 keys-group-go-to = +go to
 keys-group-sort = +sort
 keys-group-more = +more
@@ -359,11 +362,15 @@ pane-in-archive = { $count } · inside { $name }, read-only
 pane-drop-already-in = Already in { $name }
 # $what: a file's name or how many items, as pane-items says it.
 pane-drop-copy = Copy { $what } to { $name }
+# Items inside an archive dragged out of it; $what as in pane-drop-copy.
+pane-drop-extract = Extract { $what } to { $name }
 pane-free = { $size } free
 pane-no-such-folder = no such folder
-# The copy and move bar: the label before the folder typed, then what to do when a name's taken.
+# The copy, move and extract bar: the label before the folder typed, then what to do when a name's
+# taken.
 pane-copy-to = Copy { $what } to
 pane-move-to = Move { $what } to
+pane-extract-to = Extract { $what } to
 pane-on-clash = on clash:
 pane-clash-ask = ask
 pane-clash-skip = skip
@@ -561,6 +568,8 @@ note-compare-pick = Mark two files to compare, or put each pane's cursor on one
 note-compare-in-archive = Extract them first to compare them
 # $name: an archive's file name, such as photos.zip.
 note-archive-read-only = { $name } can't be changed; extract first
+# $name: a file's name.
+note-not-an-archive = { $name } isn't an archive spud can open
 note-settings-file-failed = Couldn't make the settings file: { $error }
 note-clipboard-failed = Couldn't use the clipboard: { $error }
 # $what: a file's name or how many items, as pane-items says it; $count: how many items.
@@ -572,6 +581,8 @@ note-cut-key = Cut { $what } · { $paste } in another folder moves { $count ->
 note-copied = Copied { $what }
 note-copied-to = Copied { $what } to { $to }
 note-copied-to-undo = Copied { $what } to { $to } · { $key } undoes
+note-extracted-to = Extracted { $what } to { $to }
+note-extracted-to-undo = Extracted { $what } to { $to } · { $key } undoes
 note-nothing-to-paste = Nothing to paste: the clipboard holds no files
 note-copied-path = Copied the path of { $what }
 note-copied-paths = Copied { $count } paths
@@ -620,6 +631,8 @@ done-copy = copy of { $name } to { $to }
 done-copy-many = copy of { $count } items to { $to }
 done-move = move of { $name } to { $to }
 done-move-many = move of { $count } items to { $to }
+done-extract = extract of { $name } to { $to }
+done-extract-many = extract of { $count } items to { $to }
 
 ## The file chooser's button, for Open with's Other app.
 
@@ -632,6 +645,7 @@ jobs-none = No jobs
 # The verb before a job's items in its row.
 job-copy = copy
 job-move = move
+job-extract = extract
 job-undo = undo
 job-items = { $count } items
 # A folder's size in a conflict list.
@@ -711,6 +725,16 @@ transfer-lost-xattrs = its extended attributes weren't kept
 transfer-lost-acl = its access list wasn't kept
 transfer-lost-permissions = its permissions weren't kept
 transfer-lost-dates = its dates weren't kept
+
+## Extracting
+
+extract-link-outside = it links outside the folder, so it wasn't made
+extract-link-windows = links aren't made on Windows
+extract-hard-link-missing = what it links to wasn't extracted with it
+extract-unsafe-names = { $count ->
+    [one] { $count } item with an unsafe name was left out
+   *[other] { $count } items with unsafe names were left out
+}
 
 ## Names that can't be used
 

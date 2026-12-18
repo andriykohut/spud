@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    bulk, ops,
+    archive, bulk, ops,
     recycle::{self, NotBinned},
     transfer::{self, Clash, Placed, Progress, Report, Transfer},
 };
@@ -94,7 +94,7 @@ pub fn undo(done: &Done, progress: &Progress) -> Report {
             at,
         } => {
             match how {
-                Transfer::Copy => uncopy(placed, *at, &mut report),
+                Transfer::Copy | Transfer::Extract => uncopy(placed, *at, &mut report),
                 Transfer::Move => unmove(placed, progress, &mut report),
             }
             // Folders still holding something they kept are part of what's reported.
@@ -141,7 +141,8 @@ fn put_back(items: Vec<(PathBuf, bin::Item)>, report: &mut Report) {
 
 /// Sends the copies in `placed` to the Recycle Bin unless they changed since
 /// `at`, and brings back from the bin the items they replaced. A copy that
-/// can't go to the bin is deleted for good while its original is still there.
+/// can't go to the bin is deleted for good while its original is still there,
+/// on disk or inside an archive.
 fn uncopy(placed: &[Placed], at: SystemTime, report: &mut Report) {
     let (undo, left): (Vec<&Placed>, Vec<&Placed>) =
         placed.iter().partition(|p| !changed_since(&p.dest, at));
@@ -152,7 +153,9 @@ fn uncopy(placed: &[Placed], at: SystemTime, report: &mut Report) {
     for (dest, why) in recycle::to_bin(&dests) {
         match why {
             NotBinned::CantGo => match undo.iter().find(|p| p.dest == dest) {
-                Some(p) if p.source.symlink_metadata().is_ok() => {
+                Some(p)
+                    if p.source.symlink_metadata().is_ok() || archive::entry(&p.source).is_ok() =>
+                {
                     if let Err(e) = ops::remove(&dest) {
                         report.failed.push((dest, crate::i18n::error_text(&e)));
                     }

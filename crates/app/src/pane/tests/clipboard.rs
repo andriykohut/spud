@@ -52,6 +52,66 @@ fn cut_dims_the_rows_and_pasting_elsewhere_moves_them(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn ctrl_c_inside_an_archive_then_ctrl_v_outside_extracts(cx: &mut TestAppContext) {
+    let mut ui = inside_photos(cx, "clip-zip");
+    ui.set_clipboard(Held::Text("copied before".into()));
+    ui.press("secondary-c");
+    assert_eq!(ui.note(), "Copied a.txt");
+    assert_eq!(ui.clipboard(), Held::Nothing);
+    ui.press("tab secondary-v");
+    assert_eq!(ui.other_says("a.txt"), "a");
+}
+
+#[gpui_kit::test]
+fn files_copied_in_another_app_after_win_over_archive_items(cx: &mut TestAppContext) {
+    let mut ui = inside_photos(cx, "clip-zip-theirs");
+    ui.press("secondary-c");
+    let theirs = ui.dir.join("x.txt");
+    fs::write(&theirs, "x").unwrap();
+    ui.set_clipboard(Held::Files(vec![theirs], false));
+    ui.press("tab secondary-v");
+    assert_eq!(ui.other_says("x.txt"), "x");
+    assert!(!ui.other.join("a.txt").exists());
+}
+
+#[gpui_kit::test]
+fn text_copied_after_items_inside_an_archive_wins(cx: &mut TestAppContext) {
+    let mut ui = inside_photos(cx, "clip-zip-text");
+    ui.press("secondary-c");
+    ui.set_clipboard(Held::Text("copied in another app".into()));
+    ui.press("tab secondary-v");
+    let right = ui.other_pane.entity_id();
+    assert_eq!(
+        ui.label_in(right, "pane-note"),
+        "Nothing to paste: the clipboard holds no files"
+    );
+    assert!(!ui.other.join("a.txt").exists());
+}
+
+#[gpui_kit::test]
+fn items_copied_inside_an_archive_survive_switching_apps(cx: &mut TestAppContext) {
+    let mut ui = inside_photos(cx, "clip-zip-switch");
+    ui.press("secondary-c").switch_away_and_back();
+    ui.press("tab secondary-v");
+    assert_eq!(ui.other_says("a.txt"), "a");
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn cmd_option_v_with_items_copied_inside_an_archive_says_it_cant_change_it(
+    cx: &mut TestAppContext,
+) {
+    let mut ui = inside_photos(cx, "clip-zip-move-here");
+    ui.press("secondary-c tab cmd-alt-v");
+    let right = ui.other_pane.entity_id();
+    assert_eq!(
+        ui.label_in(right, "pane-note"),
+        "photos.zip can't be changed; extract first"
+    );
+    assert!(!ui.other.join("a.txt").exists());
+}
+
+#[gpui_kit::test]
 fn pasting_a_copy_in_its_own_folder_numbers_it(cx: &mut TestAppContext) {
     let mut ui = Ui::open(cx, "clip-dup");
     ui.press("down secondary-c secondary-v");

@@ -1,13 +1,27 @@
 //! A pane inside an archive: what to do once a password is given, temporary
-//! copies for opening and previewing, and refusing what would change the
-//! archive.
+//! copies for opening and previewing, extracting, and refusing what would
+//! change the archive.
 
 use super::*;
 
+/// Extracting `sources` to `dests`, as [`transfer::run`] does with
+/// [`Transfer::Extract`], settling items already there by `on_clash`. With
+/// `dropped`, the job tells where it went once done, as a drop's copy does.
+pub(crate) struct Extraction {
+    pub(crate) sources: Vec<PathBuf>,
+    pub(crate) dests: Vec<PathBuf>,
+    pub(crate) on_clash: Clash,
+    pub(crate) dropped: bool,
+}
+
 /// What the password bar does once it's given the right password.
 pub(crate) enum Then {
-    /// Lists the place, which runs through the archive.
-    List(PathBuf),
+    /// Lists `place`, which runs through the archive, with the cursor on the
+    /// item at `select`.
+    List {
+        place: PathBuf,
+        select: Option<PathBuf>,
+    },
     /// Opens the file inside the archive in its app.
     Open(PathBuf),
     /// Opens the items inside the archive in the app `choice` stands for, as
@@ -18,6 +32,8 @@ pub(crate) enum Then {
     },
     /// Previews the cursor's item.
     Preview,
+    /// Goes on with the extraction (see [`Pane::extract`]).
+    Extract(Extraction),
 }
 
 impl Pane {
@@ -29,18 +45,96 @@ impl Pane {
         self.archive.as_deref()
     }
 
-    /// Where the open password bar leads once given the password: the place
-    /// it lists, the file it opens, the first of the items it opens in
-    /// another app, or for a preview the archive; `None` while it isn't open.
-    pub(crate) fn password_place(&self) -> Option<&Path> {
-        match &self.bar {
-            Some((Bar::Password { archive, then, .. }, _)) => Some(match then {
-                Then::List(path) | Then::Open(path) => path,
-                Then::OpenWith { paths, .. } => paths.first()?,
-                Then::Preview => archive,
-            }),
-            _ => None,
+    /// The places whose archives' passwords the pane still needs: where the
+    /// open password bar leads once given the password (the place it lists,
+    /// the file it opens, the items it opens in another app, for a preview
+    /// the archive, for an extraction its sources), and the sources of the
+    /// extractions being checked for passwords. Once one is gone, so is its
+    /// archive's password, unless something else is inside it (see
+    /// [`archive::keep_passwords_for`]).
+    pub(crate) fn password_places(&self) -> impl Iterator<Item = &PathBuf> {
+        let asking: &[PathBuf] = match &self.bar {
+            Some((Bar::Password { archive, then, .. }, _)) => match then {
+                Then::List { place: path, .. } | Then::Open(path) => std::slice::from_ref(path),
+                Then::OpenWith { paths, .. } => paths,
+                Then::Preview => std::slice::from_ref(archive),
+                Then::Extract(e) => &e.sources,
+            },
+            _ => &[],
+        };
+        asking.iter().chain(&self.extracting)
+    }
+
+    /// Queues `e` as a job once every password it needs is known: an archive
+    /// that needs one not given yet opens the password bar, whose right
+    /// password goes on with it; an error reading the archives shows as a
+    /// note. A password given on the way is forgotten if no job follows,
+    /// unless a place still needs it (see [`Pane::password_places`]). Every
+    /// way of extracting comes here. The archives are read off the UI thread.
+    pub(crate) fn extract(&mut self, e: Extraction, window: &mut Window, cx: &mut Context<Self>) {
+        let sources = e.sources.clone();
+        self.extracting.extend(sources.iter().cloned());
+        let locked = cx
+            .background_executor()
+            .spawn(async move { archive::locked_under(&sources) });
+        cx.spawn_in(window, async move |this, cx| {
+            let locked = locked.await;
+            this.update_in(cx, |this, window, cx| {
+                for source in &e.sources {
+                    if let Some(at) = this.extracting.iter().position(|s| s == source) {
+                        this.extracting.swap_remove(at);
+                    }
+                }
+                match locked {
+                    Ok(Some(archive)) => this.ask_password(archive, Then::Extract(e), window, cx),
+                    Ok(None) => {
+                        let origin = this.origin(cx);
+                        let Extraction {
+                            sources,
+                            dests,
+                            on_clash,
+                            dropped,
+                        } = e;
+                        this.jobs.update(cx, |jobs, cx| {
+                            if dropped {
+                                jobs.add_dropped(Transfer::Extract, sources, dests, origin, cx);
+                            } else {
+                                jobs.add(Transfer::Extract, sources, dests, on_clash, origin, cx);
+                            }
+                        });
+                    }
+                    Err(err) => this.set_note(error_text(&err), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Extracts the targets, archive files, whole into the folder shown,
+    /// leaving clashes to decide on. Inside an archive, which can't be
+    /// changed, or when a target isn't an archive, the note says so instead.
+    pub(super) fn extract_here(
+        &mut self,
+        _: &ExtractHere,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sources = self.targets(cx);
+        if self.refuse_in_archive(cx) || sources.is_empty() {
+            return;
         }
+        if let Some(note) = not_an_archive(&sources) {
+            self.set_note(note, cx);
+            return;
+        }
+        let e = Extraction {
+            dests: vec![self.dir.clone(); sources.len()],
+            sources,
+            on_clash: Clash::Ask,
+            dropped: false,
+        };
+        self.extract(e, window, cx);
     }
 
     /// Opens the file at `path` inside the shown archive in its app, from its
@@ -184,7 +278,9 @@ impl Pane {
                         };
                         this.cancel_field(&CancelField, window, cx);
                         match then {
-                            Then::List(place) => this.navigate(place, None, HashSet::new(), cx),
+                            Then::List { place, select } => {
+                                this.navigate(place, select, HashSet::new(), cx);
+                            }
                             Then::Open(file) => this.open_copy(file, window, cx),
                             Then::OpenWith { paths, choice } => {
                                 // `open_in` reads the pane, which can't be read while it's
@@ -197,6 +293,7 @@ impl Pane {
                             Then::Preview => {
                                 window.dispatch_action(workspace::QuickView.boxed_clone(), cx);
                             }
+                            Then::Extract(e) => this.extract(e, window, cx),
                         }
                     }
                     Ok(false) => {
@@ -214,6 +311,15 @@ impl Pane {
         })
         .detach();
     }
+}
+
+/// The note naming the first of `paths` that isn't an archive file spud can
+/// open; `None` when every one is. Looks each up on disk.
+pub(super) fn not_an_archive(paths: &[PathBuf]) -> Option<String> {
+    let not = paths
+        .iter()
+        .find(|p| archive::Format::of(&file_name(p)).is_none() || !p.is_file())?;
+    Some(t!("note-not-an-archive", name = file_name(not)))
 }
 
 /// The innermost archive the place `dir` is inside, as spud shows it, or the

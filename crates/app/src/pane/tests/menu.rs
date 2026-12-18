@@ -170,8 +170,8 @@ fn the_file_menu_greys_out_changes_inside_an_archive(cx: &mut TestAppContext) {
         [
             "New folder",
             "Rename",
-            "Copy to the other pane",
             "Move to the other pane",
+            "Extract here",
             &t!("cmd-delete"),
             "Delete permanently"
         ]

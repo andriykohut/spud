@@ -1,6 +1,6 @@
-//! The bars under the file list that take typed input (a copy or move
-//! destination, a new name, a new folder, a password), and the prompts that ask
-//! before acting.
+//! The bars under the file list that take typed input (a copy, move or
+//! extract destination, a new name, a new folder, a password), and the prompts
+//! that ask before acting.
 
 use super::*;
 
@@ -18,12 +18,14 @@ pub(super) enum Prompt {
 /// What the text field in the bar at the bottom of the pane is for.
 pub(super) enum Bar {
     NewFolder,
-    /// Copying or moving `sources` to the path typed, settling items already
-    /// there by `on_clash`.
+    /// Copying, moving or extracting `sources` to the path typed, settling
+    /// items already there by `on_clash`; with `whole`, extracting archive
+    /// files whole into the folder typed.
     Transfer {
         how: Transfer,
         sources: Vec<PathBuf>,
         on_clash: Clash,
+        whole: bool,
     },
     /// Asking the password of `archive`, an archive as shown, to do `then`
     /// with; `wrong` once a password tried wasn't it.
@@ -74,8 +76,11 @@ impl Pane {
         cx.notify();
     }
 
-    /// Opens the bar for copying or moving the targets to `to`, with the name
-    /// selected after it when there's a single target.
+    /// Opens the bar for copying, moving or extracting the targets to `to`,
+    /// with the name selected after it when there's a single target.
+    /// Extracting outside an archive takes the targets as archive files to
+    /// extract whole into `to`, which then ends with no name; when a target
+    /// isn't an archive, the note says so instead.
     pub fn open_transfer(
         &mut self,
         how: Transfer,
@@ -87,6 +92,11 @@ impl Pane {
         if self.busy.is_some() || sources.is_empty() {
             return;
         }
+        let whole = how == Transfer::Extract && self.archive.is_none();
+        if whole && let Some(note) = not_an_archive(&sources) {
+            self.set_note(note, cx);
+            return;
+        }
         let mut text = to.display().to_string();
         if !text.ends_with(std::path::is_separator) {
             text.push(MAIN_SEPARATOR);
@@ -94,6 +104,7 @@ impl Pane {
         let start = text.len();
         if let [one] = sources.as_slice()
             && let Some(name) = one.file_name()
+            && !whole
         {
             text.push_str(&name.to_string_lossy());
         }
@@ -104,6 +115,7 @@ impl Pane {
                 how,
                 sources,
                 on_clash,
+                whole,
             },
             input,
         ));
@@ -275,16 +287,27 @@ impl Pane {
                     how,
                     sources,
                     on_clash,
+                    whole,
                 },
                 input,
             )) => {
                 let to = input.read(cx).value();
-                let dests = transfer::destinations(sources, &dir, &to);
-                if to.is_empty() || transfer::check(sources, &dests).is_err() {
+                let (dests, checked) = destinations(sources, *whole, &dir, &to);
+                if to.is_empty() || checked.is_err() {
                     return;
                 }
                 let (how, sources, on_clash) = (*how, sources.clone(), *on_clash);
                 self.cancel_field(&CancelField, window, cx);
+                if how == Transfer::Extract {
+                    let e = Extraction {
+                        sources,
+                        dests,
+                        on_clash,
+                        dropped: false,
+                    };
+                    self.extract(e, window, cx);
+                    return;
+                }
                 let origin = self.origin(cx);
                 self.jobs.update(cx, |jobs, cx| {
                     jobs.add(how, sources, dests, on_clash, origin, cx);
@@ -381,7 +404,7 @@ pub(super) fn name_field(input: &Entity<InputState>, message: Option<Message>, c
         }))
 }
 
-/// The label in front of the copy or move bar, such as "Copy 3 items to".
+/// The label in front of the copy, move or extract bar, such as "Copy 3 items to".
 pub(super) fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
     let what = match sources {
         [one] => file_name(one),
@@ -390,6 +413,7 @@ pub(super) fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
     match how {
         Transfer::Copy => t!("pane-copy-to", what = what),
         Transfer::Move => t!("pane-move-to", what = what),
+        Transfer::Extract => t!("pane-extract-to", what = what),
     }
 }
 
@@ -403,10 +427,11 @@ pub(super) fn clash_name(on_clash: Clash) -> String {
     })
 }
 
-/// What the copy or move bar says about the path typed in `input`.
+/// What the copy, move or extract bar says about the path typed in `input`.
 pub(super) fn transfer_message(
     input: &Entity<InputState>,
     sources: &[PathBuf],
+    whole: bool,
     dir: &Path,
     cx: &App,
 ) -> Option<Message> {
@@ -414,10 +439,31 @@ pub(super) fn transfer_message(
     if to.is_empty() {
         return None;
     }
-    match transfer::check(sources, &transfer::destinations(sources, dir, &to)) {
+    match destinations(sources, whole, dir, &to).1 {
         Err(problem) => Some(Message::Problem(problem)),
         Ok(note) => note.map(Message::Note),
     }
+}
+
+/// Where `sources` go for the path `to` typed in the copy, move or extract
+/// bar, resolved against `dir`, and what [`transfer::check`] says of it; with
+/// `whole`, archive files that each go into the folder typed, as
+/// [`transfer::check_into`] says.
+fn destinations(
+    sources: &[PathBuf],
+    whole: bool,
+    dir: &Path,
+    to: &str,
+) -> (Vec<PathBuf>, Result<Option<String>, String>) {
+    if whole {
+        // Spelled without the separator typed after it, as the job names it.
+        let folder: PathBuf = dir.join(to).components().collect();
+        let checked = transfer::check_into(&folder);
+        return (vec![folder; sources.len()], checked);
+    }
+    let dests = transfer::destinations(sources, dir, to);
+    let checked = transfer::check(sources, &dests);
+    (dests, checked)
 }
 
 pub(super) fn prompt_text(prompt: &Prompt) -> (String, String) {

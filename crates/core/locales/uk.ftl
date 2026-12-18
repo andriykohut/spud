@@ -171,6 +171,8 @@ cmd-default-text-size = Типовий розмір тексту
 cmd-go-to-a-folder = Перейти до папки
 cmd-copy-to-the-other-pane = Копіювати на іншу панель
 cmd-move-to-the-other-pane = Перемістити на іншу панель
+cmd-extract = Розпакувати до…
+cmd-extract-here = Розпакувати сюди
 cmd-copy = Копіювати
 cmd-cut = Вирізати
 cmd-paste = Вставити
@@ -323,6 +325,7 @@ keys-group-search = +пошук
 keys-group-tabs = +вкладки
 keys-group-panes = +панелі
 keys-group-quit = +вихід
+keys-group-archive = +архів
 keys-group-go-to = +перейти
 keys-group-sort = +сортування
 keys-group-more = +ще
@@ -370,11 +373,15 @@ pane-in-archive = { $count } · всередині { $name }, лише для ч
 pane-drop-already-in = Уже в { $name }
 # $what — назва файлу або скільки елементів, як каже pane-items.
 pane-drop-copy = Копіювати { $what } до { $name }
+# Елементи всередині архіву, перетягнуті з нього; $what — як у pane-drop-copy.
+pane-drop-extract = Розпакувати { $what } до { $name }
 pane-free = вільно { $size }
 pane-no-such-folder = такої папки немає
-# Рядок копіювання й переміщення: підпис перед введеною папкою, далі що робити, коли назва вже зайнята.
+# Рядок копіювання, переміщення й розпакування: підпис перед введеною папкою, далі що робити, коли
+# назва вже зайнята.
 pane-copy-to = Копіювати { $what } до
 pane-move-to = Перемістити { $what } до
+pane-extract-to = Розпакувати { $what } до
 pane-on-clash = при збігу:
 pane-clash-ask = питати
 pane-clash-skip = пропускати
@@ -587,6 +594,8 @@ note-compare-pick = Позначте два файли для порівнянн
 note-compare-in-archive = Спершу розпакуйте їх, щоб порівняти
 # $name — назва файлу архіву, як-от photos.zip.
 note-archive-read-only = { $name } не можна змінити; спершу розпакуйте
+# $name — назва файлу.
+note-not-an-archive = { $name } не є архівом, який spud уміє відкрити
 note-settings-file-failed = Не вдалося створити файл налаштувань: { $error }
 note-clipboard-failed = Не вдалося скористатися буфером обміну: { $error }
 # $what — назва файлу або скільки елементів, як каже pane-items; $count — скільки елементів.
@@ -598,6 +607,8 @@ note-cut-key = Вирізано { $what } · { $paste } в іншій папці
 note-copied = Скопійовано { $what }
 note-copied-to = Скопійовано { $what } до { $to }
 note-copied-to-undo = Скопійовано { $what } до { $to } · { $key } скасовує
+note-extracted-to = Розпаковано { $what } до { $to }
+note-extracted-to-undo = Розпаковано { $what } до { $to } · { $key } скасовує
 note-nothing-to-paste = Нічого вставити: у буфері обміну немає файлів
 note-copied-path = Скопійовано шлях: { $what }
 note-copied-paths = Скопійовано шляхів: { $count }
@@ -653,6 +664,11 @@ done-move-many = переміщення { $count ->
     [one] { $count } елемента
    *[other] { $count } елементів
 } до { $to }
+done-extract = розпакування { $name } до { $to }
+done-extract-many = розпакування { $count ->
+    [one] { $count } елемента
+   *[other] { $count } елементів
+} до { $to }
 
 ## Кнопка вікна вибору файлу для «Інша програма» у «Відкрити за допомогою».
 
@@ -665,6 +681,7 @@ jobs-none = Завдань немає
 # Дія перед елементами завдання в його рядку.
 job-copy = копіювання
 job-move = переміщення
+job-extract = розпакування
 job-undo = скасування
 # Родовий відмінок: «копіювання 3 елементів».
 job-items = { $count ->
@@ -753,6 +770,17 @@ transfer-lost-xattrs = розширені атрибути не збережен
 transfer-lost-acl = список доступу не збережено
 transfer-lost-permissions = дозволи не збережено
 transfer-lost-dates = дати не збережено
+
+## Розпакування
+
+extract-link-outside = воно посилається за межі папки, тож його не створено
+extract-link-windows = у Windows посилання не створюються
+extract-hard-link-missing = те, на що воно посилається, не розпаковано разом із ним
+extract-unsafe-names = { $count ->
+    [one] { $count } елемент із небезпечною назвою пропущено
+    [few] { $count } елементи з небезпечними назвами пропущено
+   *[other] { $count } елементів із небезпечними назвами пропущено
+}
 
 ## Назви, які не можна вжити
 

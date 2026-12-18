@@ -65,15 +65,13 @@ mod tabs;
 pub(crate) mod vim;
 
 pub(crate) use archives::Then;
-use archives::archive_of;
+use archives::{Extraction, archive_of, not_an_archive};
 use bars::{
     Bar, Message, Prompt, clash_name, name_field, prompt_text, transfer_label, transfer_message,
 };
 #[cfg(windows)]
 use drag::start_drag_out;
-#[cfg(not(windows))]
-use drag::{DragLabel, DraggedRows};
-use drag::{Dropping, claim_drop, drop_catcher};
+use drag::{DragLabel, DraggedRows, Dropping, claim_drop, drop_catcher};
 use go_to::{GoTo, path_parts};
 use table::{Files, ROW_HEIGHT, column_widths, fit_names, folder_menu, gutter_width, row_menu};
 use tabs::Tab;
@@ -127,28 +125,26 @@ actions!(
         GoBack,
         GoForward,
         BookmarkThisFolder,
-        RevealInFileManager
+        RevealInFileManager,
+        ExtractHere
     ]
 );
 
-/// The commands that would change the folder they run in, or that copy out
-/// of it. Inside an archive the menus grey them out and the palette draws
-/// them quiet; run anyway, by their keys or from the palette, they only say
-/// why in the note (see [`Pane::refuse_in_archive`]).
+/// The commands that would change the folder they run in. Inside an archive
+/// the menus grey them out and the palette draws them quiet; run anyway, by
+/// their keys or from the palette, they only say why in the note (see
+/// [`Pane::refuse_in_archive`]).
 pub const CHANGES: &[&dyn Action] = &[
     &Delete,
     &DeletePermanently,
     &Rename,
     &NewFolder,
+    &ExtractHere,
     &workspace::MoveTo,
     &workspace::CutFiles,
     &workspace::PasteFiles,
     #[cfg(target_os = "macos")]
     &workspace::MoveHere,
-    // Copying out of an archive takes extracting, which spud can't do yet; dragging out is refused
-    // for the same reason (see `Files::dragged`).
-    &workspace::CopyTo,
-    &workspace::CopyFiles,
 ];
 
 /// Whether `action` is one of [`CHANGES`].
@@ -251,6 +247,7 @@ pub fn bind_keys(cx: &mut App) {
         keys::guard(REVEAL_KEY, FIELD),
         keys::guard("alt-c", FIELD),
         keys::guard("alt-m", FIELD),
+        keys::guard("alt-x", FIELD),
         keys::guard(secondary!("j"), FIELD),
         keys::guard(workspace::COPY_PATHS, FIELD),
         // Bound after Tab's guard above so that, matching at the same depth, these win.
@@ -433,6 +430,9 @@ pub struct Pane {
     /// The files inside an archive being copied to the temporary folder to
     /// open (see [`Pane::copy_out`]).
     copying: HashSet<PathBuf>,
+    /// The sources of the extractions whose archives are being checked for
+    /// passwords (see [`Pane::extract`]).
+    extracting: Vec<PathBuf>,
     /// The window the pane is in, for opening the password bar from a listing.
     window: AnyWindowHandle,
     /// Where copies and moves go to run.
@@ -618,6 +618,7 @@ impl Pane {
             free: None,
             archive: None,
             copying: HashSet::new(),
+            extracting: Vec::new(),
             // Not `window.window_handle()`, which on Windows and Linux is raw-window-handle's.
             window: Window::window_handle(window),
             jobs,
@@ -820,9 +821,24 @@ impl Pane {
 
     /// Copies or moves `sources` into the folder shown, as a job per folder
     /// they come from. A copy into its own folder gets a number, as
-    /// `a (2).txt`; a move into its own folder leaves it be.
-    pub fn paste(&mut self, how: Transfer, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
+    /// `a (2).txt`; a move into its own folder leaves it be. Items inside an
+    /// archive are extracted, as [`Pane::extract`] does; moving them only
+    /// says the archive can't be changed.
+    pub fn paste(
+        &mut self,
+        how: Transfer,
+        sources: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         for (from, sources) in by_folder(sources) {
+            let archive = archive::boundary(&from).map(|(file, _)| file);
+            if let Some(file) = &archive
+                && how == Transfer::Move
+            {
+                self.set_note(archive::read_only(file), cx);
+                continue;
+            }
             let here = same_folder(&from, &self.dir);
             if here && how == Transfer::Move {
                 continue;
@@ -840,6 +856,16 @@ impl Pane {
                 .collect();
             if let Err(problem) = transfer::check(&sources, &dests) {
                 self.set_note(problem, cx);
+                continue;
+            }
+            if archive.is_some() {
+                let e = Extraction {
+                    sources,
+                    dests,
+                    on_clash: Clash::Ask,
+                    dropped: false,
+                };
+                self.extract(e, window, cx);
                 continue;
             }
             let origin = self.origin(cx);
@@ -1063,8 +1089,9 @@ impl Pane {
     /// listing arrives. With `up_if_gone`, a `dir` that's gone sends the pane
     /// to its nearest existing parent, or the home folder, saying so. A `dir`
     /// inside an archive that needs a password not given yet shows the folder
-    /// holding that archive instead, and asks for the password (see
-    /// [`Pane::land`]).
+    /// holding that archive instead, and asks for the password, which then
+    /// lists `dir` with the cursor on `select` (see [`Pane::land`]). A `dir`
+    /// inside an archive that is a file shows its folder with the cursor on it.
     fn list(
         &mut self,
         dir: PathBuf,
@@ -1112,8 +1139,12 @@ impl Pane {
             if let Some((folder, locked)) = landing {
                 cx.update_window(window, |_, window, cx| {
                     this.update(cx, |this, cx| {
-                        this.land(folder, &locked, &target, cx);
-                        this.ask_password(locked, Then::List(target), window, cx);
+                        this.land(folder, &locked, &target, select.clone(), cx);
+                        let then = Then::List {
+                            place: target,
+                            select,
+                        };
+                        this.ask_password(locked, then, window, cx);
                     })
                 })
                 .ok();
@@ -1123,6 +1154,16 @@ impl Pane {
                 if let Some((note, up)) = up {
                     this.navigate(up, None, HashSet::new(), cx);
                     this.set_note(note, cx);
+                    return;
+                }
+                // Go to goes into a path inside an archive it couldn't look up, as when a
+                // password hides the archive's names, and the path may turn out to be a file.
+                if archive.is_some()
+                    && let Err(e) = &result
+                    && e.kind() == io::ErrorKind::NotADirectory
+                    && let Some(folder) = target.parent()
+                {
+                    this.list(folder.to_path_buf(), Some(target), None, mark, false, cx);
                     return;
                 }
                 (this.free, this.archive) = (free, archive);
@@ -1140,9 +1181,17 @@ impl Pane {
     /// password listing `target` needs, in `target`'s stead: the shown tab's
     /// place becomes `folder`, with no new step in its history. A step back
     /// to `folder` itself, which going back would stay put on, is taken back,
-    /// leaving `target` ahead. Each landing goes up, so one under another
-    /// locked archive lands further up and never comes back down.
-    fn land(&mut self, folder: PathBuf, archive: &Path, target: &Path, cx: &mut Context<Self>) {
+    /// leaving `target` ahead with the cursor on `select`. Each landing goes
+    /// up, so one under another locked archive lands further up and never
+    /// comes back down.
+    fn land(
+        &mut self,
+        folder: PathBuf,
+        archive: &Path,
+        target: &Path,
+        select: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let history = &mut self.tabs[self.shown].history;
         if history
             .steps(Way::Back)
@@ -1151,13 +1200,19 @@ impl Pane {
         {
             let ahead = Step {
                 dir: target.to_path_buf(),
-                select: None,
+                select,
                 row: None,
             };
             history.go(Way::Back, 0, ahead);
         }
-        let select = Some(archive.to_path_buf());
-        self.list(folder, select, None, HashSet::new(), false, cx);
+        self.list(
+            folder,
+            Some(archive.to_path_buf()),
+            None,
+            HashSet::new(),
+            false,
+            cx,
+        );
     }
 
     /// Shows the listing `result` as the folder's rows, or its error, with the
@@ -1355,7 +1410,7 @@ impl Pane {
             return;
         };
         let menu = PopupMenu::build(window, cx, |menu, _, cx| {
-            row_menu(table.read(cx).delegate(), menu, cx)
+            row_menu(table.read(cx).delegate(), cursor, menu, cx)
         });
         if menu.read(cx).is_empty() {
             cx.propagate();
@@ -1706,11 +1761,19 @@ fn goes_in(entry: &Entry) -> bool {
     entry.is_dir || archive::Format::of(&entry.name).is_some()
 }
 
-/// The nearest folder above `dir` that's still there, or the home folder.
+/// The nearest place above `dir` that still lists, or the home folder: a
+/// folder on disk, an archive's top, or a folder inside an archive. May read
+/// the archives on the way.
 fn nearest_existing_parent(dir: &Path) -> Option<PathBuf> {
+    let archive = archive::boundary(dir).map(|(file, _)| file);
     dir.ancestors()
         .skip(1)
-        .find(|a| a.is_dir())
+        .find(|a| match &archive {
+            Some(file) if a.starts_with(file) => {
+                a == file || archive::entry(a).is_ok_and(|entry| goes_in(&entry))
+            }
+            _ => a.is_dir(),
+        })
         .map(Path::to_path_buf)
         .or_else(std::env::home_dir)
 }
