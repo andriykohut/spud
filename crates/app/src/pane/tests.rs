@@ -481,6 +481,17 @@ impl<'a> Ui<'a> {
             .unwrap()
     }
 
+    /// What line `ix` of the failures listed under the selected job says, if it shows.
+    fn failure(&mut self, ix: usize) -> Option<String> {
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                let row = window.try_find(("failure", ix))?;
+                Some(row.label().unwrap_or_default().to_string())
+            })
+            .unwrap()
+    }
+
     /// What row `ix` of the open conflict list says, if it shows.
     fn conflict(&mut self, ix: usize) -> Option<String> {
         self.cx

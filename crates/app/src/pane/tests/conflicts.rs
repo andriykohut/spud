@@ -1,5 +1,5 @@
-//! Names already taken at the destination: the conflict list, and the copy
-//! bar's choice of what happens on a clash.
+//! Names already taken at the destination: the conflict list, the copy
+//! bar's choice of what happens on a clash, and the failures listed under a job.
 
 use super::*;
 
@@ -160,4 +160,54 @@ fn the_skip_policy_leaves_clashes_without_a_list(cx: &mut TestAppContext) {
     ui.press("down alt-c tab enter");
     assert_eq!(ui.other_says("a.txt"), "old file");
     assert!(!ui.shows("jobs-strip"));
+}
+
+/// A folder holding `count` zips, `0.zip`, `1.zip` and on, each holding only an item whose
+/// name climbs out of it.
+fn unsafe_zips(name: &str, count: usize) -> PathBuf {
+    let dir = empty_dir(name);
+    for i in 0..count {
+        zip_in(&dir, &format!("{i}.zip"), &[("../up.txt", b"up")]);
+    }
+    dir
+}
+
+#[gpui_kit::test]
+fn a_finished_job_lists_each_failure_with_its_whole_reason(cx: &mut TestAppContext) {
+    let mut ui = Ui::open_in(cx, unsafe_zips("failures-list", 2));
+    ui.press("secondary-a alt-x enter secondary-j");
+    let mut lines = [ui.failure(0), ui.failure(1)];
+    lines.sort();
+    let left_out = |zip: &str| Some(format!("{zip}: 1 item with an unsafe name was left out"));
+    assert_eq!(lines, [left_out("0.zip"), left_out("1.zip")]);
+}
+
+#[gpui_kit::test]
+fn down_reaches_the_last_failure_of_a_long_list(cx: &mut TestAppContext) {
+    let mut ui = Ui::open_in(cx, unsafe_zips("failures-down", 9));
+    ui.press("secondary-a alt-x enter secondary-j");
+    assert_eq!(ui.failure(8), None, "the last line starts out of view");
+    ui.press(&"down ".repeat(9));
+    let last = ui.failure(8).unwrap_or_default();
+    assert!(
+        last.ends_with(".zip: 1 item with an unsafe name was left out"),
+        "{last}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_job_lists_its_conflicts_before_its_failures(cx: &mut TestAppContext) {
+    let dir = empty_dir("failures-after-conflicts");
+    zip_in(&dir, "a.zip", &[("ok.txt", b"new"), ("../up.txt", b"up")]);
+    let mut ui = Ui::open_in(cx, dir);
+    fs::write(ui.other.join("ok.txt"), "old file").unwrap();
+    ui.press("secondary-a alt-x enter secondary-j");
+    let conflict = ui.conflict(0).unwrap_or_default();
+    assert!(conflict.contains("ok.txt: new"), "{conflict}");
+    let left_out = Some("a.zip: 1 item with an unsafe name was left out".to_string());
+    assert_eq!(ui.failure(0), left_out);
+    // The cursor starts on the first row, so `s` skips the conflict, not the failure.
+    ui.press("s");
+    assert_eq!(ui.conflict(0), None);
+    assert_eq!(ui.failure(0), left_out);
 }

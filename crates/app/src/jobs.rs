@@ -4,8 +4,9 @@
 //! drawer above it with one row per job to pause or cancel it. A job that met
 //! items already at their destination finishes everything else first; its row
 //! then expands into a list of those conflicts, each settled with a key that
-//! starts a new job. Jobs also keeps the last file operation, from either pane
-//! or a job, for Ctrl+Z to undo as a job of its own.
+//! starts a new job, followed by the items that failed or lost details, each
+//! with its whole reason. Jobs also keeps the last file operation, from either
+//! pane or a job, for Ctrl+Z to undo as a job of its own.
 
 use std::{
     collections::VecDeque,
@@ -171,8 +172,8 @@ pub struct Jobs {
     list: Vec<Job>,
     open: bool,
     selected: usize,
-    /// The cursor's row in the selected job's conflict list; `None` while
-    /// it's on the job's own row.
+    /// The cursor's row in the list under the selected job, its conflicts
+    /// then its failures; `None` while it's on the job's own row.
     conflict: Option<usize>,
     conflict_scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -642,12 +643,12 @@ impl Jobs {
         cx.notify();
     }
 
-    /// Moves the cursor down a row, through the selected job's conflicts.
+    /// Moves the cursor down a row, through the selected job's conflicts and failures.
     fn next(&mut self, _: &NextJob, _: &mut Window, cx: &mut Context<Self>) {
         let count = self
             .list
             .get(self.selected)
-            .map_or(0, |j| j.conflicts().len());
+            .map_or(0, |j| j.conflicts().len() + j.failures().len());
         match self.conflict {
             None if count > 0 => self.conflict = Some(0),
             Some(c) if c + 1 < count => self.conflict = Some(c + 1),
@@ -907,9 +908,10 @@ impl Jobs {
             )
             .test_support();
         let conflicts = job.conflicts().len();
+        let lines = conflicts + job.failures().len();
         v_flex()
             .child(row)
-            .when(ix == self.selected && conflicts > 0, |this| {
+            .when(ix == self.selected && lines > 0, |this| {
                 let header = h_flex()
                     .pl(ink::scaled(CONFLICT_INDENT))
                     .pr(ink::scaled(14.))
@@ -930,22 +932,22 @@ impl Jobs {
                             .text_right()
                             .child(t!("jobs-conflict-existing")),
                     );
-                let shown = conflicts.min(CONFLICT_ROWS) as f32;
-                this.child(header).child(
-                    uniform_list("conflicts", conflicts, cx.processor(Self::conflict_rows))
+                let shown = lines.min(CONFLICT_ROWS) as f32;
+                this.when(conflicts > 0, |this| this.child(header)).child(
+                    uniform_list("conflicts", lines, cx.processor(Self::conflict_rows))
                         .track_scroll(&self.conflict_scroll)
                         .h(ink::scaled(CONFLICT_ROW * shown)),
                 )
             })
     }
 
-    /// Rows `range` of the selected job's conflict list.
+    /// Rows `range` of the list under the selected job: its conflicts, then its failures.
     fn conflict_rows(
         &mut self,
         range: Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<impl IntoElement + use<>> {
+    ) -> Vec<AnyElement> {
         let tones = ink::tones(cx);
         let focused = self.focus.is_focused(window);
         let theme = cx.theme();
@@ -953,10 +955,54 @@ impl Jobs {
             return Vec::new();
         };
         let base = job.dests.first().and_then(|d| d.parent());
-        let conflicts = job.conflicts().get(range.clone()).unwrap_or_default();
+        let count = job.conflicts().len();
+        let conflicts = &job.conflicts()[range.start.min(count)..range.end.min(count)];
+        let failures = job.failures();
+        let failed = (range.start.max(count)..range.end).filter_map(|i| {
+            let &(path, reason, failed) = failures.get(i - count)?;
+            let name = path
+                .strip_prefix(&job.within)
+                .unwrap_or(path)
+                .display()
+                .to_string();
+            let row = h_flex()
+                .id(("failure", i - count))
+                .aria_label(format!("{name}: {reason}"))
+                .w_full()
+                .h(ink::scaled(CONFLICT_ROW))
+                .pl(ink::scaled(CONFLICT_INDENT))
+                .pr(ink::scaled(14.))
+                .gap_3()
+                .text_color(if failed {
+                    theme.danger
+                } else {
+                    rgb(tones.quiet).into()
+                })
+                .when(focused && self.conflict == Some(i), |row| {
+                    row.bg(theme.accent)
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(name),
+                )
+                // The reason is what the line is for, so the name gives way to it.
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(reason.to_string()),
+                )
+                .test_support();
+            Some(row.into_any_element())
+        });
         conflicts
             .iter()
-            .zip(range)
+            .zip(range.clone())
             .map(|(c, i)| {
                 let name = base
                     .and_then(|b| c.dest.strip_prefix(b).ok())
@@ -1014,7 +1060,9 @@ impl Jobs {
                     .child(side(new))
                     .child(side(existing))
                     .test_support()
+                    .into_any_element()
             })
+            .chain(failed)
             .collect()
     }
 
@@ -1248,6 +1296,23 @@ impl Job {
             State::Finished(report) => &report.conflicts,
             _ => &[],
         }
+    }
+
+    /// Once finished, the items it failed on, then those it copied without
+    /// keeping every detail, each with the reason and whether it failed.
+    fn failures(&self) -> Vec<(&Path, &str, bool)> {
+        let State::Finished(report) = &self.state else {
+            return Vec::new();
+        };
+        let failed = report
+            .failed
+            .iter()
+            .map(|(p, r)| (p.as_path(), r.as_str(), true));
+        let lost = report
+            .details_lost
+            .iter()
+            .map(|(p, r)| (p.as_path(), r.as_str(), false));
+        failed.chain(lost).collect()
     }
 
     /// How much is done, from 0 to 1, and what the job is doing in words.
