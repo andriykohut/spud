@@ -1359,21 +1359,20 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
-    /// Empty `from` and `to` folders for one test.
-    fn scratch(name: &str) -> (PathBuf, PathBuf) {
-        let root =
-            std::env::temp_dir().join(format!("spud-transfer-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    /// A folder for one test, and the empty `from` and `to` folders in it.
+    fn scratch(name: &str) -> (Scratch, PathBuf, PathBuf) {
+        let root = Scratch::new(&format!("transfer-{name}"));
         let (from, to) = (root.join("from"), root.join("to"));
         fs::create_dir_all(&from).unwrap();
         fs::create_dir_all(&to).unwrap();
-        (from, to)
+        (root, from, to)
     }
 
     #[test]
     fn keep_both_takes_the_first_free_number() {
-        let (from, to) = scratch("keep-both");
+        let (_root, from, to) = scratch("keep-both");
         fs::write(from.join("a.txt"), "new").unwrap();
         fs::create_dir(from.join("pics.v2")).unwrap();
         for taken in ["a.txt", "a (2).txt", "pics.v2"] {
@@ -1395,14 +1394,13 @@ mod tests {
             to.join("pics.v2 (2)").is_dir(),
             "a folder is numbered after its whole name"
         );
-        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     #[cfg(windows)]
     #[test]
     fn an_overwrite_that_fails_keeps_the_old_file() {
         use std::os::windows::fs::OpenOptionsExt;
-        let (from, to) = scratch("overwrite-fails");
+        let (_root, from, to) = scratch("overwrite-fails");
         let pics = from.join("pics");
         fs::create_dir(&pics).unwrap();
         fs::write(pics.join("a.jpg"), "new").unwrap();
@@ -1426,18 +1424,16 @@ mod tests {
         assert_eq!(fs::read_to_string(to.join("pics")).unwrap(), "old");
         assert_eq!(fs::read_dir(&to).unwrap().count(), 1, "no temp copy left");
         drop(locked);
-        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn a_missing_source_reads_in_spuds_words() {
-        let (from, to) = scratch("missing-source");
+        let (_root, from, to) = scratch("missing-source");
         let report = copy_into(&from, &to, &["gone.txt"]);
         let (_, reason) = report.failed.first().expect("the copy fails");
         let wanted = crate::i18n::text(crate::i18n::Language::English, "error-not-found", None);
         assert!(reason.contains(&wanted), "{reason}");
         assert!(!reason.contains("os error"), "{reason}");
-        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     /// A zip in `dir` holding the file `2024/beach.jpg`.
@@ -1454,26 +1450,24 @@ mod tests {
 
     #[test]
     fn a_folder_inside_an_archive_onto_a_folder_merges_without_a_note() {
-        let (from, to) = scratch("archive-merge");
+        let (_root, from, to) = scratch("archive-merge");
         let zip = photos_zip(&from);
         fs::create_dir(to.join("2024")).unwrap();
         assert_eq!(check(&[zip.join("2024")], &[to.join("2024")]), Ok(None));
-        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn a_folder_inside_an_archive_cant_be_extracted_into() {
-        let (from, _) = scratch("archive-into");
+        let (_root, from, _) = scratch("archive-into");
         let zip = photos_zip(&from);
         let wanted = Err(archive::read_only(&zip));
         assert_eq!(check_into(&zip.join("2024")), wanted);
         assert_eq!(check_into(&zip), wanted);
-        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn a_note_names_the_folders_that_will_be_created() {
-        let (from, _) = scratch("will-create");
+        let (_root, from, _) = scratch("will-create");
         let new = Path::new("new").join("deep");
         let note = Ok(Some(t!(
             "transfer-will-create",
@@ -1483,7 +1477,6 @@ mod tests {
         let dest = from.join(&new).join("a.txt");
         assert_eq!(check(&[from.join("a.txt")], &[dest]), note);
         assert_eq!(check_into(&from), Ok(None));
-        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     /// Copies `sources` from `from` into `to` with nothing in the way.
@@ -1511,7 +1504,7 @@ mod tests {
 
     #[test]
     fn a_copy_keeps_the_modified_date() {
-        let (from, to) = scratch("keep-date");
+        let (_root, from, to) = scratch("keep-date");
         fs::write(from.join("a.txt"), "x").unwrap();
         let file = fs::File::options()
             .write(true)
@@ -1522,14 +1515,13 @@ mod tests {
         let report = copy_into(&from, &to, &["a.txt"]);
         assert!(!report.has_problems(), "{report:?}");
         assert_eq!(modified(&to.join("a.txt")), long_ago());
-        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn a_copy_keeps_permissions_extended_attributes_and_folder_dates() {
         use std::os::unix::fs::PermissionsExt;
-        let (from, to) = scratch("keep-details");
+        let (_root, from, to) = scratch("keep-details");
         let dir = from.join("dir");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("a.txt"), "x").unwrap();
@@ -1557,7 +1549,6 @@ mod tests {
             long_ago(),
             "set after its contents"
         );
-        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     // macOS clones a file copied within one volume at once, so there is no middle to pause in.
@@ -1565,7 +1556,7 @@ mod tests {
     #[test]
     fn a_pause_holds_a_copy_mid_file_and_a_cancel_removes_the_part_copied() {
         use std::sync::Arc;
-        let (from, to) = scratch("pause");
+        let (_root, from, to) = scratch("pause");
         let size = 256 << 20;
         // Sparse where the drive allows; the cancel comes long before the end.
         fs::File::create(from.join("big.bin"))
@@ -1612,7 +1603,6 @@ mod tests {
             !to.join("big.bin").exists(),
             "a cancel removes the part copied"
         );
-        fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 
     #[cfg(target_os = "linux")]

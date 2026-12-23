@@ -344,12 +344,11 @@ fn existing(dir: &Path, cwd: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SortBy;
+    use crate::{SortBy, scratch::Scratch};
     use std::fs;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("spud-state-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+    fn scratch(name: &str) -> Scratch {
+        let dir = Scratch::new(&format!("state-{name}"));
         fs::create_dir_all(dir.join("a")).unwrap();
         fs::create_dir_all(dir.join("b")).unwrap();
         dir
@@ -543,7 +542,6 @@ mod tests {
         assert_eq!(start.panes, state.panes.map(Option::unwrap));
         assert_eq!(start.focused, 1);
         assert_eq!(start.window, state.window);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -564,7 +562,6 @@ mod tests {
             one(pane(&given, Sort::by(SortBy::Size), None))
         );
         assert_eq!(start.panes[1], remembered(&dir).panes[1].clone().unwrap());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -611,7 +608,6 @@ mod tests {
             start.panes[1],
             one(pane(&args[1], Sort::default().reversed(), None))
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -627,7 +623,6 @@ mod tests {
             start.panes[0].tabs[0].cursor, None,
             "the cursor item was in the gone folder"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -639,7 +634,6 @@ mod tests {
 
         assert!(!start.panes[0].tabs[0].sort.folders_first);
         assert_eq!(start.panes[0].tabs[0].sort.by, SortBy::Size);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -721,7 +715,6 @@ mod tests {
             pane(&c, Sort::by(SortBy::Size), None),
             "the new tab takes the shown tab's order"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -740,7 +733,6 @@ mod tests {
 
         assert_eq!(dirs(&start.panes[0]), [a, b]);
         assert_eq!(start.panes[0].shown, 1);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(windows)]
@@ -761,7 +753,6 @@ mod tests {
 
         assert_eq!(dirs(&start.panes[0]), [a, b]);
         assert_eq!(start.panes[0].shown, 1);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -782,7 +773,6 @@ mod tests {
         assert_eq!(dirs(&reopened.panes[0]), [b]);
         assert_eq!(dirs(&given.panes[0]), [c]);
         assert_eq!((reopened.panes[0].shown, given.panes[0].shown), (0, 0));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -807,7 +797,6 @@ mod tests {
         assert_eq!(hidden_gone.panes[0].tabs[0].cursor, x);
         assert_eq!(dirs(&shown_gone.panes[0]), [a, b]);
         assert_eq!(shown_gone.panes[0].tabs[0].cursor, None);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -838,6 +827,5 @@ mod tests {
                 ),
             ]
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

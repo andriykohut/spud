@@ -597,17 +597,14 @@ fn entry_of(path: PathBuf, name: &str, item: &Item) -> Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::list_dir;
+    use crate::{list_dir, scratch::Scratch};
     use std::{collections::HashSet, fs, io::Write as _, time::UNIX_EPOCH};
 
-    pub(super) fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> Scratch {
         // Copies made in this run's temporary folder go to a scratch folder rather than the
         // user's cache folder, as in the app's tests.
         set_session_root(std::env::temp_dir().join("spud-tests"));
-        let dir = std::env::temp_dir().join(format!("spud-archive-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(&format!("archive-{name}"))
     }
 
     fn names(entries: &[Entry]) -> Vec<&str> {
@@ -870,7 +867,6 @@ mod tests {
 
         assert_eq!(names(&entries), ["a.txt"]);
         assert_eq!(entries[0].modified, None);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -894,7 +890,6 @@ mod tests {
             assert!(entries[0].is_dir, "{}", archive.display());
             assert_eq!(entries[1].size, 5, "{}", archive.display());
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -916,7 +911,6 @@ mod tests {
             names(&list(&a.join("b"), Sort::default(), false).unwrap()),
             ["c.txt"]
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -933,7 +927,6 @@ mod tests {
         assert_eq!(names(&in_xz), ["notes.txt"]);
         assert!(in_xz[0].size_known);
         assert_eq!(in_xz[0].size, 3);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -949,7 +942,6 @@ mod tests {
         );
         assert_eq!(names(&all), [".env", "a.txt"]);
         assert!(all[0].hidden);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -979,7 +971,6 @@ mod tests {
             names(&list(&archive.join("a"), Sort::default(), true).unwrap()),
             ["fine.txt"]
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -999,7 +990,6 @@ mod tests {
             names(&list(&archive.join("c"), Sort::default(), false).unwrap()),
             ["in-c"]
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1023,7 +1013,6 @@ mod tests {
         );
         assert_eq!(toc.item("l").unwrap().link, Some(toc::Link::Symbolic));
         assert_eq!(toc.item("h").unwrap().link, Some(toc::Link::Hard));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1044,7 +1033,6 @@ mod tests {
             );
             assert_eq!(toc.item("a.txt").unwrap().link, None, "{ext}");
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1063,7 +1051,6 @@ mod tests {
                 "{ext}"
             );
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1079,7 +1066,6 @@ mod tests {
             toc(&archive, &archive).unwrap().item("a.txt").unwrap().mode,
             None
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1110,7 +1096,6 @@ mod tests {
             under.iter().position(|p| p == "sub") < under.iter().position(|p| p == "sub/b.txt")
         );
         assert!(toc.under("top.txt").is_none());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1161,7 +1146,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, [(0, b"lone".to_vec())]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1171,7 +1155,6 @@ mod tests {
         let archive = make(&dir, "a.zip", &[(&name, b"")]);
 
         assert_eq!(count(&archive).unwrap(), (30_001, 0));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1198,7 +1181,6 @@ mod tests {
             names(&list(&archive, Sort::default(), false).unwrap()),
             ["two.txt"]
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1213,7 +1195,6 @@ mod tests {
             names(&list_dir(&folder, Sort::default(), false).unwrap()),
             ["f.txt"]
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1226,7 +1207,6 @@ mod tests {
             Some((archive.clone(), "docs/x".into()))
         );
         assert_eq!(boundary(&archive), Some((archive.clone(), "".into())));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1239,7 +1219,6 @@ mod tests {
             shown_archive(&dir).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1251,7 +1230,6 @@ mod tests {
             names(&list_dir(&archive.join("docs"), Sort::default(), false).unwrap()),
             ["readme.md"]
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1274,7 +1252,6 @@ mod tests {
         assert!(entry(&docs).unwrap().is_dir);
         assert_eq!(count(&docs).unwrap(), (3, 5));
         assert_eq!(count(&archive).unwrap(), (5, 6));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1289,7 +1266,6 @@ mod tests {
             matches!(problem(&error), Some(Problem::Unreadable(shown, _)) if *shown == archive),
             "{error:?}"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1314,7 +1290,6 @@ mod tests {
             read_start(&file, 20_000).is_err(),
             "the whole file is broken"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1331,7 +1306,6 @@ mod tests {
         let bytes = read_start(&archive.join("a.txt"), usize::MAX).unwrap();
 
         assert_eq!(bytes, b"packed");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1359,7 +1333,6 @@ mod tests {
         assert_eq!(names(&lone_entries), ["joined"]);
         assert_eq!(bytes, b"first second");
         assert_eq!(names(&tar_entries), ["a.txt", "b.txt"]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1392,7 +1365,6 @@ mod tests {
                 crate::t!("archive-cut-short")
             ))
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1407,7 +1379,6 @@ mod tests {
 
         assert_eq!(names(&entries), ["notes.txt"]);
         assert!(!entries[0].size_known);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1421,7 +1392,6 @@ mod tests {
         assert_eq!(copy.file_name().unwrap(), "r.md");
         assert_eq!(fs::read(&copy).unwrap(), b"hello");
         temp.clear();
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1445,7 +1415,6 @@ mod tests {
         assert_eq!(fs::read(&after_change).unwrap(), b"two!");
         temp.clear();
         unbin(&first);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1462,7 +1431,6 @@ mod tests {
         );
         assert_eq!(locked(&file).unwrap(), Some(archive.clone()));
         assert!(needs_password(&error, &archive), "{error:?}");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1476,7 +1444,6 @@ mod tests {
         assert!(try_password(&archive, "secret").unwrap());
         assert_eq!(locked(&file).unwrap(), None);
         assert_eq!(read_start(&file, 10).unwrap(), b"hush");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1495,7 +1462,6 @@ mod tests {
             ["hello.txt"]
         );
         assert_eq!(read_start(&archive.join("hello.txt"), 10).unwrap(), b"hi");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1515,7 +1481,6 @@ mod tests {
         assert!(!try_password(&archive, "nope").unwrap());
         assert!(try_password(&archive, "secret").unwrap());
         assert_eq!(read_start(&file, 10).unwrap(), b"hi");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1542,7 +1507,6 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(locked(&file).unwrap(), Some(archive.clone()));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1559,7 +1523,6 @@ mod tests {
 
         assert!(needs_password(&error, &archive), "{error:?}");
         temp.clear();
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1568,7 +1531,7 @@ mod tests {
         let archive = secret(&dir, "names-locked.7z");
         assert!(try_password(&archive, "secret").unwrap());
         list(&archive, Sort::default(), false).unwrap();
-        let (outside, inside) = (std::slice::from_ref(&dir), &[archive.join("x")]);
+        let (outside, inside) = (&[dir.to_path_buf()], &[archive.join("x")]);
 
         keep_passwords_for(outside, outside);
         let kept_before_going_in = locked(&archive).unwrap();
@@ -1579,7 +1542,6 @@ mod tests {
         assert_eq!(kept_before_going_in, None);
         assert_eq!(kept_inside, None);
         assert_eq!(locked(&archive).unwrap(), Some(archive.clone()));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1606,7 +1568,6 @@ mod tests {
         assert!(unbin(&edited), "the edited copy went to the bin");
         assert!(!untouched.exists());
         assert!(!session.exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1622,7 +1583,6 @@ mod tests {
         assert!(!stale.exists());
         assert!(live.dir().exists());
         live.clear();
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1641,7 +1601,6 @@ mod tests {
         temp::clear_stale(&root);
 
         assert!(victim.exists());
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1657,7 +1616,6 @@ mod tests {
         temp.clear();
 
         assert!(!session.exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -1671,7 +1629,6 @@ mod tests {
 
         assert_eq!(mode & 0o777, 0o700);
         temp.clear();
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1713,7 +1670,6 @@ mod tests {
             "the mark goes on through the inner archive's copy"
         );
         clear_temp();
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(windows)]
@@ -1731,7 +1687,6 @@ mod tests {
             "[ZoneTransfer]\r\nZoneId=3\r\n"
         );
         temp.clear();
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -1755,6 +1710,5 @@ mod tests {
             rustix::fs::getxattr(copy.as_path(), "com.apple.quarantine", &mut mark[..]).unwrap();
         assert_eq!(&mark[..len], b"0081;0;spud;");
         temp.clear();
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

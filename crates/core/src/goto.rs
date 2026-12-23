@@ -93,13 +93,7 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("spud-goto-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::scratch::Scratch;
 
     #[test]
     fn a_tilde_is_the_home_folder() {
@@ -150,7 +144,7 @@ mod tests {
 
     #[test]
     fn suggestions_are_the_folders_starting_with_the_last_part_ignoring_case() {
-        let dir = scratch_dir("suggest");
+        let dir = Scratch::new("goto-suggest");
         for folder in ["Docs", "dist", "bin", ".dotted"] {
             fs::create_dir(dir.join(folder)).unwrap();
         }
@@ -162,7 +156,6 @@ mod tests {
         assert_eq!(suggestions(&dir, &typed("")), ["bin", "dist", "Docs"]);
         assert_eq!(suggestions(&dir, &typed(".")), [".dotted"]);
         assert!(suggestions(&dir, &typed("nope/x")).is_empty());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

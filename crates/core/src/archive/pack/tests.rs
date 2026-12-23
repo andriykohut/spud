@@ -160,7 +160,6 @@ fn each_format_round_trips_names_folders_and_dates() {
             report.placed
         );
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -185,7 +184,6 @@ fn a_folder_keeps_its_mode_and_date() {
         assert_eq!(mode & 0o777, 0o700, "{ending}");
         assert_eq!(modified(&got), date, "{ending}");
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -225,7 +223,6 @@ fn links_are_kept_in_zip_and_tar_and_followed_in_7z() {
             assert!(report.failed.is_empty(), "{ending}: {report:?}");
         }
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -238,7 +235,6 @@ fn packing_a_folder_into_itself_leaves_the_new_archive_out() {
 
     assert_eq!(listed(&archive.join("src")), ["a.txt"]);
     assert!(report.failed.is_empty(), "{report:?}");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -259,7 +255,6 @@ fn an_unreadable_file_is_left_out_and_reported() {
         assert_eq!(listed(&archive.join("src")), ["a.txt"], "{ending}");
     }
     drop(held);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -285,7 +280,6 @@ fn nothing_packed_makes_no_archive() {
         );
     }
     drop(held);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -311,7 +305,6 @@ fn seven_z_packs_small_files_together() {
     assert!(report.failed.is_empty(), "{report:?}");
     let size = fs::metadata(&archive).unwrap().len();
     assert!(size < 16 << 10, "{size} bytes");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -335,7 +328,6 @@ fn a_leftover_temp_is_passed_over_and_kept() {
         .collect();
     names.sort();
     assert_eq!(names, ["a.zip", "a.zip.spud-tmp"]);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -353,7 +345,6 @@ fn a_taken_name_fails_and_is_left_as_it_was() {
     assert_eq!(failed, [&src]);
     assert_eq!(fs::read(&archive).unwrap(), b"old");
     assert!(!out.join("a.zip.spud-tmp").exists());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -372,7 +363,6 @@ fn a_name_taken_while_packing_is_left_as_it_was() {
     assert_eq!(failed, [&big]);
     assert_eq!(fs::read(&archive).unwrap(), b"old");
     assert_eq!(fs::read_dir(dir.join("out")).unwrap().count(), 1, "no temp");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -393,7 +383,6 @@ fn cancelling_mid_file_leaves_no_archive_and_no_temp() {
     assert!(progress.done.load(Relaxed) < 8 << 20, "it stopped mid-file");
     assert!(!archive.exists());
     assert!(!temp.exists());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -409,7 +398,6 @@ fn missing_folders_are_made_and_reported() {
 
     assert_eq!(report.made, [new.clone(), new.join("deeper")]);
     assert!(archive.exists());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -429,7 +417,6 @@ fn a_date_before_1970_goes_in_a_tar_as_1970() {
     assert!(report.failed.is_empty(), "{report:?}");
     assert!(!extracted.has_problems(), "{extracted:?}");
     assert_eq!(modified(&into.join("src").join("a.txt")), UNIX_EPOCH);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -454,7 +441,6 @@ fn a_file_that_ends_early_fails_the_pack_alone() {
         fs::read_dir(&out).unwrap().next().is_none(),
         "no archive, no temp"
     );
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -487,5 +473,4 @@ fn a_job_cancelled_before_it_starts_reads_nothing_and_leaves_nothing() {
             "{ending}: no archive, no temp"
         );
     }
-    fs::remove_dir_all(&dir).unwrap();
 }

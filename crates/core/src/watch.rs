@@ -440,12 +440,12 @@ impl Drop for Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use std::{fs, path::PathBuf, sync::mpsc::Receiver};
 
-    /// A fresh `<temp>\spud-watch-<pid>-<name>\a\b`, returned as its root.
-    fn nested(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("spud-watch-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    /// A folder for one test, holding `a\b`.
+    fn nested(name: &str) -> Scratch {
+        let root = Scratch::new(&format!("watch-{name}"));
         fs::create_dir_all(root.join("a").join("b")).unwrap();
         root
     }
@@ -465,7 +465,6 @@ mod tests {
         fs::write(root.join("a").join("b").join("new.txt"), "").unwrap();
         assert!(heard.recv_timeout(Duration::from_secs(2)).is_ok());
         drop(watcher);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -475,7 +474,6 @@ mod tests {
         fs::rename(root.join("a"), root.join("a2")).unwrap();
         assert!(heard.recv_timeout(Duration::from_secs(2)).is_ok());
         drop(watcher);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -489,7 +487,6 @@ mod tests {
         fs::rename(root.join("a"), root.join("a2")).unwrap();
         assert!(heard.recv_timeout(Duration::from_secs(2)).is_ok());
         drop(watcher);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -503,7 +500,6 @@ mod tests {
         fs::write(b.join("two.txt"), "").unwrap();
         assert!(heard.recv_timeout(Duration::from_secs(2)).is_ok());
         drop(watcher);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -514,7 +510,6 @@ mod tests {
         drop(watcher);
         fs::write(b.join("late.txt"), "").unwrap();
         assert!(heard.recv_timeout(Duration::from_millis(500)).is_err());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -523,6 +518,5 @@ mod tests {
         let local = root.to_str().unwrap();
         let share = PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
         assert!(watch(&share).is_err());
-        fs::remove_dir_all(root).unwrap();
     }
 }

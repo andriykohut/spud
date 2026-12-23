@@ -4,9 +4,11 @@ use std::{
     fs,
     ops::Deref,
     path::{Path, PathBuf},
+    thread,
 };
 
-/// A folder for one test, removed when dropped.
+/// A folder for one test, removed when dropped. A test that passed until then
+/// fails if it can't be removed, as on Windows while a file in it is open.
 pub struct Scratch(PathBuf);
 
 impl Scratch {
@@ -30,6 +32,10 @@ impl Deref for Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let removed = fs::remove_dir_all(&self.0);
+        // A second panic would abort the whole run.
+        if !thread::panicking() {
+            removed.unwrap();
+        }
     }
 }

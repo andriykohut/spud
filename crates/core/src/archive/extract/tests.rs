@@ -67,7 +67,6 @@ fn every_format_extracts_whole_with_dates() {
         );
         assert_eq!(report.finished, [archive], "{ext}");
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -85,7 +84,6 @@ fn one_top_level_item_goes_straight_in() {
     assert!(!report.has_problems(), "{report:?}");
     assert_eq!(names(&into), ["photos"]);
     assert_eq!(fs::read(into.join("photos").join("a.jpg")).unwrap(), b"a");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -103,7 +101,6 @@ fn the_archives_folder_takes_a_free_name() {
         b"a"
     );
     assert!(names(&into.join("photos")).is_empty());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -117,7 +114,6 @@ fn a_lone_gz_extracts_its_one_file() {
     assert!(!report.has_problems(), "{report:?}");
     assert_eq!(names(&into), ["notes.txt"]);
     assert_eq!(fs::read(into.join("notes.txt")).unwrap(), b"abc");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -147,7 +143,6 @@ fn items_go_where_a_copy_would() {
         report.placed
     );
     assert_eq!(report.made, [into]);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -192,7 +187,6 @@ fn extracting_again_lists_only_the_files_already_there() {
     );
     assert_eq!(fs::read(site.join("css").join("a.css")).unwrap(), b"22");
     assert!(report.failed.is_empty(), "{report:?}");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -215,7 +209,6 @@ fn overwrite_sends_the_old_files_to_the_bin() {
         report.placed
     );
     assert_eq!(names(&into), ["a.txt"], "no temporary copy left");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -231,7 +224,6 @@ fn keep_both_numbers_the_new_one() {
     assert!(!report.has_problems(), "{report:?}");
     assert_eq!(fs::read(into.join("a (2).txt")).unwrap(), b"new");
     assert_eq!(fs::read(into.join("a.txt")).unwrap(), b"old");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -255,7 +247,6 @@ fn two_archives_replacing_one_item_both_take_its_place() {
     // A second swap would have sent one archive's folder to the bin with the old file.
     assert_eq!(names(&into.join("D")), ["a.txt", "b.txt"]);
     assert!(went, "the old file went to the bin");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -270,7 +261,6 @@ fn two_archives_of_one_name_go_to_two_folders() {
     assert!(!report.has_problems(), "{report:?}");
     assert_eq!(names(&into.join("photos")), ["a.jpg", "b.jpg"]);
     assert_eq!(names(&into.join("photos (2)")), ["c.jpg", "d.jpg"]);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -290,7 +280,6 @@ fn an_archive_gone_before_the_job_runs_fails_each_source_with_why() {
     );
     assert!(report.finished.is_empty());
     assert!(!dir.join("out").exists());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -329,7 +318,6 @@ fn an_archive_swapped_for_a_smaller_one_fails_the_items_it_lacks() {
         );
         assert_eq!(fs::read(into.join("a").join("a.txt")).unwrap(), b"a");
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -361,7 +349,6 @@ fn hostile_names_write_nothing_outside() {
         assert!(report.finished.is_empty(), "{ext}");
     }
     assert_eq!(names(&dir), ["7z", "tar", "zip"]);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// As `tar -cf x.tar .` writes it.
@@ -375,7 +362,6 @@ fn a_tar_whose_names_start_at_dot_leaves_nothing_out() {
 
     assert!(!report.has_problems(), "{report:?}");
     assert_eq!(fs::read(into.join("a.txt")).unwrap(), b"a");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -396,7 +382,6 @@ fn a_link_that_a_later_entry_writes_through_writes_nothing_outside() {
     let link = into.join("link");
     assert!(link.symlink_metadata().unwrap().is_dir());
     assert!(link.join("x.txt").symlink_metadata().unwrap().is_file());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -431,7 +416,6 @@ fn a_link_inside_is_made_and_one_outside_is_reported() {
             "{ext}"
         );
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -456,7 +440,6 @@ fn a_link_that_leads_out_through_another_link_is_reported() {
         [(archive.join("top").join("l2"), t!("extract-link-outside"))]
     );
     assert_eq!(names(&dir), ["c.tar", "out"]);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -481,7 +464,6 @@ fn replacing_a_link_writes_nothing_where_it_leads() {
     assert!(docs.symlink_metadata().unwrap().is_dir());
     assert_eq!(fs::read(docs.join("a.txt")).unwrap(), b"new");
     assert!(went, "the link went to the bin");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(windows)]
@@ -498,7 +480,6 @@ fn links_are_reported_not_made_on_windows() {
         [(archive.join("in"), t!("extract-link-windows"))]
     );
     assert_eq!(names(&into.join("l")), ["a.txt"]);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -518,7 +499,6 @@ fn a_hard_link_is_made_to_the_file_extracted_with_it() {
         [(archive.join("h"), t!("extract-hard-link-missing"))]
     );
     assert!(!alone.join("h").exists());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -538,7 +518,6 @@ fn modes_are_kept() {
             .mode();
         assert_eq!(mode & 0o777, 0o755, "{ext}");
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -565,7 +544,6 @@ fn stored_modes_follow_the_umask() {
     assert_eq!(mode(&into.join("u")), allowed);
     assert_eq!(mode(&into.join("u").join("run.sh")), allowed);
     assert_eq!(mode(&into.join("u").join("ro.txt")), 0o444 & allowed);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -584,7 +562,6 @@ fn a_read_only_folder_gets_its_mode_after_its_contents() {
     assert!(!report.has_problems(), "{report:?}");
     assert_eq!(mode & 0o777, 0o555);
     assert_eq!(fs::read(ro.join("a.txt")).unwrap(), b"a");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(windows)]
@@ -617,7 +594,6 @@ fn names_windows_cant_hold_fail_alone() {
     );
     assert_eq!(names(&into.join("n")), ["ok.txt"]);
     assert_eq!(fs::read(into.join("n").join("ok.txt")).unwrap(), b"4");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -636,7 +612,6 @@ fn names_differing_only_in_case_clash() {
         matches!(report.conflicts.as_slice(), [c] if c.source == archive.join("readme")),
         "{report:?}"
     );
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -665,7 +640,6 @@ fn names_differing_only_in_case_clash_inside_a_replacement() {
     assert_eq!(names(&docs).len(), 1);
     assert_eq!(fs::read(docs.join("readme")).unwrap(), b"lower");
     assert!(went, "the old file went to the bin");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -705,7 +679,6 @@ fn the_internet_mark_reaches_every_file() {
     assert_eq!(mark_of(&folder.join("docs").join("b.txt")), mark);
     // macOS sets a mark only on a file its owner can write.
     assert_eq!(mark_of(&folder.join("ro.txt")), mark);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -719,7 +692,6 @@ fn a_locked_item_without_its_password_fails_as_needing_one() {
     let why = error_text(&io::Error::other(Problem::NeedsPassword(archive.clone())));
     assert_eq!(report.failed, [(archive.join("s.txt"), why)]);
     assert!(!into.join("s.txt").exists());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -755,7 +727,6 @@ fn cancelling_mid_file_leaves_no_partial_file() {
     assert!(report.cancelled);
     assert!(!file.exists());
     assert!(report.finished.is_empty());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -793,7 +764,6 @@ fn cancelling_a_replacement_keeps_the_old_item() {
     assert!(report.cancelled);
     assert_eq!(fs::read(into.join("docs")).unwrap(), b"old");
     assert_eq!(names(&into), ["docs"], "no temporary copy left");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -821,7 +791,6 @@ fn locked_under_finds_an_encrypted_item_in_a_folder() {
     assert_eq!(locked_under(&docs).unwrap(), Some(zip.clone()));
     assert!(try_password(&zip, "secret").unwrap());
     assert_eq!(locked_under(&docs).unwrap(), None);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -837,5 +806,4 @@ fn locked_under_leaves_a_whole_tar_unread() {
 
     assert_eq!(locked.unwrap(), None);
     assert!(count(&archive).is_err(), "reading it fails");
-    fs::remove_dir_all(&dir).unwrap();
 }

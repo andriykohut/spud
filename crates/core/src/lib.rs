@@ -215,14 +215,8 @@ pub fn format_modified(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use std::fs;
-
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("spud-core-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn names(entries: &[Entry]) -> Vec<&str> {
         entries.iter().map(|e| e.name.as_str()).collect()
@@ -230,7 +224,7 @@ mod tests {
 
     #[test]
     fn lists_folders_first_then_names_ignoring_case() {
-        let dir = scratch_dir("sort");
+        let dir = Scratch::new("core-sort");
         fs::write(dir.join("b.txt"), "x").unwrap();
         fs::write(dir.join("A.txt"), "").unwrap();
         fs::create_dir(dir.join("zeta")).unwrap();
@@ -240,12 +234,11 @@ mod tests {
         assert_eq!(names(&entries), ["zeta", "A.txt", "b.txt"]);
         assert!(entries[0].is_dir);
         assert_eq!(entries[2].size, 1);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn lists_in_the_order_asked_for() {
-        let dir = scratch_dir("sort-by");
+        let dir = Scratch::new("core-sort-by");
         // Sizes out of step with the names, which are written in name order, so
         // largest first is neither name nor creation order, forward or back
         // (Linux's tmpfs lists the newest first).
@@ -256,12 +249,11 @@ mod tests {
         let entries = list_dir(&dir, Sort::by(SortBy::Size), false).unwrap();
 
         assert_eq!(names(&entries), ["b", "d", "a", "e", "c"]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn hidden_items_are_left_out_unless_asked_for() {
-        let dir = scratch_dir("hidden");
+        let dir = Scratch::new("core-hidden");
         fs::write(dir.join(".profile"), "").unwrap();
         fs::write(dir.join("notes.txt"), "").unwrap();
         fs::create_dir(dir.join(".git")).unwrap();
@@ -277,14 +269,13 @@ mod tests {
             all.iter().map(|e| e.hidden).collect::<Vec<_>>(),
             [true, true, false]
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Finder's hidden flag, as `chflags hidden` sets it.
     #[cfg(target_os = "macos")]
     #[test]
     fn an_item_flagged_hidden_on_a_mac_is_hidden() {
-        let dir = scratch_dir("hidden-flag");
+        let dir = Scratch::new("core-hidden-flag");
         fs::write(dir.join("Icon"), "").unwrap();
         fs::write(dir.join("shown"), "").unwrap();
         let flagged = std::process::Command::new("chflags")
@@ -306,14 +297,13 @@ mod tests {
             names(&list_dir(&dir, Sort::default(), false).unwrap()),
             ["shown"]
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The attribute Explorer hides items by, as `attrib +h` sets it.
     #[cfg(windows)]
     #[test]
     fn an_item_with_the_hidden_attribute_on_windows_is_hidden() {
-        let dir = scratch_dir("hidden-attribute");
+        let dir = Scratch::new("core-hidden-attribute");
         fs::write(dir.join("desktop.ini"), "").unwrap();
         fs::write(dir.join("shown"), "").unwrap();
         let set = std::process::Command::new("attrib")
@@ -335,7 +325,6 @@ mod tests {
             names(&list_dir(&dir, Sort::default(), false).unwrap()),
             ["shown"]
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -357,7 +346,7 @@ mod tests {
 
     #[test]
     fn finds_first_name_with_prefix_ignoring_case() {
-        let dir = scratch_dir("find");
+        let dir = Scratch::new("core-find");
         for name in ["Cargo.toml", "cargo.lock", "src"] {
             fs::write(dir.join(name), "").unwrap();
         }
@@ -372,7 +361,6 @@ mod tests {
             Some("src")
         );
         assert_eq!(find_prefix(&entries, "x"), None);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -403,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_listing_knows_when_each_item_was_modified() {
-        let dir = scratch_dir("modified");
+        let dir = Scratch::new("core-modified");
         let then = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         fs::write(dir.join("old.txt"), "").unwrap();
         let file = fs::File::options()
@@ -415,7 +403,6 @@ mod tests {
         let entries = list_dir(&dir, Sort::default(), false).unwrap();
 
         assert_eq!(entries[0].modified, Some(then));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
