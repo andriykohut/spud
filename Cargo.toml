@@ -11,9 +11,9 @@ publish = false
 [workspace.dependencies]
 spud-core = { path = "crates/core" }
 spud-platform = { path = "crates/platform" }
-# Exact pin: GPUI Kit ships breaking minor releases most weeks, so upgrades are deliberate.
-# syntect colors the viewer's text in ~200 languages.
-gpui-kit = { version = "=1.0.0", features = ["syntect"] }
+# Not pinned exactly: gpui-kit takes any 1.x of its component crates, so a pin here would leave it
+# behind them. syntect colors the viewer's text in ~200 languages.
+gpui-kit = { version = "1.1.0", features = ["syntect"] }
 drag = "2.1.1"
 raw-window-handle = "0.6.2"
 trash = "5.4.0"

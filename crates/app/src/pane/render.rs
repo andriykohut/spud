@@ -441,9 +441,10 @@ impl Render for Pane {
                             this.table.focus_handle(cx).focus(window, cx);
                         }
                     }))
-                    // Runs before the folder menu's own Shift+F10, which opens only when this
+                    // Captured, as the table's own Shift+F10 would otherwise come first and open
+                    // the menu away from the row's edge. The folder's menu opens only when this
                     // passes the key on.
-                    .on_action(cx.listener(Self::show_row_menu))
+                    .capture_action(cx.listener(Self::show_row_menu))
                     // Holds the rows still under the Shift+F10 menu, as a right-click menu does.
                     .when(self.table.read(cx).delegate().key_menu.is_some(), |list| {
                         list.child(deferred(
