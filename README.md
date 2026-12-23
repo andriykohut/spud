@@ -27,10 +27,13 @@ It is early. [Download it](#download) for your system, or [build it from source]
 - **Copy and move in the background.** <kbd>Alt+C</kbd> and <kbd>Alt+M</kbd> copy or move the marked items to
   the other pane as jobs you can pause, cancel and follow in the jobs drawer (<kbd>Ctrl+J</kbd>). When names
   clash, a list lets you overwrite, overwrite if newer, keep both or skip, one by one or all at once.
+- **Archives as folders.** <kbd>Enter</kbd> opens a zip, 7z or tar and lets you look around and preview files
+  inside, asking for a password when it needs one. <kbd>Alt+X</kbd> extracts to the other pane, all of it or just
+  what you marked inside, and <kbd>Alt+P</kbd> packs the marked items into a new zip, tar.gz, tar.zst or 7z there.
 - **Delete to the Trash** (the Recycle Bin on Windows), or for good with <kbd>Shift+Del</kbd>. When a drive has
   no Trash, spud asks before deleting anything for good.
-- **Undo** (<kbd>Ctrl+Z</kbd>) the last copy, move, rename, new folder or delete, including taking items back
-  out of the Trash. Anything changed since is left alone.
+- **Undo** (<kbd>Ctrl+Z</kbd>) the last copy, move, extract, pack, rename, new folder or delete, including taking
+  items back out of the Trash. Anything changed since is left alone.
 - **Rename** in place with <kbd>F2</kbd>. With several items marked, <kbd>F2</kbd> opens their names as text,
   a line each, to rename them all in one go.
 - **Quick preview** (<kbd>Space</kbd>): text and code with syntax colours, pictures, and Markdown rendered or as
@@ -65,6 +68,7 @@ The main ones:
 | Mark | <kbd>Insert</kbd>, <kbd>Shift+↑</kbd> / <kbd>Shift+↓</kbd>, <kbd>Ctrl+A</kbd> | <kbd>⇧Space</kbd>, <kbd>⇧↑</kbd> / <kbd>⇧↓</kbd>, <kbd>⌘A</kbd> |
 | Quick preview | <kbd>Space</kbd> | <kbd>Space</kbd> |
 | Copy, move to the other pane | <kbd>Alt+C</kbd>, <kbd>Alt+M</kbd> | <kbd>⌥C</kbd>, <kbd>⌥M</kbd> |
+| Extract, pack to the other pane | <kbd>Alt+X</kbd>, <kbd>Alt+P</kbd> | <kbd>⌥X</kbd>, <kbd>⌥P</kbd> |
 | Rename | <kbd>F2</kbd> | <kbd>F2</kbd> |
 | New folder | <kbd>Ctrl+Shift+N</kbd> | <kbd>⌘⇧N</kbd> |
 | Delete to the Trash, for good | <kbd>Del</kbd>, <kbd>Shift+Del</kbd> | <kbd>⌘⌫</kbd>, <kbd>⌥⌘⌫</kbd> |
