@@ -41,7 +41,7 @@ pub(super) enum Bar {
     },
 }
 
-/// What a text field says next to it about the text typed.
+/// What a text field, or the pane's bottom line for a bar, says about the text typed.
 pub(super) enum Message {
     /// Why Enter won't act on it.
     Problem(String),
@@ -424,6 +424,20 @@ impl Pane {
         }
     }
 
+    /// What the open bar says about the text typed in it.
+    pub(super) fn bar_message(&self, cx: &App) -> Option<Message> {
+        let (bar, input) = self.bar.as_ref()?;
+        match bar {
+            Bar::NewFolder => problem(input, cx, |name| ops::new_folder_problem(&self.dir, name))
+                .map(Message::Problem),
+            Bar::Transfer { sources, whole, .. } => {
+                transfer_message(input, sources, *whole, &self.dir, cx)
+            }
+            Bar::Pack { .. } => pack_message(input, &self.dir, cx),
+            Bar::Password { .. } => None,
+        }
+    }
+
     pub(super) fn cancel_field(
         &mut self,
         _: &CancelField,
@@ -448,25 +462,26 @@ impl Pane {
 /// A text field for a file or folder name, a path or a password, with
 /// `message` next to it.
 pub(super) fn name_field(input: &Entity<InputState>, message: Option<Message>, cx: &App) -> Div {
-    let theme = cx.theme();
     h_flex()
         .key_context(FIELD)
         .flex_1()
         .gap_2()
         .child(div().flex_1().child(ink::field(input, cx)))
-        .children(message.map(|message| {
-            let (id, color, text) = match message {
-                Message::Problem(text) => ("name-problem", theme.danger, text),
-                Message::Note(text) => ("field-note", theme.muted_foreground, text),
-            };
-            div()
-                .id(id)
-                .aria_label(text.clone())
-                .flex_none()
-                .text_color(color)
-                .child(text)
-                .test_support()
-        }))
+        .children(message.map(|message| message_text(message, cx).flex_none().test_support()))
+}
+
+/// `message` in its colour.
+pub(super) fn message_text(message: Message, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let (id, color, text) = match message {
+        Message::Problem(text) => ("name-problem", theme.danger, text),
+        Message::Note(text) => ("field-note", theme.muted_foreground, text),
+    };
+    div()
+        .id(id)
+        .aria_label(text.clone())
+        .text_color(color)
+        .child(text)
 }
 
 /// Scrolls `input` to the end of its text, where a path's name is.
@@ -500,7 +515,7 @@ pub(super) fn clash_name(on_clash: Clash) -> String {
 }
 
 /// What the copy, move or extract bar says about the path typed in `input`.
-pub(super) fn transfer_message(
+fn transfer_message(
     input: &Entity<InputState>,
     sources: &[PathBuf],
     whole: bool,
@@ -518,7 +533,7 @@ pub(super) fn transfer_message(
 }
 
 /// What the pack bar says about the path typed in `input`.
-pub(super) fn pack_message(input: &Entity<InputState>, dir: &Path, cx: &App) -> Option<Message> {
+fn pack_message(input: &Entity<InputState>, dir: &Path, cx: &App) -> Option<Message> {
     let to = input.read(cx).value();
     if to.is_empty() {
         return None;

@@ -67,8 +67,7 @@ pub(crate) mod vim;
 pub(crate) use archives::Then;
 use archives::{Extraction, archive_of, not_an_archive};
 use bars::{
-    Bar, Message, Prompt, clash_name, name_field, pack_message, prompt_text, transfer_label,
-    transfer_message,
+    Bar, Message, Prompt, clash_name, message_text, name_field, prompt_text, transfer_label,
 };
 #[cfg(windows)]
 use drag::start_drag_out;

@@ -503,18 +503,13 @@ impl Render for Pane {
                     Some((bar, input)) => {
                         // The setting after the field: its bar's key context, the id of the text
                         // naming it (also the slot's element id), and its value.
-                        let (label, message, setting) = match bar {
-                            Bar::NewFolder => (
-                                t!("cmd-new-folder").into_any_element(),
-                                problem(input, cx, |name| ops::new_folder_problem(&self.dir, name))
-                                    .map(Message::Problem),
-                                None,
-                            ),
+                        let (label, setting) = match bar {
+                            Bar::NewFolder => (t!("cmd-new-folder").into_any_element(), None),
                             Bar::Transfer {
                                 how,
                                 sources,
                                 on_clash,
-                                whole,
+                                ..
                             } => {
                                 let label = transfer_label(*how, sources);
                                 let label = div()
@@ -524,7 +519,6 @@ impl Render for Pane {
                                     .test_support();
                                 (
                                     label.into_any_element(),
-                                    transfer_message(input, sources, *whole, &self.dir, cx),
                                     Some((TRANSFER_BAR, "pane-on-clash", clash_name(*on_clash))),
                                 )
                             }
@@ -539,7 +533,6 @@ impl Render for Pane {
                                     .map_or("", |ending| &ending[1..]);
                                 (
                                     label.into_any_element(),
-                                    pack_message(input, &self.dir, cx),
                                     Some((PACK_BAR, "pane-format", format.to_string())),
                                 )
                             }
@@ -554,7 +547,7 @@ impl Render for Pane {
                                     .aria_label(question.clone())
                                     .child(question)
                                     .test_support();
-                                (label.into_any_element(), None, None)
+                                (label.into_any_element(), None)
                             }
                         };
                         h_flex()
@@ -566,7 +559,7 @@ impl Render for Pane {
                             .text_size(ink::scaled(12.))
                             .text_color(rgb(tones.file))
                             .child(label)
-                            .child(name_field(input, message, cx))
+                            .child(name_field(input, None, cx))
                             .when_some(setting, |bar, (context, id, value)| {
                                 let name = t!(id);
                                 // An empty value hides the slot, but Tab still steps it.
@@ -676,6 +669,25 @@ impl Render for Pane {
                     }
                 },
             })
+            // The bar leaves the frame's bottom line free, where the status is otherwise.
+            // A question is drawn in place of the bar, so the bar's message waits with it.
+            .children(
+                self.bar_message(cx)
+                    .filter(|_| self.prompt.is_none())
+                    .map(|message| {
+                        ink::on_bottom_line()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(cx.theme().mono_font_size)
+                            .child(
+                                ink::legend(cx).child(
+                                    message_text(message, cx)
+                                        .min_w_0()
+                                        .truncate()
+                                        .test_support(),
+                                ),
+                            )
+                    }),
+            )
             .children(self.suggestion_list(cx))
             .child(drop_catcher(cx.weak_entity()))
             .children(drop_to.filter(|to| to.row.is_none()).map(|_| {

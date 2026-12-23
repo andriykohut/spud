@@ -263,3 +263,25 @@ fn the_bars_show_the_name_at_the_end_of_a_long_path(cx: &mut TestAppContext) {
         ui.press("escape");
     }
 }
+
+#[gpui_kit::test]
+fn a_bars_message_takes_no_room_from_its_field(cx: &mut TestAppContext) {
+    let mut ui = Ui::open(
+        cx,
+        "bar-message-with-a-folder-name-longer-than-half-the-window-is",
+    );
+    ui.press("alt-p");
+    let (_, alone) = ui.bar_name_bounds("dir.zip");
+    ui.press("escape");
+    fs::write(ui.other.join("dir.zip"), "old").unwrap();
+    ui.press("alt-p");
+    let end = ui.left_bounds("pane-bar").unwrap().right();
+    let problem = ui.left_bounds("name-problem").unwrap();
+    assert_eq!(ui.bar_name_bounds("dir.zip").1, alone);
+    assert!(problem.right() <= end, "{problem:?} past {end:?}");
+    // A note with a path too long for the pane.
+    let typed = Path::new("new").join("x").display().to_string();
+    ui.press("escape").press("alt-c").type_text(&typed);
+    let note = ui.left_bounds("field-note").unwrap();
+    assert!(note.right() <= end, "{note:?} past {end:?}");
+}
