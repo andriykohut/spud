@@ -355,6 +355,20 @@ impl Render for Pane {
             })
             .size_full()
             .map(|pane| ink::framed(pane, active, cx))
+            // Before the legends, as the frame is, so that they cover its line too.
+            .children(drop_to.filter(|to| to.row.is_none()).map(|_| {
+                div()
+                    .id("drop-outline")
+                    .test_support()
+                    .absolute()
+                    .top(ink::scaled(ink::LEGEND / 2.))
+                    .bottom(ink::scaled(ink::LEGEND / 2.))
+                    .left_0()
+                    .right_0()
+                    .rounded(ink::scaled(7.))
+                    .border_1()
+                    .border_color(accent)
+            }))
             .children(tab_row)
             .child(
                 // The path is the legend on the frame's top line, and a click anywhere on that
@@ -659,18 +673,5 @@ impl Render for Pane {
             })
             .children(self.suggestion_list(cx))
             .child(drop_catcher(cx.weak_entity()))
-            .children(drop_to.filter(|to| to.row.is_none()).map(|_| {
-                div()
-                    .id("drop-outline")
-                    .test_support()
-                    .absolute()
-                    .top(ink::scaled(ink::LEGEND / 2.))
-                    .bottom(ink::scaled(ink::LEGEND / 2.))
-                    .left_0()
-                    .right_0()
-                    .rounded(ink::scaled(7.))
-                    .border_1()
-                    .border_color(accent)
-            }))
     }
 }
