@@ -7417,7 +7417,7 @@ dependencies = [
 
 [[package]]
 name = "spud-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bzip2",
  "dirs 7.0.0",
@@ -7452,7 +7452,7 @@ dependencies = [
 
 [[package]]
 name = "spud-fm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "embed-resource",
  "futures",
@@ -7473,7 +7473,7 @@ dependencies = [
 
 [[package]]
 name = "spud-platform"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -7492,7 +7492,7 @@ dependencies = [
 
 [[package]]
 name = "spud-syntax-licences"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "two-face",
 ]
