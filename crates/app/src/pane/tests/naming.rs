@@ -24,6 +24,15 @@ fn space_types_a_space_in_the_rename_field(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_line_break_ending_pasted_text_stays_out_of_the_name(cx: &mut TestAppContext) {
+    let mut ui = Ui::open(cx, "ren-paste");
+    ui.cx
+        .write_to_clipboard(ClipboardItem::new_string("x\r\ny\r\n".into()));
+    ui.press("down f2 secondary-v enter");
+    assert!(ui.exists("x y.txt"));
+}
+
+#[gpui_kit::test]
 fn after_a_rename_the_cursor_is_on_the_renamed_file(cx: &mut TestAppContext) {
     let mut ui = Ui::open(cx, "ren-cursor");
     let targets = ui.press("down f2").type_text("z").press("enter").targets();
