@@ -369,16 +369,20 @@ impl TableDelegate for Files {
     }
 
     /// The name a screen reader says for the row, with what its look alone
-    /// tells: a hidden item draws quiet and a cut one dimmed. The size and time
+    /// tells: whether it's a folder, hidden, marked or cut. The size and time
     /// cells label their own text.
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
         let e = self.entries.get(row_ix).filter(|_| col_ix == 0)?;
         let mut name = e.name.clone();
-        if e.hidden {
-            name = t!("pane-hidden", name = name);
-        }
-        if self.cut.contains(&e.path) {
-            name = t!("pane-cut", name = name);
+        for (is_so, saying_so) in [
+            (e.is_dir, "pane-folder"),
+            (e.hidden, "pane-hidden"),
+            (self.marks.is_marked(row_ix), "pane-marked-item"),
+            (self.cut.contains(&e.path), "pane-cut"),
+        ] {
+            if is_so {
+                name = t!(saying_so, name = name);
+            }
         }
         Some(name.into())
     }

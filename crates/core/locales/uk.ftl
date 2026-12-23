@@ -349,7 +349,11 @@ pane-sort-largest-first = спершу більші
 pane-sort-oldest-first = спершу старіші
 pane-sort-newest-first = спершу новіші
 pane-empty-folder = Порожня папка
+# Що екранний диктор каже про елемент. Якщо підходить кілька, він називає всі по черзі, як-от
+# «photos (папка) (позначено)».
+pane-folder = { $name } (папка)
 pane-hidden = { $name } (приховано)
+pane-marked-item = { $name } (позначено)
 pane-cut = { $name } (вирізано)
 # Як повідомлення називають кілька елементів разом (називний і знахідний відмінки).
 pane-items = { $count ->
