@@ -69,6 +69,32 @@ fn files_over_empty_space_outline_the_pane_and_say_where_they_go(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn the_outline_leaves_the_path_and_the_drop_hint_readable(cx: &mut TestAppContext) {
+    let mut ui = Ui::open(cx, "drop-outline-under");
+    let files = ui.files_elsewhere(&["x.txt"]);
+    let at = ui.below_rows();
+    ui.hover_files(&files, at);
+    let outline = ui.left_bounds("drop-outline").unwrap();
+    for id in ["pane-path", "pane-drop"] {
+        let text = ui.left_bounds(id).unwrap().center();
+        let on_top = ui
+            .cx
+            .update_window(ui.window, |_, window, _| {
+                let scale = window.scale_factor();
+                let quads = window.painted_quads().into_iter();
+                quads
+                    .filter(|quad| quad.bounds.contains(&text.scale(scale)))
+                    .max_by_key(|quad| quad.order)
+                    .map(|quad| quad.bounds)
+                    .unwrap()
+                    != outline.scale(scale)
+            })
+            .unwrap();
+        assert!(on_top, "the outline runs through {id}");
+    }
+}
+
+#[gpui_kit::test]
 fn files_over_a_file_row_outline_the_pane(cx: &mut TestAppContext) {
     let mut ui = Ui::open(cx, "drop-hover-file");
     let files = ui.files_elsewhere(&["x.txt"]);
