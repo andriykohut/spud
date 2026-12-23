@@ -165,6 +165,31 @@ fn each_format_round_trips_names_folders_and_dates() {
 
 #[cfg(unix)]
 #[test]
+fn a_folder_keeps_its_mode_and_date() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("pack-folder-mode");
+    let src = src_with_a(&dir);
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+    // An even second, as zip stores dates in two-second steps.
+    let date = dated() + Duration::from_secs(2);
+    fs::File::open(&src).unwrap().set_modified(date).unwrap();
+    for ending in ENDINGS {
+        let archive = dir.join(format!("src{ending}"));
+        let into = dir.join(format!("out{ending}"));
+
+        pack(std::slice::from_ref(&src), &archive);
+        extract(&archive, &into);
+
+        let got = into.join("src");
+        let mode = fs::metadata(&got).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{ending}");
+        assert_eq!(modified(&got), date, "{ending}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn links_are_kept_in_zip_and_tar_and_followed_in_7z() {
     let dir = scratch("pack-links");
     let src = src_with_a(&dir);

@@ -261,7 +261,7 @@ impl<'a> Walk<'a> {
             Err(e) => return self.left_out(path, error_text(&e)),
         };
         self.packed = true;
-        archive.folder(name, meta)?;
+        archive.folder(name, path, meta)?;
         let holds_temp = real == self.temp.1;
         self.above.push(real);
         for entry in entries {
@@ -342,7 +342,7 @@ impl Read for Source<'_> {
 trait Archive<'a> {
     /// Whether links are followed, storing what they lead to, rather than stored as links.
     const FOLLOWS: bool = false;
-    fn folder(&mut self, name: &str, meta: &Metadata) -> io::Result<()>;
+    fn folder(&mut self, name: &str, path: &Path, meta: &Metadata) -> io::Result<()>;
     fn file(
         &mut self,
         name: &str,
@@ -354,7 +354,7 @@ trait Archive<'a> {
 }
 
 impl Archive<'_> for ZipWriter<File> {
-    fn folder(&mut self, name: &str, meta: &Metadata) -> io::Result<()> {
+    fn folder(&mut self, name: &str, _: &Path, meta: &Metadata) -> io::Result<()> {
         Ok(self.add_directory(name, zip_options(meta))?)
     }
 
@@ -404,7 +404,7 @@ fn zip_date(meta: &Metadata) -> zip::DateTime {
 }
 
 impl<W: Write> Archive<'_> for tar::Builder<W> {
-    fn folder(&mut self, name: &str, meta: &Metadata) -> io::Result<()> {
+    fn folder(&mut self, name: &str, _: &Path, meta: &Metadata) -> io::Result<()> {
         self.append_data(&mut header(meta), name, io::empty())
     }
 
@@ -475,8 +475,10 @@ impl SevenZ<'_> {
 impl<'a> Archive<'a> for SevenZ<'a> {
     const FOLLOWS: bool = true;
 
-    fn folder(&mut self, name: &str, _: &Metadata) -> io::Result<()> {
-        let entry = ArchiveEntry::new_directory(name);
+    fn folder(&mut self, name: &str, path: &Path, _: &Metadata) -> io::Result<()> {
+        // With attributes, as every file has: libarchive, which the Mac's Archive Utility and
+        // Windows' Explorer read a 7z with, calls one where only some items have them damaged.
+        let entry = ArchiveEntry::from_path(path, name.to_owned());
         (self.writer.push_archive_entry::<Source>(entry, None)).map_err(io_error)?;
         Ok(())
     }
