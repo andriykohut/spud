@@ -631,3 +631,76 @@ fn a_tab_closed_twice_before_the_row_is_drawn_again_closes_once(cx: &mut TestApp
     ui.cx.run_until_parked();
     assert_eq!(ui.tabs(), [name.clone(), format!("{name} (shown)")]);
 }
+
+/// The numbers of the tabs [`open_long_tabs`] made, in the order drawn.
+fn tab_numbers(ui: &mut Ui) -> Vec<String> {
+    ui.tabs().iter().map(|name| name[..2].to_string()).collect()
+}
+
+#[gpui_kit::test]
+fn a_dragged_tab_goes_where_the_line_shows(cx: &mut TestAppContext) {
+    let mut ui = open_long_tabs(cx, "tabs-drag", 3);
+    let tab = |ui: &mut Ui, ix: usize| ui.left_bounds(("tab", ix)).unwrap();
+    let (first, second, third) = (tab(&mut ui, 0), tab(&mut ui, 1), tab(&mut ui, 2));
+    let to = point(second.right() - px(4.), second.center().y);
+    ui.drag_mouse(first.center(), to);
+    let line = ui.left_bounds("tab-drop").expect("a line while dragging");
+    assert!(line.left() >= second.right() && line.right() <= third.left());
+    ui.release_mouse(to);
+    assert_eq!(tab_numbers(&mut ui), ["01", "00", "02"]);
+    assert_eq!(ui.shown_tab(), 1, "the shown tab stays shown");
+    assert!(ui.left_bounds("tab-drop").is_none());
+
+    let to = point(first.left() + px(4.), first.center().y);
+    ui.drag_mouse(third.center(), to).release_mouse(to);
+    assert_eq!(tab_numbers(&mut ui), ["02", "01", "00"]);
+    assert_eq!(ui.shown_tab(), 2);
+}
+
+#[gpui_kit::test]
+fn a_tab_dropped_past_the_last_one_goes_to_the_end(cx: &mut TestAppContext) {
+    let mut ui = Ui::open(cx, "tabs-drag-end");
+    let name = ui.name();
+    ui.press("secondary-t home enter");
+    let first = ui.left_bounds(("tab", 0usize)).unwrap();
+    let last = ui.left_bounds(("tab", 1usize)).unwrap();
+    let to = point(last.right() + px(60.), last.center().y);
+    ui.drag_mouse(first.center(), to);
+    let line = ui.left_bounds("tab-drop").expect("a line while dragging");
+    assert!(line.left() >= last.right());
+    ui.release_mouse(to);
+    assert_eq!(ui.tabs(), ["dir (shown)".to_string(), name]);
+}
+
+#[gpui_kit::test]
+fn a_tab_dropped_off_its_own_row_stays_where_it_was(cx: &mut TestAppContext) {
+    let mut ui = open_long_tabs(cx, "tabs-drag-off", 3);
+    ui.press("tab secondary-t secondary-t");
+    let others = ui.other_tabs();
+    let first = ui.left_bounds(("tab", 0usize)).unwrap().center();
+    let list = ui.below_rows();
+    let other = ui.other_pane.entity_id();
+    let other_tab = ui.bounds_in(other, ("tab", 2usize)).unwrap();
+    let on_other = point(other_tab.right() - px(4.), other_tab.center().y);
+    for to in [list, on_other] {
+        ui.drag_mouse(first, to);
+        assert!(ui.left_bounds("tab-drop").is_none());
+        assert!(ui.bounds_in(other, "tab-drop").is_none());
+        ui.release_mouse(to);
+        assert_eq!(tab_numbers(&mut ui), ["00", "01", "02"]);
+        assert_eq!(ui.other_tabs(), others);
+    }
+}
+
+#[gpui_kit::test]
+fn ctrl_shift_page_keys_move_the_shown_tab_as_far_as_the_ends(cx: &mut TestAppContext) {
+    let mut ui = open_long_tabs(cx, "tabs-move-keys", 3);
+    ui.press("ctrl-shift-pagedown");
+    assert_eq!(tab_numbers(&mut ui), ["01", "00", "02"]);
+    assert_eq!(ui.shown_tab(), 1);
+    ui.press("ctrl-shift-pagedown ctrl-shift-pagedown");
+    assert_eq!(tab_numbers(&mut ui), ["01", "02", "00"]);
+    ui.press("ctrl-shift-pageup ctrl-shift-pageup ctrl-shift-pageup");
+    assert_eq!(tab_numbers(&mut ui), ["00", "01", "02"]);
+    assert_eq!(ui.shown_tab(), 0);
+}

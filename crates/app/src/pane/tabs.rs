@@ -16,6 +16,12 @@ pub(super) struct Tab {
     pub(super) history: History,
 }
 
+/// A tab being dragged along its pane's tab row.
+struct DraggedTab {
+    pane: EntityId,
+    id: u64,
+}
+
 impl Pane {
     /// The shown tab, by the id that tells it apart for the session.
     pub fn shown_tab(&self) -> u64 {
@@ -152,6 +158,43 @@ impl Pane {
         self.show_tab((self.shown + step) % count, cx);
     }
 
+    /// Moves tab `from` to place `to`; the shown tab stays shown.
+    pub(super) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let shown = self.shown_tab();
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.shown = self.tabs.iter().position(|t| t.id == shown).unwrap_or(to);
+        cx.notify();
+    }
+
+    /// Notes where the tab being dragged would go: the gap between tabs nearest
+    /// the pointer, while that's on the row the tab came from.
+    fn drag_tab(&mut self, ev: &DragMoveEvent<DraggedTab>, _: &mut Window, cx: &mut Context<Self>) {
+        let (dragged, at) = (ev.drag(cx), ev.event.position);
+        let here = dragged.pane == cx.entity_id() && ev.bounds.contains(&at);
+        let from = self.tabs.iter().position(|t| t.id == dragged.id);
+        let gap = from.filter(|_| here).and_then(|from| {
+            let x = at.x - self.tab_scroll.offset().x;
+            let gap = (0..self.tabs.len())
+                .filter_map(|ix| self.tab_scroll.bounds_for_item(ix))
+                .filter(|tab| tab.center().x < x)
+                .count();
+            (gap != from && gap != from + 1).then_some(gap)
+        });
+        if self.tab_gap != gap {
+            self.tab_gap = gap;
+            cx.notify();
+        }
+    }
+
+    /// Moves the tab let go of on the row to where the line showed it would go.
+    fn drop_tab(&mut self, dragged: &DraggedTab, cx: &mut Context<Self>) {
+        let from = self.tabs.iter().position(|t| t.id == dragged.id);
+        if let Some((from, gap)) = from.zip(self.tab_gap.take()) {
+            self.move_tab(from, if gap > from { gap - 1 } else { gap }, cx);
+        }
+    }
+
     /// The row of the pane's tabs in a pane `width` wide, each named after its
     /// folder, the shown one lit with a line under it. Names too long for the
     /// row are cut down to a shared width, but not below their first few
@@ -239,6 +282,27 @@ impl Pane {
                 rgb(tones.tick_inactive).into(),
             )
         };
+        // A tab let go of right after a key press isn't dropped on the row (see [`drop_catcher`]).
+        if !cx.has_active_drag() {
+            self.tab_gap = None;
+        }
+        let drop_line = self.tab_gap.map(|ix| {
+            let middle = match starts.get(ix) {
+                Some(&start) => start - gap / 2.,
+                None => content + gap / 2.,
+            };
+            let thick = scaled(2.);
+            let x = (pad + middle + offset - thick / 2.).clamp(px(0.), width - thick);
+            div()
+                .id("tab-drop")
+                .test_support()
+                .absolute()
+                .left(x)
+                .top_0()
+                .bottom_0()
+                .w(thick)
+                .bg(cx.theme().blue)
+        });
         let surface = cx.theme().background;
         let faint = rgb(tones.faint);
         let closable = self.tabs.len() > 1;
@@ -268,6 +332,11 @@ impl Pane {
                     name.clone()
                 };
                 let group = SharedString::from(format!("tab-{ix}"));
+                let dragged = DraggedTab {
+                    pane: cx.entity_id(),
+                    id: self.tabs[ix].id,
+                };
+                let drag_label = SharedString::from(name.clone());
                 div()
                     .id(("tab", ix))
                     .aria_label(label)
@@ -300,6 +369,10 @@ impl Pane {
                         MouseButton::Middle,
                         cx.listener(move |this, _, _, cx| this.close_tab(ix, cx)),
                     )
+                    .on_drag(dragged, move |_, offset, _, cx| {
+                        let label = drag_label.clone();
+                        cx.new(|_| DragLabel { label, offset })
+                    })
                     .child(div().w(width).truncate().child(name))
                     // The close mark keeps its room while hidden, so names don't move under the pointer.
                     .when(closable, |tab| {
@@ -325,6 +398,8 @@ impl Pane {
             .flex_none()
             .h(ink::scaled(24.))
             .px(pad)
+            .on_drag_move(cx.listener(Self::drag_tab))
+            .on_drop(cx.listener(|this, tab: &DraggedTab, _, cx| this.drop_tab(tab, cx)))
             .child(
                 h_flex()
                     .id("tabs")
@@ -343,6 +418,7 @@ impl Pane {
             .when(more_right, |row| {
                 row.child(more("tabs-more-right", "\u{203a}").right_0())
             })
+            .children(drop_line)
     }
 }
 

@@ -165,7 +165,12 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
         go.extend([item(&workspace::LeftPane), item(&workspace::RightPane)]);
     }
     if shown.tabs {
-        go.extend([item(&pane::NextTab), item(&pane::PreviousTab)]);
+        go.extend([
+            item(&pane::NextTab),
+            item(&pane::PreviousTab),
+            item(&pane::MoveTabLeft),
+            item(&pane::MoveTabRight),
+        ]);
     }
     if shown.vim {
         go.extend([

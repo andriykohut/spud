@@ -293,6 +293,20 @@ impl Render for Pane {
                     None => this.step_tab(this.tabs.len() - 1, cx),
                 })
             }))
+            .on_action(cx.listener(|this, _: &MoveTabLeft, _, cx| {
+                this.with_tabs(cx, |this, cx| {
+                    if this.shown > 0 {
+                        this.move_tab(this.shown, this.shown - 1, cx);
+                    }
+                })
+            }))
+            .on_action(cx.listener(|this, _: &MoveTabRight, _, cx| {
+                this.with_tabs(cx, |this, cx| {
+                    if this.shown + 1 < this.tabs.len() {
+                        this.move_tab(this.shown, this.shown + 1, cx);
+                    }
+                })
+            }))
             .on_action(cx.listener(|this, _: &GoToTab1, _, cx| {
                 this.with_tabs(cx, |this, cx| this.go_to_tab(0, cx))
             }))

@@ -113,6 +113,8 @@ actions!(
         CloseTab,
         NextTab,
         PreviousTab,
+        MoveTabLeft,
+        MoveTabRight,
         GoToTab1,
         GoToTab2,
         GoToTab3,
@@ -270,6 +272,8 @@ pub fn bind_keys(cx: &mut App) {
     bind_tab_key(secondary!("w"), CloseTab, cx);
     bind_tab_key("ctrl-tab", NextTab, cx);
     bind_tab_key("ctrl-shift-tab", PreviousTab, cx);
+    bind_tab_key("ctrl-shift-pageup", MoveTabLeft, cx);
+    bind_tab_key("ctrl-shift-pagedown", MoveTabRight, cx);
     bind_tab_key(secondary!("1"), GoToTab1, cx);
     bind_tab_key(secondary!("2"), GoToTab2, cx);
     bind_tab_key(secondary!("3"), GoToTab3, cx);
@@ -399,6 +403,9 @@ pub struct Pane {
     /// width of all the tabs that the row last brought the shown tab into
     /// view for.
     tab_fit: (usize, usize, Pixels, Pixels, Pixels),
+    /// How many tabs are left of where the one being dragged would go; `None`
+    /// while letting go of it would move nothing.
+    tab_gap: Option<usize>,
     table: Entity<TableState<Files>>,
     /// Why the folder couldn't be listed.
     error: Option<SharedString>,
@@ -606,6 +613,7 @@ impl Pane {
             tab_row: false,
             tab_scroll: ScrollHandle::new(),
             tab_fit: Default::default(),
+            tab_gap: None,
             table,
             error: None,
             op_error: None,

@@ -79,6 +79,8 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("close_tab", &pane::CloseTab),
     ("next_tab", &pane::NextTab),
     ("previous_tab", &pane::PreviousTab),
+    ("move_tab_left", &pane::MoveTabLeft),
+    ("move_tab_right", &pane::MoveTabRight),
     ("go_to_tab_1", &pane::GoToTab1),
     ("go_to_tab_2", &pane::GoToTab2),
     ("go_to_tab_3", &pane::GoToTab3),
