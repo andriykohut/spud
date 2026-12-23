@@ -340,7 +340,11 @@ pane-sort-largest-first = largest first
 pane-sort-oldest-first = oldest first
 pane-sort-newest-first = newest first
 pane-empty-folder = Empty folder
+# What a screen reader says for an item. One that is several of these says each in turn, such as
+# "photos (folder) (marked)".
+pane-folder = { $name } (folder)
 pane-hidden = { $name } (hidden)
+pane-marked-item = { $name } (marked)
 pane-cut = { $name } (cut)
 # How messages name several items at once.
 pane-items = { $count ->

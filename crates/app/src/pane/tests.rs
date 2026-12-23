@@ -572,18 +572,30 @@ impl<'a> Ui<'a> {
             .unwrap()
     }
 
-    /// The names of the rows shown dimmed as cut, in either pane.
-    fn cut_rows(&mut self) -> Vec<String> {
+    /// The names of the rows, in either pane, that say they are `state`.
+    fn rows_saying(&mut self, state: &str) -> Vec<String> {
         self.cx
             .update_window(self.window, |_, window, cx| {
                 window.render_frame(cx);
                 window
                     .find_all_by_role(Role::Row)
                     .iter()
-                    .filter_map(|row| Some(row.label()?.strip_suffix(" (cut)")?.to_owned()))
+                    .filter_map(|row| {
+                        let (name, states) = row.label()?.split_once(" (")?;
+                        let said = states
+                            .trim_end_matches(')')
+                            .split(") (")
+                            .any(|s| s == state);
+                        said.then(|| name.to_owned())
+                    })
                     .collect()
             })
             .unwrap()
+    }
+
+    /// The names of the rows shown dimmed as cut, in either pane.
+    fn cut_rows(&mut self) -> Vec<String> {
+        self.rows_saying("cut")
     }
 
     /// Where the element with `id` is drawn, in whichever view drew it first.
@@ -1406,16 +1418,7 @@ impl<'a> Ui<'a> {
 
     /// The names of the rows shown as hidden items, in either pane.
     fn hidden_rows(&mut self) -> Vec<String> {
-        self.cx
-            .update_window(self.window, |_, window, cx| {
-                window.render_frame(cx);
-                window
-                    .find_all_by_role(Role::Row)
-                    .iter()
-                    .filter_map(|row| Some(row.label()?.strip_suffix(" (hidden)")?.to_owned()))
-                    .collect()
-            })
-            .unwrap()
+        self.rows_saying("hidden")
     }
 
     /// File names an operation would act on right now.
