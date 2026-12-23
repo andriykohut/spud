@@ -550,9 +550,26 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    /// A folder for one test, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A scratch folder holding `paths`, each made empty: a folder when it
     /// ends in `/`, else a file.
-    fn tree(name: &str, paths: &[&str]) -> PathBuf {
+    fn tree(name: &str, paths: &[&str]) -> Scratch {
         let root = std::env::temp_dir().join(format!("spud-find-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -565,7 +582,7 @@ mod tests {
                 fs::write(&at, "").unwrap();
             }
         }
-        root
+        Scratch(root)
     }
 
     fn put(root: &Path, path: &str, text: &str) {

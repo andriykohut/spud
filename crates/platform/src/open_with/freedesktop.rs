@@ -471,11 +471,17 @@ mod tests {
         );
     }
 
-    /// A fresh folder of records for `name`'s test: `lists` are
+    /// The apps listed for a Markdown file, as (name, whether it's the
+    /// default), from a folder of records made for `name`'s test: `lists` are
     /// `mimeapps.list` files, highest priority first, and `entries` desktop
     /// entries as (id, name), all in one `applications` folder with a
     /// `mimeinfo.cache` of `cache`.
-    fn dirs(name: &str, lists: &[&str], entries: &[(&str, &str)], cache: &str) -> Dirs {
+    fn listed(
+        name: &str,
+        lists: &[&str],
+        entries: &[(&str, &str)],
+        cache: &str,
+    ) -> Vec<(String, bool)> {
         let root =
             std::env::temp_dir().join(format!("spud-open-with-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -499,21 +505,20 @@ mod tests {
                 list
             })
             .collect();
-        Dirs {
+        let dirs = Dirs {
             lists,
             applications: vec![applications],
-        }
-    }
-
-    fn listed(dirs: &Dirs) -> Vec<(String, bool)> {
-        (apps_in(dirs, "text/markdown").into_iter())
+        };
+        let apps = apps_in(&dirs, "text/markdown");
+        fs::remove_dir_all(&root).unwrap();
+        apps.into_iter()
             .map(|app| (app.name, app.default))
             .collect()
     }
 
     #[test]
     fn the_users_default_wins_over_the_systems() {
-        let dirs = dirs(
+        let listed = listed(
             "default",
             &[
                 "[Default Applications]\ntext/markdown=zed.desktop;\n",
@@ -523,25 +528,25 @@ mod tests {
             "text/markdown=gedit.desktop;zed.desktop;",
         );
         assert_eq!(
-            listed(&dirs),
+            listed,
             [("Zed".into(), true), ("Text Editor".into(), false)]
         );
     }
 
     #[test]
     fn a_default_thats_not_installed_gives_way_to_the_next_one_named() {
-        let dirs = dirs(
+        let listed = listed(
             "default-gone",
             &["[Default Applications]\ntext/markdown=gone.desktop;zed.desktop;\n"],
             &[("zed.desktop", "Zed")],
             "",
         );
-        assert_eq!(listed(&dirs), [("Zed".into(), true)]);
+        assert_eq!(listed, [("Zed".into(), true)]);
     }
 
     #[test]
     fn added_apps_join_the_cached_ones_and_removed_ones_leave() {
-        let dirs = dirs(
+        let listed = listed(
             "added-removed",
             &["[Added Associations]\ntext/markdown=zed.desktop;\n\
                [Removed Associations]\ntext/markdown=gedit.desktop;\n"],
@@ -552,10 +557,7 @@ mod tests {
             ],
             "text/markdown=gedit.desktop;kate.desktop;",
         );
-        assert_eq!(
-            listed(&dirs),
-            [("Zed".into(), false), ("Kate".into(), false)]
-        );
+        assert_eq!(listed, [("Zed".into(), false), ("Kate".into(), false)]);
     }
 
     #[test]
