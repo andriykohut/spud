@@ -275,13 +275,33 @@ fn a_bars_message_takes_no_room_from_its_field(cx: &mut TestAppContext) {
     ui.press("escape");
     fs::write(ui.other.join("dir.zip"), "old").unwrap();
     ui.press("alt-p");
-    let end = ui.left_bounds("pane-bar").unwrap().right();
     let problem = ui.left_bounds("name-problem").unwrap();
+    let setting = ui.left_bounds("pane-format").unwrap();
     assert_eq!(ui.bar_name_bounds("dir.zip").1, alone);
-    assert!(problem.right() <= end, "{problem:?} past {end:?}");
-    // A note with a path too long for the pane.
-    let typed = Path::new("new").join("x").display().to_string();
+    assert!(
+        problem.right() <= setting.left(),
+        "{problem:?} over {setting:?}"
+    );
+    // A note too long for the pane.
+    let typed = Path::new(&"new".repeat(40)).join("x").display().to_string();
     ui.press("escape").press("alt-c").type_text(&typed);
     let note = ui.left_bounds("field-note").unwrap();
-    assert!(note.right() <= end, "{note:?} past {end:?}");
+    let setting = ui.left_bounds("pane-on-clash").unwrap();
+    assert!(note.right() <= setting.left(), "{note:?} over {setting:?}");
+}
+
+#[gpui_kit::test]
+fn a_bars_path_keeps_its_room_beside_a_long_name(cx: &mut TestAppContext) {
+    let name = "Minutes of the general meeting of the house owners";
+    let dir = sample_dir("bar-long-name");
+    fs::create_dir(dir.join(name)).unwrap();
+    let mut ui = Ui::open_in(cx, dir);
+    ui.resize(860.).press("down alt-c");
+    assert_eq!(ui.label_of("pane-transfer"), format!("Copy {name} to"));
+    for _ in 0..5 {
+        let setting = ui.label_of("pane-on-clash");
+        let (_, field) = ui.bar_name_bounds(name);
+        assert!(field.size.width > px(100.), "{setting}: {field:?}");
+        ui.press("tab");
+    }
 }

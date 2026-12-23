@@ -501,40 +501,25 @@ impl Render for Pane {
                 }
                 None => match &self.bar {
                     Some((bar, input)) => {
-                        // The setting after the field: its bar's key context, the id of the text
-                        // naming it (also the slot's element id), and its value.
-                        let (label, setting) = match bar {
+                        // Beside the label, the key context that Tab steps the bar's setting in.
+                        let (label, context) = match bar {
                             Bar::NewFolder => (t!("cmd-new-folder").into_any_element(), None),
-                            Bar::Transfer {
-                                how,
-                                sources,
-                                on_clash,
-                                ..
-                            } => {
-                                let label = transfer_label(*how, sources);
+                            Bar::Transfer { how, sources, .. } => {
                                 let label = div()
                                     .id("pane-transfer")
-                                    .aria_label(label.clone())
-                                    .child(label)
+                                    .aria_label(transfer_label(*how, sources, usize::MAX))
+                                    .child(transfer_label(*how, sources, LABEL_NAME))
                                     .test_support();
-                                (
-                                    label.into_any_element(),
-                                    Some((TRANSFER_BAR, "pane-on-clash", clash_name(*on_clash))),
-                                )
+                                (label.into_any_element(), Some(TRANSFER_BAR))
                             }
                             Bar::Pack { sources } => {
-                                let label = transfer_label(Transfer::Pack, sources);
+                                let how = Transfer::Pack;
                                 let label = div()
                                     .id("pane-pack")
-                                    .aria_label(label.clone())
-                                    .child(label)
+                                    .aria_label(transfer_label(how, sources, usize::MAX))
+                                    .child(transfer_label(how, sources, LABEL_NAME))
                                     .test_support();
-                                let format = archive::pack_ending(&input.read(cx).value())
-                                    .map_or("", |ending| &ending[1..]);
-                                (
-                                    label.into_any_element(),
-                                    Some((PACK_BAR, "pane-format", format.to_string())),
-                                )
+                                (label.into_any_element(), Some(PACK_BAR))
                             }
                             Bar::Password { archive, wrong, .. } => {
                                 let question = if *wrong {
@@ -560,24 +545,7 @@ impl Render for Pane {
                             .text_color(rgb(tones.file))
                             .child(label)
                             .child(name_field(input, None, cx))
-                            .when_some(setting, |bar, (context, id, value)| {
-                                let name = t!(id);
-                                // An empty value hides the slot, but Tab still steps it.
-                                bar.key_context(context).when(!value.is_empty(), |bar| {
-                                    bar.child(
-                                        h_flex()
-                                            .id(id)
-                                            .aria_label(format!("{name} {value}"))
-                                            .test_support()
-                                            .flex_none()
-                                            .gap_1()
-                                            .text_color(theme.muted_foreground)
-                                            .child(name)
-                                            .child(div().text_color(theme.foreground).child(value))
-                                            .child(ink::key_hint("Tab", cx).ml_2()),
-                                    )
-                                })
-                            })
+                            .when_some(context, |bar, context| bar.key_context(context))
                             .into_any_element()
                     }
                     None => {
@@ -670,24 +638,10 @@ impl Render for Pane {
                 },
             })
             // The bar leaves the frame's bottom line free, where the status is otherwise.
-            // A question is drawn in place of the bar, so the bar's message waits with it.
-            .children(
-                self.bar_message(cx)
-                    .filter(|_| self.prompt.is_none())
-                    .map(|message| {
-                        ink::on_bottom_line()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(cx.theme().mono_font_size)
-                            .child(
-                                ink::legend(cx).child(
-                                    message_text(message, cx)
-                                        .min_w_0()
-                                        .truncate()
-                                        .test_support(),
-                                ),
-                            )
-                    }),
-            )
+            // A question is drawn in place of the bar, so the bar's line waits with it.
+            .when(self.bar.is_some() && self.prompt.is_none(), |pane| {
+                pane.child(self.bar_line(cx))
+            })
             .children(self.suggestion_list(cx))
             .child(drop_catcher(cx.weak_entity()))
             .children(drop_to.filter(|to| to.row.is_none()).map(|_| {

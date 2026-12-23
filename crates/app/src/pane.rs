@@ -66,9 +66,7 @@ pub(crate) mod vim;
 
 pub(crate) use archives::Then;
 use archives::{Extraction, archive_of, not_an_archive};
-use bars::{
-    Bar, Message, Prompt, clash_name, message_text, name_field, prompt_text, transfer_label,
-};
+use bars::{Bar, Message, Prompt, name_field, prompt_text, transfer_label};
 #[cfg(windows)]
 use drag::start_drag_out;
 use drag::{DragLabel, DraggedRows, Dropping, claim_drop, drop_catcher};
@@ -180,6 +178,9 @@ pub(crate) const PATH_BAR: &str = "PathBar";
 const SUGGESTIONS: usize = 8;
 /// The size of the path bar's text, at the default text size.
 const PATH_TEXT: f32 = 12.;
+/// The most letters of a file's name that a bar's label shows, so the path
+/// typed after it keeps some room.
+const LABEL_NAME: usize = 24;
 /// How tall the field a path is typed into is on the frame's top line, at the default text
 /// size.
 const GO_TO_FIELD: f32 = 22.;

@@ -334,9 +334,8 @@ pub fn check(sources: &[PathBuf], dests: &[PathBuf]) -> Result<Option<String>, S
             return Err(t!("transfer-into-itself"));
         }
     }
-    if folder.symlink_metadata().is_err() {
-        let folder = folder.display().to_string();
-        return Ok(Some(t!("transfer-will-create", folder = folder)));
+    if let Some(note) = will_create(folder) {
+        return Ok(Some(note));
     }
     if let ([src], [dst]) = (sources, dests)
         && dst.symlink_metadata().is_ok()
@@ -360,12 +359,23 @@ pub fn check_into(folder: &Path) -> Result<Option<String>, String> {
     {
         return Err(problem);
     }
-    Ok(folder.symlink_metadata().is_err().then(|| {
-        t!(
-            "transfer-will-create",
-            folder = folder.display().to_string()
-        )
-    }))
+    Ok(will_create(folder))
+}
+
+/// The note that `folder` will be created, naming it from the first folder
+/// missing on down; `None` when it exists.
+fn will_create(folder: &Path) -> Option<String> {
+    let there = folder.ancestors().find(|a| a.symlink_metadata().is_ok());
+    if there == Some(folder) {
+        return None;
+    }
+    let new = there
+        .and_then(|there| folder.strip_prefix(there).ok())
+        .unwrap_or(folder);
+    Some(t!(
+        "transfer-will-create",
+        folder = new.display().to_string()
+    ))
 }
 
 /// Checks packing into the new archive file `dest`: `Err` with why it can't
@@ -1462,14 +1472,16 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_folder_will_be_created() {
+    fn a_note_names_the_folders_that_will_be_created() {
         let (from, _) = scratch("will-create");
-        let new = from.join("new");
-        let folder = new.display().to_string();
-        assert_eq!(
-            check_into(&new),
-            Ok(Some(t!("transfer-will-create", folder = folder)))
-        );
+        let new = Path::new("new").join("deep");
+        let note = Ok(Some(t!(
+            "transfer-will-create",
+            folder = new.display().to_string()
+        )));
+        assert_eq!(check_into(&from.join(&new)), note);
+        let dest = from.join(&new).join("a.txt");
+        assert_eq!(check(&[from.join("a.txt")], &[dest]), note);
         assert_eq!(check_into(&from), Ok(None));
         fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }

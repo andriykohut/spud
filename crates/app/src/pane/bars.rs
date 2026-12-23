@@ -424,8 +424,51 @@ impl Pane {
         }
     }
 
+    /// What the open bar puts on the frame's bottom line: what it says about
+    /// the text typed on the left, its setting that Tab steps on the right.
+    pub(super) fn bar_line(&self, cx: &App) -> Div {
+        let theme = cx.theme();
+        ink::on_bottom_line()
+            .font_family(theme.mono_font_family.clone())
+            .text_size(theme.mono_font_size)
+            .children(self.bar_message(cx).map(|message| {
+                let text = message_text(message, cx).min_w_0().truncate();
+                ink::legend(cx).child(text.test_support())
+            }))
+            .child(div().flex_1())
+            .children(self.bar_setting(cx).map(|(id, value)| {
+                let name = t!(id);
+                ink::legend(cx).flex_none().child(
+                    h_flex()
+                        .id(id)
+                        .aria_label(format!("{name} {value}"))
+                        .test_support()
+                        .gap_1()
+                        .text_color(theme.muted_foreground)
+                        .child(name)
+                        .child(div().text_color(theme.foreground).child(value))
+                        .child(ink::key_hint("Tab", cx).ml_2()),
+                )
+            }))
+    }
+
+    /// The open bar's setting: the id of the text naming it, also its
+    /// element's, and its value. `None` for a bar without one, and for a pack
+    /// bar whose archive's name ends in no format spud packs.
+    fn bar_setting(&self, cx: &App) -> Option<(&'static str, String)> {
+        let (bar, input) = self.bar.as_ref()?;
+        match bar {
+            Bar::Transfer { on_clash, .. } => Some(("pane-on-clash", clash_name(*on_clash))),
+            Bar::Pack { .. } => {
+                let ending = archive::pack_ending(&input.read(cx).value())?;
+                Some(("pane-format", ending[1..].to_string()))
+            }
+            Bar::NewFolder | Bar::Password { .. } => None,
+        }
+    }
+
     /// What the open bar says about the text typed in it.
-    pub(super) fn bar_message(&self, cx: &App) -> Option<Message> {
+    fn bar_message(&self, cx: &App) -> Option<Message> {
         let (bar, input) = self.bar.as_ref()?;
         match bar {
             Bar::NewFolder => problem(input, cx, |name| ops::new_folder_problem(&self.dir, name))
@@ -471,7 +514,7 @@ pub(super) fn name_field(input: &Entity<InputState>, message: Option<Message>, c
 }
 
 /// `message` in its colour.
-pub(super) fn message_text(message: Message, cx: &App) -> Stateful<Div> {
+fn message_text(message: Message, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
     let (id, color, text) = match message {
         Message::Problem(text) => ("name-problem", theme.danger, text),
@@ -490,10 +533,18 @@ fn show_end(input: &mut InputState, cx: &mut Context<InputState>) {
     input.set_scroll_offset(point(px(-1e6), px(0.)), cx);
 }
 
-/// The label in front of the copy, move, extract or pack bar, such as "Copy 3 items to".
-pub(super) fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
+/// The label in front of the copy, move, extract or pack bar, such as "Copy 3 items to",
+/// with a name longer than `most` letters cut to that many, "…" included.
+pub(super) fn transfer_label(how: Transfer, sources: &[PathBuf], most: usize) -> String {
     let what = match sources {
-        [one] => file_name(one),
+        [one] => {
+            let name = file_name(one);
+            if name.chars().count() > most {
+                name.chars().take(most - 1).chain(['…']).collect()
+            } else {
+                name
+            }
+        }
         many => t!("pane-items", count = many.len()),
     };
     match how {
@@ -504,7 +555,7 @@ pub(super) fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
     }
 }
 
-pub(super) fn clash_name(on_clash: Clash) -> String {
+fn clash_name(on_clash: Clash) -> String {
     t!(match on_clash {
         Clash::Ask => "pane-clash-ask",
         Clash::Skip => "pane-clash-skip",
