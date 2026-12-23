@@ -92,6 +92,8 @@ pub const TABS: &[Entry] = &[
     ("cmd-close-tab", &pane::CloseTab),
     ("cmd-next-tab", &pane::NextTab),
     ("cmd-previous-tab", &pane::PreviousTab),
+    ("cmd-move-tab-left", &pane::MoveTabLeft),
+    ("cmd-move-tab-right", &pane::MoveTabRight),
 ];
 
 /// What the palette also offers from a file list while the vim keys are on.

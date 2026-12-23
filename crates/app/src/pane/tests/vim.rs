@@ -69,7 +69,7 @@ impl Ui<'_> {
     }
 
     /// Which of the left pane's tabs is shown, counted from 0.
-    fn shown_tab(&mut self) -> usize {
+    pub(super) fn shown_tab(&mut self) -> usize {
         self.cx.update(|cx| self.pane.read(cx).shown)
     }
 
@@ -467,6 +467,16 @@ fn the_leader_reaches_tabs_and_a_count_picks_one(cx: &mut TestAppContext) {
     assert_eq!(ui.shown_tab(), 2);
     ui.press("space tab d");
     assert_eq!(ui.tabs().len(), 2);
+}
+
+#[gpui_kit::test]
+fn the_leader_moves_the_shown_tab(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-move-tab");
+    let name = ui.name();
+    ui.press("t space tab <");
+    assert_eq!(ui.tabs(), ["dir (shown)".to_string(), name.clone()]);
+    ui.press("space tab >");
+    assert_eq!(ui.tabs(), [name, "dir (shown)".to_string()]);
 }
 
 #[gpui_kit::test]

@@ -88,6 +88,8 @@ fn file_list() -> Vec<(&'static str, Box<dyn Action>)> {
         ("g t", Box::new(pane::NextTab)),
         ("space tab [", Box::new(pane::PreviousTab)),
         ("g shift-t", Box::new(pane::PreviousTab)),
+        ("space tab <", Box::new(pane::MoveTabLeft)),
+        ("space tab >", Box::new(pane::MoveTabRight)),
         ("space tab tab", Box::new(pane::NewTab)),
         ("space tab d", Box::new(pane::CloseTab)),
         ("space tab f", Box::new(pane::GoToTab1)),
