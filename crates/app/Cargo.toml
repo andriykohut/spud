@@ -64,6 +64,12 @@ assets = [
 requires = { "libvulkan.so.1()(64bit)" = "*" }
 recommends = { "mesa-vulkan-drivers" = "*" }
 
+[features]
+# Lets a script click through and take pictures of a debug build of spud, which reads it from its
+# standard input: `GPUI_KIT_DRIVER=stdin cargo run --features driver < script`. A release build
+# refuses to start it.
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 spud-core.workspace = true
 spud-platform.workspace = true

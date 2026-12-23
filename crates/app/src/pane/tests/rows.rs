@@ -3,6 +3,13 @@
 use super::*;
 
 #[gpui_kit::test]
+fn a_screen_reader_hears_the_name_of_the_row_the_cursor_is_on(cx: &mut TestAppContext) {
+    let mut ui = Ui::open(cx, "spoken-row");
+    assert_eq!(ui.spoken_row(), "dir");
+    assert_eq!(ui.press("down").spoken_row(), "a.txt");
+}
+
+#[gpui_kit::test]
 fn without_marks_operations_act_on_the_cursor_row(cx: &mut TestAppContext) {
     assert_eq!(Ui::open(cx, "cursor").press("down").targets(), ["a.txt"]);
 }

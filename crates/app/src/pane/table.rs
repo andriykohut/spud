@@ -348,7 +348,7 @@ impl TableDelegate for Files {
         } else {
             e.name.clone()
         };
-        let name = h_flex()
+        h_flex()
             .w_full()
             .min_w_0()
             .text_color(color)
@@ -364,27 +364,23 @@ impl TableDelegate for Files {
                     })
                     .child(StyledText::new(text).with_highlights(highlights)),
             )
-            .when(e.is_dir, |name| name.font_weight(FontWeight::MEDIUM));
-        // A hidden item's name draws quiet and a cut row dimmed; the labels say why.
-        let name = if e.hidden {
-            div()
-                .id(("hidden", row_ix))
-                .aria_label(t!("pane-hidden", name = e.name.as_str()))
-                .test_support()
-                .child(name)
-                .into_any_element()
-        } else {
-            name.into_any_element()
-        };
-        if self.cut.contains(&e.path) {
-            return div()
-                .id(("cut", row_ix))
-                .aria_label(t!("pane-cut", name = e.name.as_str()))
-                .test_support()
-                .child(name)
-                .into_any_element();
+            .when(e.is_dir, |name| name.font_weight(FontWeight::MEDIUM))
+            .into_any_element()
+    }
+
+    /// The name a screen reader says for the row, with what its look alone
+    /// tells: a hidden item draws quiet and a cut one dimmed. The size and time
+    /// cells label their own text.
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        let e = self.entries.get(row_ix).filter(|_| col_ix == 0)?;
+        let mut name = e.name.clone();
+        if e.hidden {
+            name = t!("pane-hidden", name = name);
         }
-        name
+        if self.cut.contains(&e.path) {
+            name = t!("pane-cut", name = name);
+        }
+        Some(name.into())
     }
 
     fn render_tr(
