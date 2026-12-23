@@ -587,6 +587,22 @@ impl<'a> Ui<'a> {
             .unwrap()
     }
 
+    /// Where the bar's field draws `name`, the end of its text, and the field itself.
+    fn bar_name_bounds(&mut self, name: &str) -> (Bounds<Pixels>, Bounds<Pixels>) {
+        let pane = self.pane.clone();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                let (_, input) = pane.read(cx).bar.as_ref().expect("a bar is open");
+                let input = input.read(cx);
+                let text = input.value();
+                assert!(text.ends_with(name), "{text}");
+                let name = text.len() - name.len()..text.len();
+                (input.range_to_bounds(&name).unwrap(), input.input_bounds())
+            })
+            .unwrap()
+    }
+
     /// Which of the footer's hints are shown, by their place in its list.
     fn hints(&mut self) -> Vec<usize> {
         (0..5)

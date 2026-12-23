@@ -247,8 +247,9 @@ impl Pane {
         cx.notify();
     }
 
-    /// A focused text field holding `text` with `selected` selected. Focus
-    /// leaving it, such as a click elsewhere, closes it.
+    /// A focused text field holding `text` with `selected` selected, showing
+    /// the text's start, or its end when the selection starts further along.
+    /// Focus leaving it, such as a click elsewhere, closes it.
     pub(super) fn open_field(
         &mut self,
         text: &str,
@@ -259,7 +260,10 @@ impl Pane {
         let input = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
             input.set_value(text.to_string(), window, cx);
-            input.set_selected_range(selected, cx);
+            input.set_selected_range(selected.clone(), cx);
+            if selected.start > 0 {
+                show_end(&mut input, cx);
+            }
             input
         });
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -405,8 +409,8 @@ impl Pane {
     }
 
     /// Steps the pack bar's format one way or the other by rewriting the
-    /// ending of the name typed, wrapping around. What was selected stays
-    /// selected, as far as it lies before the ending.
+    /// ending of the name typed, wrapping around, and shows it. What was
+    /// selected stays selected, as far as it lies before the ending.
     pub(super) fn cycle_format(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((Bar::Pack { .. }, input)) = &self.bar {
             input.update(cx, |input, cx| {
@@ -415,6 +419,7 @@ impl Pane {
                 let selected = input.selected_range();
                 input.set_value(text, window, cx);
                 input.set_selected_range(selected.start.min(stem)..selected.end.min(stem), cx);
+                show_end(input, cx);
             });
         }
     }
@@ -462,6 +467,12 @@ pub(super) fn name_field(input: &Entity<InputState>, message: Option<Message>, c
                 .child(text)
                 .test_support()
         }))
+}
+
+/// Scrolls `input` to the end of its text, where a path's name is.
+fn show_end(input: &mut InputState, cx: &mut Context<InputState>) {
+    // Kept within the text once it's laid out, so any offset past its end will do.
+    input.set_scroll_offset(point(px(-1e6), px(0.)), cx);
 }
 
 /// The label in front of the copy, move, extract or pack bar, such as "Copy 3 items to".

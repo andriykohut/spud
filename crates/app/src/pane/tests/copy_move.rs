@@ -243,3 +243,23 @@ fn the_quit_key_asks_first_while_a_job_runs(cx: &mut TestAppContext) {
     ui.wait().press("secondary-q");
     assert!(ui.cx.update(|cx| cx.windows().is_empty()));
 }
+
+#[gpui_kit::test]
+fn the_bars_show_the_name_at_the_end_of_a_long_path(cx: &mut TestAppContext) {
+    let long = "a-folder-name-long-enough-to-push-what-follows-out-of-the-field";
+    let mut ui = Ui::open(cx, long);
+    for (keys, name) in [
+        ("alt-c", "dir"),
+        ("alt-m", "dir"),
+        ("alt-p", "dir.zip"),
+        ("alt-p tab", "dir.tar.gz"),
+    ] {
+        ui.press(keys);
+        let (shown, field) = ui.bar_name_bounds(name);
+        assert!(
+            field.left() <= shown.left() && shown.right() <= field.right(),
+            "{keys}: {name} at {shown:?} in {field:?}"
+        );
+        ui.press("escape");
+    }
+}
