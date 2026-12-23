@@ -558,15 +558,29 @@ impl<'a> Ui<'a> {
         crate::clipboard::HELD.set(held);
     }
 
+    /// What a screen reader says for the row the left pane's cursor is on.
+    fn spoken_row(&mut self) -> String {
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                let rows = window.find_all_by_role(Role::Row);
+                let row = rows.iter().find(|row| row.selected() == Some(true));
+                row.and_then(|row| row.label())
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .unwrap()
+    }
+
     /// The names of the rows shown dimmed as cut, in either pane.
     fn cut_rows(&mut self) -> Vec<String> {
         self.cx
             .update_window(self.window, |_, window, cx| {
                 window.render_frame(cx);
                 window
-                    .elements()
+                    .find_all_by_role(Role::Row)
                     .iter()
-                    .filter_map(|e| Some(e.label()?.strip_suffix(" (cut)")?.to_owned()))
+                    .filter_map(|row| Some(row.label()?.strip_suffix(" (cut)")?.to_owned()))
                     .collect()
             })
             .unwrap()
@@ -1396,9 +1410,9 @@ impl<'a> Ui<'a> {
             .update_window(self.window, |_, window, cx| {
                 window.render_frame(cx);
                 window
-                    .elements()
+                    .find_all_by_role(Role::Row)
                     .iter()
-                    .filter_map(|e| Some(e.label()?.strip_suffix(" (hidden)")?.to_owned()))
+                    .filter_map(|row| Some(row.label()?.strip_suffix(" (hidden)")?.to_owned()))
                     .collect()
             })
             .unwrap()
