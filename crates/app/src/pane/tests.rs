@@ -35,6 +35,7 @@ mod listing;
 mod look;
 mod menu;
 mod naming;
+mod pack;
 mod palette;
 mod path_bar;
 mod reopen;
@@ -262,6 +263,21 @@ fn binned_names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// The text in the field that has the focus; empty if none has it.
+fn field_text(ui: &mut Ui) -> String {
+    ui.cx
+        .update_window(ui.window, |_, window, cx| {
+            window.render_frame(cx);
+            let elements = window.elements();
+            let field = elements
+                .iter()
+                .find(|e| e.role().is_some() && e.focused() == Some(true))?;
+            Some(field.value()?.to_owned())
+        })
+        .unwrap()
+        .unwrap_or_default()
 }
 
 impl<'a> Ui<'a> {

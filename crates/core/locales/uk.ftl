@@ -173,6 +173,7 @@ cmd-copy-to-the-other-pane = Копіювати на іншу панель
 cmd-move-to-the-other-pane = Перемістити на іншу панель
 cmd-extract = Розпакувати до…
 cmd-extract-here = Розпакувати сюди
+cmd-pack = Запакувати…
 cmd-copy = Копіювати
 cmd-cut = Вирізати
 cmd-paste = Вставити
@@ -295,6 +296,7 @@ keys-right-click = правий клік
 keys-confirm = Підтвердити
 keys-cancel = Скасувати
 keys-clash-rule = Правило для однакових назв у рядку копіювання
+keys-format = Формат у рядку пакування
 keys-fill-in = Доповнити папку в рядку шляху
 keys-pick-suggested = Вибрати запропоновану папку
 keys-close-preview = Закрити перегляд
@@ -388,6 +390,9 @@ pane-clash-skip = пропускати
 pane-clash-overwrite = замінювати
 pane-clash-overwrite-older = замінювати старіші
 pane-clash-keep-both = залишати обидва
+# Рядок пакування: напис перед шляхом архіву, який вводять, далі формат за закінченням назви.
+pane-pack-into = Запакувати { $what } у
+pane-format = формат:
 pane-find = пошук: { $text }
 # Показана вкладка, як її читає екранний диктор.
 pane-tab-shown = { $name } (поточна)
@@ -669,6 +674,11 @@ done-extract-many = розпакування { $count ->
     [one] { $count } елемента
    *[other] { $count } елементів
 } до { $to }
+done-pack = пакування { $name } у { $to }
+done-pack-many = пакування { $count ->
+    [one] { $count } елемента
+   *[other] { $count } елементів
+} у { $to }
 
 ## Кнопка вікна вибору файлу для «Інша програма» у «Відкрити за допомогою».
 
@@ -682,6 +692,7 @@ jobs-none = Завдань немає
 job-copy = копіювання
 job-move = переміщення
 job-extract = розпакування
+job-pack = пакування
 job-undo = скасування
 # Родовий відмінок: «копіювання 3 елементів».
 job-items = { $count ->
@@ -692,6 +703,8 @@ job-items = { $count ->
 job-folder = папка
 # Завдання, як його читає екранний диктор: «копіювання 3 елементів до D:\backup: 42%».
 job-described = { $verb } { $what } до { $to }: { $status }
+# Пакування, як його читає екранний диктор: «пакування 3 елементів у D:\backup\photos.zip: готово».
+job-described-into = { $verb } { $what } у { $to }: { $status }
 job-done = готово
 job-paused = призупинено
 job-waiting = чекає на диск
@@ -781,6 +794,13 @@ extract-unsafe-names = { $count ->
     [few] { $count } елементи з небезпечними назвами пропущено
    *[other] { $count } елементів із небезпечними назвами пропущено
 }
+
+## Пакування
+
+# Чому посилання на папку пропущено в 7z, який зберігає те, на що посилання вказують.
+pack-link-loop = воно посилається на папку, у якій саме лежить
+# Чому рядок пакування не приймає введену назву: її закінчення не позначає жодного з його форматів.
+pack-pick-format = Виберіть zip, tar.gz, tar.zst або 7z (Tab)
 
 ## Назви, які не можна вжити
 

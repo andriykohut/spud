@@ -46,6 +46,7 @@ pub const COMMANDS: &[(&str, &dyn Action)] = &[
     ("move_to_the_other_pane", &workspace::MoveTo),
     ("extract", &workspace::Extract),
     ("extract_here", &pane::ExtractHere),
+    ("pack", &workspace::Pack),
     ("copy", &workspace::CopyFiles),
     ("cut", &workspace::CutFiles),
     ("paste", &workspace::PasteFiles),
@@ -512,6 +513,11 @@ pub const FIXED: &[FixedKeys] = &[
         "keys-place-bars",
         "keys-clash-rule",
         Fixed::Actions(&[&pane::NextClash, &pane::PreviousClash]),
+    ),
+    (
+        "keys-place-bars",
+        "keys-format",
+        Fixed::Actions(&[&pane::NextFormat, &pane::PreviousFormat]),
     ),
     (
         "keys-place-bars",

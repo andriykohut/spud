@@ -1,6 +1,6 @@
 //! The bars under the file list that take typed input (a copy, move or
-//! extract destination, a new name, a new folder, a password), and the prompts
-//! that ask before acting.
+//! extract destination, a new archive to pack into, a new name, a new folder,
+//! a password), and the prompts that ask before acting.
 
 use super::*;
 
@@ -26,6 +26,11 @@ pub(super) enum Bar {
         sources: Vec<PathBuf>,
         on_clash: Clash,
         whole: bool,
+    },
+    /// Packing `sources` into the new archive typed, in the format its name
+    /// ends with.
+    Pack {
+        sources: Vec<PathBuf>,
     },
     /// Asking the password of `archive`, an archive as shown, to do `then`
     /// with; `wrong` once a password tried wasn't it.
@@ -119,6 +124,32 @@ impl Pane {
             },
             input,
         ));
+        cx.notify();
+    }
+
+    /// Opens the bar for packing the targets into a new zip in `to`, named
+    /// after the one target (a file without its extension) or, for several,
+    /// after the folder shown, `archive.zip` at a drive's root; the name is
+    /// selected up to `.zip`.
+    pub fn open_pack(&mut self, to: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let sources = self.targets(cx);
+        if self.busy.is_some() || sources.is_empty() {
+            return;
+        }
+        let mut text = to.display().to_string();
+        if !text.ends_with(std::path::is_separator) {
+            text.push(MAIN_SEPARATOR);
+        }
+        let start = text.len();
+        let name = match sources.as_slice() {
+            [one] if one.is_dir() => one.file_name(),
+            [one] => one.file_stem(),
+            _ => self.dir.file_name(),
+        };
+        text.push_str(&name.map_or("archive".into(), |name| name.to_string_lossy()));
+        let selected = start..text.len();
+        let input = self.open_field(&format!("{text}.zip"), selected, window, cx);
+        self.bar = Some((Bar::Pack { sources }, input));
         cx.notify();
     }
 
@@ -314,6 +345,20 @@ impl Pane {
                 });
                 return;
             }
+            Some((Bar::Pack { sources }, input)) => {
+                let to = input.read(cx).value();
+                let (dest, checked) = pack_dest(&dir, &to);
+                if to.is_empty() || checked.is_err() {
+                    return;
+                }
+                let sources = sources.clone();
+                self.cancel_field(&CancelField, window, cx);
+                let origin = self.origin(cx);
+                self.jobs.update(cx, |jobs, cx| {
+                    jobs.add(Transfer::Pack, sources, vec![dest], Clash::Skip, origin, cx);
+                });
+                return;
+            }
             Some((Bar::Password { .. }, _)) => {
                 self.try_password(window, cx);
                 return;
@@ -356,6 +401,21 @@ impl Pane {
             let step = if back { ORDER.len() - 1 } else { 1 };
             *on_clash = ORDER[(ix + step) % ORDER.len()];
             cx.notify();
+        }
+    }
+
+    /// Steps the pack bar's format one way or the other by rewriting the
+    /// ending of the name typed, wrapping around. What was selected stays
+    /// selected, as far as it lies before the ending.
+    pub(super) fn cycle_format(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((Bar::Pack { .. }, input)) = &self.bar {
+            input.update(cx, |input, cx| {
+                let text = archive::with_pack_format(&input.value(), back);
+                let stem = archive::stem(&text).len();
+                let selected = input.selected_range();
+                input.set_value(text, window, cx);
+                input.set_selected_range(selected.start.min(stem)..selected.end.min(stem), cx);
+            });
         }
     }
 
@@ -404,7 +464,7 @@ pub(super) fn name_field(input: &Entity<InputState>, message: Option<Message>, c
         }))
 }
 
-/// The label in front of the copy, move or extract bar, such as "Copy 3 items to".
+/// The label in front of the copy, move, extract or pack bar, such as "Copy 3 items to".
 pub(super) fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
     let what = match sources {
         [one] => file_name(one),
@@ -414,6 +474,7 @@ pub(super) fn transfer_label(how: Transfer, sources: &[PathBuf]) -> String {
         Transfer::Copy => t!("pane-copy-to", what = what),
         Transfer::Move => t!("pane-move-to", what = what),
         Transfer::Extract => t!("pane-extract-to", what = what),
+        Transfer::Pack => t!("pane-pack-into", what = what),
     }
 }
 
@@ -443,6 +504,26 @@ pub(super) fn transfer_message(
         Err(problem) => Some(Message::Problem(problem)),
         Ok(note) => note.map(Message::Note),
     }
+}
+
+/// What the pack bar says about the path typed in `input`.
+pub(super) fn pack_message(input: &Entity<InputState>, dir: &Path, cx: &App) -> Option<Message> {
+    let to = input.read(cx).value();
+    if to.is_empty() {
+        return None;
+    }
+    match pack_dest(dir, &to).1 {
+        Err(problem) => Some(Message::Problem(problem)),
+        Ok(note) => note.map(Message::Note),
+    }
+}
+
+/// The archive the path `to` typed in the pack bar names, resolved against
+/// `dir`, and what [`transfer::check_pack`] says of it.
+fn pack_dest(dir: &Path, to: &str) -> (PathBuf, Result<Option<String>, String>) {
+    let dest = dir.join(to);
+    let checked = transfer::check_pack(&dest);
+    (dest, checked)
 }
 
 /// Where `sources` go for the path `to` typed in the copy, move or extract

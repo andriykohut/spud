@@ -94,7 +94,9 @@ pub fn undo(done: &Done, progress: &Progress) -> Report {
             at,
         } => {
             match how {
-                Transfer::Copy | Transfer::Extract => uncopy(placed, *at, &mut report),
+                Transfer::Copy | Transfer::Extract | Transfer::Pack => {
+                    uncopy(placed, *at, &mut report)
+                }
                 Transfer::Move => unmove(placed, progress, &mut report),
             }
             // Folders still holding something they kept are part of what's reported.

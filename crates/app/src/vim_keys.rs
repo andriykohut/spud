@@ -64,6 +64,7 @@ fn file_list() -> Vec<(&'static str, Box<dyn Action>)> {
         ("m", Box::new(workspace::MoveTo)),
         ("space z x", Box::new(workspace::Extract)),
         ("space z h", Box::new(pane::ExtractHere)),
+        ("space z p", Box::new(workspace::Pack)),
         ("y", Box::new(workspace::CopyFiles)),
         ("x", Box::new(workspace::CutFiles)),
         ("p", Box::new(workspace::PasteFiles)),

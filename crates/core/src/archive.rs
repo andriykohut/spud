@@ -1,5 +1,6 @@
 //! Looking inside archives: zip, 7z, tar (plain or compressed) and lone
-//! compressed files, read-only.
+//! compressed files, read-only; and packing new zip, tar.gz, tar.zst and 7z
+//! archives.
 //!
 //! A place inside an archive is an ordinary path that runs through the
 //! archive file, such as `C:\Downloads\photos.zip\2024`, so panes, tabs and
@@ -14,11 +15,13 @@
 
 mod extract;
 mod formats;
+mod pack;
 mod temp;
 mod toc;
 
 pub(crate) use extract::extract;
-pub use formats::{Format, Packing};
+pub use formats::{Format, Packing, pack_ending, with_pack_format};
+pub(crate) use pack::pack;
 
 use crate::{Entry, Sort};
 use std::{
@@ -834,6 +837,40 @@ mod tests {
         );
         assert_eq!(Format::of("x.rar"), None);
         assert_eq!(Format::of("x.iso"), None);
+    }
+
+    #[test]
+    fn pack_endings_are_told_and_stepped_through() {
+        // The name, whether Tab steps back (Shift+Tab), its pack ending, and the name Tab gives.
+        let table = [
+            ("x.tgz", false, Some(".tar.gz"), "x.tar.zst"),
+            ("x.TZST", false, Some(".tar.zst"), "x.7z"),
+            ("x.ZIP", false, Some(".zip"), "x.tar.gz"),
+            ("x.tar.xz", false, None, "x.zip"),
+            ("x", true, None, "x.7z"),
+        ];
+        for (name, back, ending, stepped) in table {
+            assert_eq!(pack_ending(name), ending, "{name}");
+            assert_eq!(with_pack_format(name, back), stepped, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tar_date_too_far_ahead_to_hold_lists_with_no_date() {
+        let dir = scratch("tar-far-date");
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mtime(u64::MAX);
+        tar.append_data(&mut header, "a.txt", &b"a"[..]).unwrap();
+        let archive = dir.join("a.tar");
+        fs::write(&archive, tar.into_inner().unwrap()).unwrap();
+
+        let entries = list(&archive, Sort::default(), false).unwrap();
+
+        assert_eq!(names(&entries), ["a.txt"]);
+        assert_eq!(entries[0].modified, None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

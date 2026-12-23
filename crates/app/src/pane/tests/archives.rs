@@ -228,21 +228,6 @@ fn extract_here(ui: &mut Ui) {
     ui.wait();
 }
 
-/// The text in the field that has the focus; empty if none has it.
-fn field_text(ui: &mut Ui) -> String {
-    ui.cx
-        .update_window(ui.window, |_, window, cx| {
-            window.render_frame(cx);
-            let elements = window.elements();
-            let field = elements
-                .iter()
-                .find(|e| e.role().is_some() && e.focused() == Some(true))?;
-            Some(field.value()?.to_owned())
-        })
-        .unwrap()
-        .unwrap_or_default()
-}
-
 #[gpui_kit::test]
 fn alt_c_inside_an_archive_extracts_to_the_other_pane(cx: &mut TestAppContext) {
     let mut ui = inside_photos(cx, "extract-alt-c");

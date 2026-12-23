@@ -239,6 +239,14 @@ impl Render for Pane {
             .on_action(cx.listener(Self::cancel_field))
             .on_action(cx.listener(|this, _: &NextClash, _, cx| this.cycle_clash(false, cx)))
             .on_action(cx.listener(|this, _: &PreviousClash, _, cx| this.cycle_clash(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &NextFormat, window, cx| {
+                    this.cycle_format(false, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &PreviousFormat, window, cx| {
+                this.cycle_format(true, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &SortByName, _, cx| {
                 this.set_sort(this.sort(cx).pick(SortBy::Name), cx)
             }))
@@ -493,7 +501,9 @@ impl Render for Pane {
                 }
                 None => match &self.bar {
                     Some((bar, input)) => {
-                        let (label, message, on_clash) = match bar {
+                        // The setting after the field: its bar's key context, the id of the text
+                        // naming it (also the slot's element id), and its value.
+                        let (label, message, setting) = match bar {
                             Bar::NewFolder => (
                                 t!("cmd-new-folder").into_any_element(),
                                 problem(input, cx, |name| ops::new_folder_problem(&self.dir, name))
@@ -515,7 +525,22 @@ impl Render for Pane {
                                 (
                                     label.into_any_element(),
                                     transfer_message(input, sources, *whole, &self.dir, cx),
-                                    Some(*on_clash),
+                                    Some((TRANSFER_BAR, "pane-on-clash", clash_name(*on_clash))),
+                                )
+                            }
+                            Bar::Pack { sources } => {
+                                let label = transfer_label(Transfer::Pack, sources);
+                                let label = div()
+                                    .id("pane-pack")
+                                    .aria_label(label.clone())
+                                    .child(label)
+                                    .test_support();
+                                let format = archive::pack_ending(&input.read(cx).value())
+                                    .map_or("", |ending| &ending[1..]);
+                                (
+                                    label.into_any_element(),
+                                    pack_message(input, &self.dir, cx),
+                                    Some((PACK_BAR, "pane-format", format.to_string())),
                                 )
                             }
                             Bar::Password { archive, wrong, .. } => {
@@ -542,20 +567,23 @@ impl Render for Pane {
                             .text_color(rgb(tones.file))
                             .child(label)
                             .child(name_field(input, message, cx))
-                            .when_some(on_clash, |bar, on_clash| {
-                                bar.key_context(TRANSFER_BAR).child(
-                                    h_flex()
-                                        .flex_none()
-                                        .gap_1()
-                                        .text_color(theme.muted_foreground)
-                                        .child(t!("pane-on-clash"))
-                                        .child(
-                                            div()
-                                                .text_color(theme.foreground)
-                                                .child(clash_name(on_clash)),
-                                        )
-                                        .child(ink::key_hint("Tab", cx).ml_2()),
-                                )
+                            .when_some(setting, |bar, (context, id, value)| {
+                                let name = t!(id);
+                                // An empty value hides the slot, but Tab still steps it.
+                                bar.key_context(context).when(!value.is_empty(), |bar| {
+                                    bar.child(
+                                        h_flex()
+                                            .id(id)
+                                            .aria_label(format!("{name} {value}"))
+                                            .test_support()
+                                            .flex_none()
+                                            .gap_1()
+                                            .text_color(theme.muted_foreground)
+                                            .child(name)
+                                            .child(div().text_color(theme.foreground).child(value))
+                                            .child(ink::key_hint("Tab", cx).ml_2()),
+                                    )
+                                })
                             })
                             .into_any_element()
                     }

@@ -58,6 +58,7 @@ actions!(
         CopyTo,
         MoveTo,
         Extract,
+        Pack,
         Undo,
         OpenPalette,
         CopyFiles,
@@ -91,6 +92,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-c", CopyTo, Some(pane::LIST)),
         KeyBinding::new("alt-m", MoveTo, Some(pane::LIST)),
         KeyBinding::new("alt-x", Extract, Some(pane::LIST)),
+        KeyBinding::new("alt-p", Pack, Some(pane::LIST)),
         // Text fields bind Ctrl+Z deeper, so typing undoes text, not files.
         KeyBinding::new(secondary!("z"), Undo, Some(CONTEXT)),
         KeyBinding::new(secondary!("shift-p"), OpenPalette, Some(pane::LIST)),
@@ -1306,16 +1308,17 @@ impl Workspace {
     }
 
     /// Opens the focused pane's bar for copying, moving or extracting its
-    /// targets to the other pane; a copy inside an archive extracts. When the
-    /// other pane is inside an archive, or the focused one is and it's a move,
-    /// the focused pane's note says that archive can't be changed instead.
+    /// targets to the other pane, or packing them into an archive there; a
+    /// copy inside an archive extracts. When the other pane is inside an
+    /// archive, or the focused one is and it's a move, the focused pane's note
+    /// says that archive can't be changed instead.
     fn transfer(&mut self, how: Transfer, window: &mut Window, cx: &mut Context<Self>) {
         let (active, other) = self.active_and_other(window, cx);
         let (active, other) = (active.clone(), other.read(cx));
         let to = other.dir().to_path_buf();
         let into_archive = other.archive().map(archive::read_only);
         active.update(cx, |pane, cx| {
-            if how == Transfer::Move && pane.refuse_in_archive(cx) {
+            if matches!(how, Transfer::Move | Transfer::Pack) && pane.refuse_in_archive(cx) {
                 return;
             }
             let how = match how {
@@ -1324,6 +1327,7 @@ impl Workspace {
             };
             match into_archive {
                 Some(note) => pane.set_note(note, cx),
+                None if how == Transfer::Pack => pane.open_pack(&to, window, cx),
                 None => pane.open_transfer(how, &to, window, cx),
             }
         });
@@ -1339,6 +1343,10 @@ impl Workspace {
 
     fn extract(&mut self, _: &Extract, window: &mut Window, cx: &mut Context<Self>) {
         self.transfer(Transfer::Extract, window, cx);
+    }
+
+    fn pack(&mut self, _: &Pack, window: &mut Window, cx: &mut Context<Self>) {
+        self.transfer(Transfer::Pack, window, cx);
     }
 
     fn switch_pane(&mut self, _: &SwitchPane, window: &mut Window, cx: &mut Context<Self>) {
@@ -1468,6 +1476,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_to))
             .on_action(cx.listener(Self::move_to))
             .on_action(cx.listener(Self::extract))
+            .on_action(cx.listener(Self::pack))
             .on_action(cx.listener(Self::toggle_jobs))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::open_palette))

@@ -67,7 +67,8 @@ pub(crate) mod vim;
 pub(crate) use archives::Then;
 use archives::{Extraction, archive_of, not_an_archive};
 use bars::{
-    Bar, Message, Prompt, clash_name, name_field, prompt_text, transfer_label, transfer_message,
+    Bar, Message, Prompt, clash_name, name_field, pack_message, prompt_text, transfer_label,
+    transfer_message,
 };
 #[cfg(windows)]
 use drag::start_drag_out;
@@ -103,6 +104,8 @@ actions!(
         CancelField,
         NextClash,
         PreviousClash,
+        NextFormat,
+        PreviousFormat,
         SortByName,
         SortBySize,
         SortByModified,
@@ -140,6 +143,7 @@ pub const CHANGES: &[&dyn Action] = &[
     &Rename,
     &NewFolder,
     &ExtractHere,
+    &workspace::Pack,
     &workspace::MoveTo,
     &workspace::CutFiles,
     &workspace::PasteFiles,
@@ -169,6 +173,8 @@ const PROMPT: &str = "Prompt";
 pub(crate) const FIELD: &str = "NameField";
 /// The copy or move bar, around its text field.
 const TRANSFER_BAR: &str = "TransferBar";
+/// The pack bar, around its text field.
+const PACK_BAR: &str = "PackBar";
 /// The path bar while a path is being typed in it.
 pub(crate) const PATH_BAR: &str = "PathBar";
 /// How many of the folders a typed path could be heading for are listed under it.
@@ -248,11 +254,14 @@ pub fn bind_keys(cx: &mut App) {
         keys::guard("alt-c", FIELD),
         keys::guard("alt-m", FIELD),
         keys::guard("alt-x", FIELD),
+        keys::guard("alt-p", FIELD),
         keys::guard(secondary!("j"), FIELD),
         keys::guard(workspace::COPY_PATHS, FIELD),
         // Bound after Tab's guard above so that, matching at the same depth, these win.
         KeyBinding::new("tab", NextClash, Some("TransferBar > NameField")),
         KeyBinding::new("shift-tab", PreviousClash, Some("TransferBar > NameField")),
+        KeyBinding::new("tab", NextFormat, Some("PackBar > NameField")),
+        KeyBinding::new("shift-tab", PreviousFormat, Some("PackBar > NameField")),
         KeyBinding::new("tab", FillIn, Some("PathBar > NameField")),
     ]);
     // Tab keys act on the file list only; in a name field they stop there.

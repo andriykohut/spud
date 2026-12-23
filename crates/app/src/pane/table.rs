@@ -704,12 +704,17 @@ pub(super) fn row_menu(files: &Files, row: usize, menu: PopupMenu, cx: &App) -> 
             Box::new(workspace::MoveTo),
             archive,
         )
-        .when(extractable, |menu| {
+        .when(extractable || !archive, |menu| {
             menu.separator()
-                .when(!archive, |menu| {
+                .when(extractable && !archive, |menu| {
                     menu.menu(t!("cmd-extract-here"), Box::new(ExtractHere))
                 })
-                .menu(t!("cmd-extract"), Box::new(workspace::Extract))
+                .when(extractable, |menu| {
+                    menu.menu(t!("cmd-extract"), Box::new(workspace::Extract))
+                })
+                .when(!archive, |menu| {
+                    menu.menu(t!("cmd-pack"), Box::new(workspace::Pack))
+                })
         })
         .separator()
         .menu(t!("cmd-copy"), Box::new(workspace::CopyFiles))

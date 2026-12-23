@@ -172,10 +172,22 @@ fn the_file_menu_greys_out_changes_inside_an_archive(cx: &mut TestAppContext) {
             "Rename",
             "Move to the other pane",
             "Extract here",
+            "Pack\u{2026}",
             &t!("cmd-delete"),
             "Delete permanently"
         ]
     );
+}
+
+#[gpui_kit::test]
+fn the_row_menu_offers_pack_outside_archives_only(cx: &mut TestAppContext) {
+    {
+        let mut ui = Ui::open(cx, "menu-pack");
+        assert!(ui.menu_on(1).contains(&"Pack\u{2026}".to_string()));
+    }
+    let mut ui = inside_photos(cx, "menu-pack-inside");
+    ui.menu_on(0);
+    assert!(!ui.menu_items().contains(&"Pack\u{2026}".to_string()));
 }
 
 #[gpui_kit::test]

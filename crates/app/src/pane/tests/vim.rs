@@ -640,6 +640,13 @@ fn space_z_x_extracts_in_vim_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn space_z_p_opens_the_pack_bar(cx: &mut TestAppContext) {
+    let mut ui = vim(cx, "vim-pack");
+    ui.press("space z p");
+    assert!(ui.label_of("pane-pack").starts_with("Pack"));
+}
+
+#[gpui_kit::test]
 fn shift_tab_still_steps_the_clash_policy_in_vim_mode(cx: &mut TestAppContext) {
     let mut ui = vim(cx, "vim-clash-back");
     let _cleanup = BinCleanup(ui.other.clone());

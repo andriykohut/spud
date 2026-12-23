@@ -523,9 +523,10 @@ impl Jobs {
             self.last = if job.undo.is_none() && !(placed.is_empty() && made.is_empty()) {
                 let what = job.done_what();
                 let done = Done::Transferred {
-                    // Undoing an extraction takes back what it made, as undoing a copy does.
+                    // Undoing an extraction or a pack takes back what it made, as undoing a copy
+                    // does.
                     how: match job.how {
-                        Transfer::Extract => Transfer::Copy,
+                        Transfer::Extract | Transfer::Pack => Transfer::Copy,
                         how => how,
                     },
                     placed,
@@ -1229,6 +1230,7 @@ impl Job {
             Transfer::Copy => t!("job-copy"),
             Transfer::Move => t!("job-move"),
             Transfer::Extract => t!("job-extract"),
+            Transfer::Pack => t!("job-pack"),
         };
         let what = match self.sources.as_slice() {
             [one] => one
@@ -1238,12 +1240,19 @@ impl Job {
                 .into_owned(),
             many => t!("job-items", count = many.len()),
         };
-        let to = self
-            .dests
-            .first()
-            .and_then(|d| self.folder_of(d))
-            .map_or(String::new(), |d| d.display().to_string());
+        let to = (self.target()).map_or(String::new(), |d| d.display().to_string());
         (verb, what, to)
+    }
+
+    /// Where the job puts things, as its row names it: the archive a pack
+    /// makes, else the folder [`Job::folder_of`] gives for its first
+    /// destination.
+    fn target(&self) -> Option<&Path> {
+        let dest = self.dests.first()?;
+        match self.how {
+            Transfer::Pack => Some(dest),
+            _ => self.folder_of(dest),
+        }
     }
 
     /// The folder `dest`, one of the job's destinations, puts things in: the
@@ -1258,29 +1267,24 @@ impl Job {
     }
 
     /// The job in words with `status` after it, as a screen reader says it:
-    /// "copy 3 items to D:ackup: 42%".
+    /// "copy 3 items to D:\backup: 42%", or for a pack "pack 3 items into
+    /// D:\backup\photos.zip: done".
     fn described(&self, status: &str) -> String {
         let (verb, what, to) = self.parts();
+        let id = match self.how {
+            Transfer::Pack => "job-described-into",
+            _ => "job-described",
+        };
         match to.as_str() {
             "" => format!("{verb} {what}: {status}"),
-            to => t!(
-                "job-described",
-                verb = verb,
-                what = what,
-                to = to,
-                status = status
-            ),
+            to => t!(id, verb = verb, what = what, to = to, status = status),
         }
     }
 
-    /// What a copy, move or extraction did, as undoing names it: "copy of
-    /// a.txt to D:\backup".
+    /// What a copy, move, extraction or pack did, as undoing names it: "copy
+    /// of a.txt to D:\backup".
     fn done_what(&self) -> String {
-        let to = self
-            .dests
-            .first()
-            .and_then(|d| self.folder_of(d))
-            .map_or(String::new(), |d| d.display().to_string());
+        let to = (self.target()).map_or(String::new(), |d| d.display().to_string());
         let id = match (self.how, self.sources.len()) {
             (Transfer::Copy, 1) => "done-copy",
             (Transfer::Copy, _) => "done-copy-many",
@@ -1288,6 +1292,8 @@ impl Job {
             (Transfer::Move, _) => "done-move-many",
             (Transfer::Extract, 1) => "done-extract",
             (Transfer::Extract, _) => "done-extract-many",
+            (Transfer::Pack, 1) => "done-pack",
+            (Transfer::Pack, _) => "done-pack-many",
         };
         let name = self.sources.first().and_then(|s| s.file_name());
         let name = name.unwrap_or_default().to_string_lossy();

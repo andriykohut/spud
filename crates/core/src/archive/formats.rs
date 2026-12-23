@@ -61,6 +61,9 @@ pub(super) const ENDINGS: [(&str, Format); 16] = [
     (".bz2", Format::Lone(Packing::Bzip2)),
 ];
 
+/// The endings of the formats spud packs, in the order Tab steps through them.
+const PACK_ENDINGS: [&str; 4] = [".zip", ".tar.gz", ".tar.zst", ".7z"];
+
 impl Format {
     /// The format a file called `name` is in, told by its extension in any
     /// case; `None` for any other name, RAR and ISO among them.
@@ -71,6 +74,36 @@ impl Format {
             .find(|(ending, _)| name.ends_with(ending))
             .map(|&(_, format)| format)
     }
+}
+
+/// The ending of the format spud would pack a file called `name` in:
+/// `.zip`, `.tar.gz`, `.tar.zst` or `.7z`, told in any case, with `.tgz` and
+/// `.tzst` counting as tar.gz and tar.zst. `None` for any other name.
+pub fn pack_ending(name: &str) -> Option<&'static str> {
+    match Format::of(name)? {
+        Format::Zip => Some(".zip"),
+        Format::Tar(Packing::Gzip) => Some(".tar.gz"),
+        Format::Tar(Packing::Zstd) => Some(".tar.zst"),
+        Format::SevenZ => Some(".7z"),
+        _ => None,
+    }
+}
+
+/// `text` with its archive ending, any spud reads, swapped for the next pack
+/// format's, or with `back` the one before: zip, tar.gz, tar.zst, 7z and
+/// round again. With no archive ending, zip's (or with `back` 7z's) is added
+/// after it: `x.rar` gives `x.rar.zip`.
+pub fn with_pack_format(text: &str, back: bool) -> String {
+    let at = PACK_ENDINGS
+        .iter()
+        .position(|&ending| Some(ending) == pack_ending(text));
+    let next = match (at, back) {
+        (Some(ix), false) => (ix + 1) % PACK_ENDINGS.len(),
+        (Some(ix), true) => (ix + PACK_ENDINGS.len() - 1) % PACK_ENDINGS.len(),
+        (None, false) => 0,
+        (None, true) => PACK_ENDINGS.len() - 1,
+    };
+    format!("{}{}", super::stem(text), PACK_ENDINGS[next])
 }
 
 /// Reads the table of contents of the archive file at `path`, in `format`;
@@ -524,7 +557,7 @@ fn tar_toc(stream: Box<dyn Read>) -> io::Result<Toc> {
                 modified: header
                     .mtime()
                     .ok()
-                    .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+                    .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))),
                 encrypted: false,
                 index,
                 link: match kind {

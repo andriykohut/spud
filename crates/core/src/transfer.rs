@@ -33,6 +33,9 @@ pub enum Transfer {
     /// Copies out of archives: an item inside one to its destination, or a
     /// whole archive file into the folder its destination names.
     Extract,
+    /// Packs the sources, items of one folder, into the new archive file that
+    /// is the one destination, in the format its name ends with.
+    Pack,
 }
 
 /// What a transfer does with an item whose destination already exists.
@@ -365,6 +368,30 @@ pub fn check_into(folder: &Path) -> Result<Option<String>, String> {
     }))
 }
 
+/// Checks packing into the new archive file `dest`: `Err` with why it can't
+/// run, which is a name missing (as in `.zip`, all ending, or a path ending
+/// in a separator), refused by the OS, not ending in a format spud packs or
+/// already taken, or a place where [`check_into`] says nothing can be
+/// written; a note that its folder will be created when it's missing.
+pub fn check_pack(dest: &Path) -> Result<Option<String>, String> {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    // `file_name` passes over a separator at the end, as in `a.zip\`, which names a folder.
+    let path = dest.as_os_str().to_string_lossy();
+    if archive::stem(&name).is_empty() || path.ends_with(std::path::is_separator) {
+        return Err(t!("transfer-type-name"));
+    }
+    if let Some(problem) = invalid_name(&name) {
+        return Err(problem);
+    }
+    if archive::pack_ending(&name).is_none() {
+        return Err(t!("pack-pick-format"));
+    }
+    if dest.symlink_metadata().is_ok() {
+        return Err(t!("transfer-already-there"));
+    }
+    check_into(dest.parent().unwrap_or(dest))
+}
+
 /// Whether `path` is a folder, one inside an archive included.
 fn is_folder(path: &Path) -> bool {
     match archive::boundary(path) {
@@ -394,6 +421,10 @@ fn resolve(dir: &Path) -> PathBuf {
 /// folder named after the archive. It checks each folder it writes into with
 /// [`check_into`] rather than running [`check`].
 ///
+/// [`Transfer::Pack`] packs `sources` into the one archive file `dests` holds,
+/// which it never replaces: when that name is taken, every source fails.
+/// `on_clash` and `for_good` play no part in it.
+///
 /// A move within one drive renames; across drives each file is copied, its
 /// size checked against the original, and only then is the original deleted.
 /// An item being replaced that can't go to the Recycle Bin is deleted for good
@@ -408,6 +439,9 @@ pub fn run(
 ) -> Report {
     if how == Transfer::Extract {
         return archive::extract(sources, dests, on_clash, for_good, progress);
+    }
+    if how == Transfer::Pack {
+        return archive::pack(sources, &dests[0], progress);
     }
     let mut copier = Copier {
         how,
@@ -485,6 +519,7 @@ impl Copier<'_> {
             Transfer::Copy => self.copy(src, dst),
             Transfer::Move => self.move_item(src, dst),
             Transfer::Extract => unreachable!("run hands extracting to archive::extract"),
+            Transfer::Pack => unreachable!("run hands packing to archive::pack"),
         }
     }
 
@@ -761,7 +796,7 @@ fn children(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Bytes in `path`, counting everything inside a folder; links count as themselves.
-fn tree_size(path: &Path) -> u64 {
+pub(crate) fn tree_size(path: &Path) -> u64 {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_dir() => children(path)
             .map(|c| c.iter().map(|c| tree_size(c)).sum())

@@ -164,6 +164,7 @@ cmd-copy-to-the-other-pane = Copy to the other pane
 cmd-move-to-the-other-pane = Move to the other pane
 cmd-extract = Extract to…
 cmd-extract-here = Extract here
+cmd-pack = Pack…
 cmd-copy = Copy
 cmd-cut = Cut
 cmd-paste = Paste
@@ -286,6 +287,7 @@ keys-right-click = right-click
 keys-confirm = Confirm
 keys-cancel = Cancel
 keys-clash-rule = Clash rule in the copy bar
+keys-format = Format in the pack bar
 keys-fill-in = Fill in a folder in the path bar
 keys-pick-suggested = Pick a suggested folder
 keys-close-preview = Close the preview
@@ -377,6 +379,9 @@ pane-clash-skip = skip
 pane-clash-overwrite = overwrite
 pane-clash-overwrite-older = overwrite older
 pane-clash-keep-both = keep both
+# The pack bar: the label before the archive's path typed, then the format its name's ending picks.
+pane-pack-into = Pack { $what } into
+pane-format = format:
 pane-find = find: { $text }
 # The tab shown, as a screen reader says it.
 pane-tab-shown = { $name } (shown)
@@ -633,6 +638,8 @@ done-move = move of { $name } to { $to }
 done-move-many = move of { $count } items to { $to }
 done-extract = extract of { $name } to { $to }
 done-extract-many = extract of { $count } items to { $to }
+done-pack = pack of { $name } into { $to }
+done-pack-many = pack of { $count } items into { $to }
 
 ## The file chooser's button, for Open with's Other app.
 
@@ -646,12 +653,15 @@ jobs-none = No jobs
 job-copy = copy
 job-move = move
 job-extract = extract
+job-pack = pack
 job-undo = undo
 job-items = { $count } items
 # A folder's size in a conflict list.
 job-folder = folder
 # A job as a screen reader says it: "copy 3 items to D:\backup: 42%".
 job-described = { $verb } { $what } to { $to }: { $status }
+# A pack as a screen reader says it: "pack 3 items into D:\backup\photos.zip: done".
+job-described-into = { $verb } { $what } into { $to }: { $status }
 job-done = done
 job-paused = paused
 job-waiting = waiting for the disk
@@ -735,6 +745,13 @@ extract-unsafe-names = { $count ->
     [one] { $count } item with an unsafe name was left out
    *[other] { $count } items with unsafe names were left out
 }
+
+## Packing
+
+# Why a link to a folder was left out of a 7z, which stores what links lead to.
+pack-link-loop = it leads to a folder it's inside
+# Why the pack bar won't pack into the name typed, which ends in no format it packs.
+pack-pick-format = Pick zip, tar.gz, tar.zst or 7z (Tab)
 
 ## Names that can't be used
 
