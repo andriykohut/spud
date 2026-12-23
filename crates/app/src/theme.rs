@@ -229,13 +229,27 @@ pub(crate) fn popup_list(list: Command, window: &mut Window, cx: &mut App) -> Co
 
 /// A one-line text field in spud's look: an inset a tone lighter than the
 /// background, with neither a border nor a focus ring, its text the size of
-/// the text around it.
+/// the text around it. Pasted lines are joined with spaces, without the line
+/// breaks that end them.
 pub(crate) fn field(input: &Entity<InputState>, cx: &App) -> Input {
+    let state = input.clone();
     Input::new(input)
         .small()
         .bordered(false)
         .bg(rgb(tones(cx).field))
         .text_size(rems(1.))
+        // The input would make a space of the last line break too, which text copied from a
+        // terminal often has, and a name or a password would end in it.
+        .on_paste(move |item, window, cx| {
+            let text = item.text().unwrap_or_default();
+            let kept = text.trim_end_matches(['\r', '\n']);
+            if kept.len() == text.len() {
+                return false;
+            }
+            let line = kept.lines().collect::<Vec<_>>().join(" ");
+            state.update(cx, |input, cx| input.replace(line, window, cx));
+            true
+        })
 }
 
 /// Registers the bundled fonts and draws the app in the default scheme.

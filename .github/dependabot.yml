@@ -10,6 +10,9 @@ updates:
       cargo:
         patterns:
           - "*"
+    # Kept on the version GPUI Kit uses; the root Cargo.toml says why.
+    ignore:
+      - dependency-name: "two-face"
   # The packaging tools the release workflow installs, each pinned in a manifest of its own
   # (packaging/tools/version.sh says why).
   - package-ecosystem: "cargo"

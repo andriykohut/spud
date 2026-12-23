@@ -1415,16 +1415,15 @@ impl Pane {
     fn show_row_menu(&mut self, _: &ShowContextMenu, window: &mut Window, cx: &mut Context<Self>) {
         let table = self.table.clone();
         let Some(cursor) = table.read(cx).delegate().cursor else {
-            cx.propagate();
             return;
         };
         let menu = PopupMenu::build(window, cx, |menu, _, cx| {
             row_menu(table.read(cx).delegate(), cursor, menu, cx)
         });
         if menu.read(cx).is_empty() {
-            cx.propagate();
             return;
         }
+        cx.stop_propagation();
         menu.focus_handle(cx).focus(window, cx);
         let closed = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
             this.table.update(cx, |table, cx| {
