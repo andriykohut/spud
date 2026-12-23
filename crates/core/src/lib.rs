@@ -16,6 +16,8 @@ mod marks;
 pub mod ops;
 pub mod recycle;
 pub mod scheme;
+#[cfg(test)]
+mod scratch;
 pub mod settings;
 pub mod sort;
 pub mod state;

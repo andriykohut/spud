@@ -127,26 +127,15 @@ fn name(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::fs;
 
     use super::*;
-
-    /// A folder for one test, removed when dropped.
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::scratch::Scratch;
 
     /// Writes `a` and `b` into a folder for `test` as a.txt and b.txt and compares them.
     fn compared(test: &str, a: &[u8], b: &[u8]) -> Compared {
-        let dir = std::env::temp_dir().join(format!("spud-compare-{}-{test}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let scratch = Scratch(dir);
-        let (a_path, b_path) = (scratch.0.join("a.txt"), scratch.0.join("b.txt"));
+        let dir = Scratch::new(&format!("compare-{test}"));
+        let (a_path, b_path) = (dir.join("a.txt"), dir.join("b.txt"));
         fs::write(&a_path, a).unwrap();
         fs::write(&b_path, b).unwrap();
         compare(&a_path, &b_path, &AtomicBool::new(false)).unwrap()
