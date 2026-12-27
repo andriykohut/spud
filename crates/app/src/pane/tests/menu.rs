@@ -120,10 +120,18 @@ fn a_menu_opened_from_a_name_field_runs_its_command_in_that_pane(cx: &mut TestAp
 fn a_menu_opened_from_an_overlay_runs_its_command_in_the_pane_it_was_for(cx: &mut TestAppContext) {
     let mut ui = Ui::open(cx, "menu-from-overlay");
     ui.activate().press("tab");
-    for name in ["palette", "finder", "bookmarks", "drives", "open-with"] {
+    for name in [
+        "palette",
+        "finder",
+        "text-search",
+        "bookmarks",
+        "drives",
+        "open-with",
+    ] {
         match name {
             "palette" => ui.press("secondary-shift-p"),
             "finder" => ui.press(secondary!("p")),
+            "text-search" => ui.press(secondary!("shift-f")),
             "bookmarks" => ui.press(secondary!("b")),
             "drives" => ui.press(secondary!("shift-d")),
             _ => ui.click_menu("File").pick("Open with…"),

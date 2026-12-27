@@ -45,6 +45,10 @@ toml_edit = "0.25.21"
 dirs = "7.0.0"
 # The finder: ripgrep's folder walker, which reads .gitignore files.
 ignore = "0.4.35"
+# Searching inside files: ripgrep's searcher, its regular expressions and the trait between the two.
+grep-searcher = "0.1.18"
+grep-regex = "0.1.15"
+grep-matcher = "0.1.10"
 # The finder's matcher, from the Helix editor: fzf's scoring, ranking on its own threads.
 nucleo = "0.5.0"
 # The code viewer's syntax definitions, for packaging/syntax-licences to list their licences. Keep it

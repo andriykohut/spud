@@ -298,6 +298,8 @@ pub fn bind_keys(cx: &mut App) {
     bind_tab_key(secondary!("shift-d"), workspace::GoToADrive, cx);
     // P as in VS Code's "Go to File", beside the palette's Shift+P.
     bind_tab_key(secondary!("p"), workspace::FindAFile, cx);
+    // An editor's key for searching in files.
+    bind_tab_key(secondary!("shift-f"), workspace::SearchInsideFiles, cx);
     // Mac keyboards have no Insert, and Finder's keys for these; bound after the ones above so
     // that the palette shows them.
     if cfg!(target_os = "macos") {

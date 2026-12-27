@@ -740,6 +740,6 @@ pub(crate) fn file_name(path: &Path) -> String {
     )
 }
 
-fn extension(path: &Path) -> Option<String> {
+pub(crate) fn extension(path: &Path) -> Option<String> {
     path.extension().map(|e| e.to_string_lossy().to_lowercase())
 }

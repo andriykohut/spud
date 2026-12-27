@@ -122,7 +122,11 @@ pub fn menus(shown: Shown) -> Vec<Menu> {
     if shown.vim {
         edit.extend([item(&pane::vim::Visual), item(&pane::vim::ToggleMarkUp)]);
     }
-    edit.extend([MenuItem::separator(), item(&workspace::FindAFile)]);
+    edit.extend([
+        MenuItem::separator(),
+        item(&workspace::FindAFile),
+        item(&workspace::SearchInsideFiles),
+    ]);
     if shown.vim {
         edit.extend([
             item(&pane::vim::Find),

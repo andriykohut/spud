@@ -40,6 +40,9 @@ It is early. [Download it](#download) for your system, or [build it from source]
   source. <kbd>←</kbd> and <kbd>→</kbd> step through the folder.
 - **Find a file** (<kbd>Ctrl+P</kbd>): a fuzzy search, as in fzf, over everything under the current folder, with
   the best matches showing while it's still looking.
+- **Search inside files** (<kbd>Ctrl+Shift+F</kbd>): every line with the text you type, in all files under the
+  current folder, with the lines around it. A second field narrows it to some files, such as `*.log`, and
+  <kbd>Ctrl+R</kbd> takes a regular expression.
 - **Commands** (<kbd>Ctrl+Shift+P</kbd>): every command, searchable, with its keys.
 - **Menu bar:** every command again, in File, Edit, View, Go, Jobs and Help menus: the system's menu bar on a Mac,
   the window's title bar on Windows and Linux, where Settings → General hides it.
@@ -76,6 +79,7 @@ The main ones:
 | Copy, cut, paste files | <kbd>Ctrl+C</kbd>, <kbd>Ctrl+X</kbd>, <kbd>Ctrl+V</kbd> | <kbd>⌘C</kbd>, <kbd>⌘X</kbd>, <kbd>⌘V</kbd> |
 | Commands | <kbd>Ctrl+Shift+P</kbd> | <kbd>⌘⇧P</kbd> |
 | Find a file | <kbd>Ctrl+P</kbd> | <kbd>⌘P</kbd> |
+| Search inside files | <kbd>Ctrl+Shift+F</kbd> | <kbd>⌘⇧F</kbd> |
 | Go to a folder | <kbd>Ctrl+L</kbd> | <kbd>⌘L</kbd> or <kbd>⌘⇧G</kbd> |
 | Bookmark this folder, go to a bookmark | <kbd>Ctrl+D</kbd>, <kbd>Ctrl+B</kbd> | <kbd>⌘D</kbd>, <kbd>⌘B</kbd> |
 | Drives | <kbd>Ctrl+Shift+D</kbd> | <kbd>⌘⇧D</kbd> or <kbd>⌘⇧C</kbd> |

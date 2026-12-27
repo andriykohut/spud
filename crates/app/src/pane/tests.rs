@@ -43,6 +43,7 @@ mod rows;
 mod settings;
 mod sorting;
 mod tabs;
+mod text_search;
 mod text_size;
 mod undo;
 mod update;
