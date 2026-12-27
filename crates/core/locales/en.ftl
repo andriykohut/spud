@@ -150,6 +150,7 @@ cmd-bookmark-this-folder = Bookmark this folder
 cmd-go-to-a-bookmark = Go to a bookmark
 cmd-go-to-a-drive = Go to a drive
 cmd-find-a-file = Find a file
+cmd-search-inside-files = Search inside files
 cmd-refresh = Refresh
 cmd-sort-by-name = Sort by name
 cmd-sort-by-size = Sort by size
@@ -557,6 +558,34 @@ find-files = { $count ->
 find-looking = looking…
 find-all-files = all files
 
+## Search inside files
+
+search-in = Search in { $folder }
+# Shown in the empty field for which files; the patterns are an example.
+search-files = Files, such as *.log, !old*
+search-keys = { $os ->
+    [macos] ⏎ go to · ⇥ which files · ⌘R regex · ⌘I all files · F5 again
+   *[other] Enter go to · Tab which files · Ctrl+R regex · Ctrl+I all files · F5 again
+}
+# $shown: $count written with its thousands set apart. $files: search-in-files below.
+search-lines = { $count ->
+    [one] { $shown } line in { $files }
+   *[other] { $shown } lines in { $files }
+}
+search-in-files = { $count ->
+    [one] { $count } file
+   *[other] { $count } files
+}
+search-most = first { $count } lines
+search-none = no match
+search-stopped = stopped
+# Files that OneDrive or iCloud keeps online, so reading them would download them.
+search-online-only = { $count } online only
+search-regex = regex
+# $why: what's wrong with the regular expression, always in English.
+search-wrong-text = not a regex: { $why }
+search-wrong-files = "{ $pattern }" isn't a file pattern
+
 ## Open with
 
 open-with-title = Open with
@@ -577,6 +606,7 @@ note-update-latest = spud { $version } is the latest
 note-update-failed = Couldn't check for updates: { $reason }
 note-compare-pick = Mark two files to compare, or put each pane's cursor on one
 note-compare-in-archive = Extract them first to compare them
+note-search-in-archive = Extract the files first to search inside them
 # $name: an archive's file name, such as photos.zip.
 note-archive-read-only = { $name } can't be changed; extract first
 # $name: a file's name.

@@ -2,8 +2,8 @@
 //! above the jobs strip, or the viewer or the compare view over the whole window. It owns what
 //! spans both panes: moving focus between them, copying and moving from one
 //! to the other, the clipboard, undoing the last operation, the command
-//! palette, the bookmark picker, the drive picker and the finder, keeping each pane up to date with
-//! changes made from elsewhere, and remembering how the window was left for
+//! palette, the bookmark picker, the drive picker, the finder and the text search, keeping each pane
+//! up to date with changes made from elsewhere, and remembering how the window was left for
 //! the next launch.
 
 use std::{
@@ -45,6 +45,7 @@ use crate::{
     rename_list::{self, RenameList},
     settings::Store,
     settings_screen::{Closed, OpenSettings, OpenSettingsFile, PickFont, SettingsScreen, ShowKeys},
+    text_search::{self, Searcher},
     update::{self, CheckForUpdates, Updates},
     viewer::{CloseViewer, Viewer, file_name},
 };
@@ -72,6 +73,7 @@ actions!(
         GoToABookmark,
         GoToADrive,
         FindAFile,
+        SearchInsideFiles,
         Quit
     ]
 );
@@ -126,6 +128,7 @@ pub fn bind_keys(cx: &mut App) {
         // ? needs no fn key on a Mac, unlike F1; bound last, the palette and the footer show it.
         KeyBinding::new("?", ShowKeys, Some(pane::LIST)),
     ]);
+    text_search::bind_keys(cx);
     // Finder's key for moving what was copied.
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("cmd-alt-v", MoveHere, Some(pane::LIST))]);
@@ -171,6 +174,9 @@ pub struct Workspace {
     /// Mounts the picked drive, then goes to it.
     _mounting: Task<()>,
     pub finder: Option<Finder>,
+    pub searcher: Option<Searcher>,
+    /// The last text search closed.
+    kept_searcher: Option<Searcher>,
     pub fonts: Option<fonts::Picker>,
     pub open_with: Option<open_with::Picker>,
     /// The commands run from the palette, by their message ids, most recent first.
@@ -301,6 +307,8 @@ impl Workspace {
             ejects: Vec::new(),
             _mounting: Task::ready(()),
             finder: None,
+            searcher: None,
+            kept_searcher: None,
             fonts: None,
             open_with: None,
             recent: Vec::new(),
@@ -1191,6 +1199,65 @@ impl Workspace {
         }
     }
 
+    /// Opens a search inside the files under the focused pane's folder, or the
+    /// last one again if it belongs there.
+    fn open_searcher(
+        &mut self,
+        _: &SearchInsideFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active_and_other(window, cx).0.clone();
+        if active.read(cx).archive().is_some() {
+            active.update(cx, |pane, cx| {
+                pane.set_note(t!("note-search-in-archive"), cx)
+            });
+            return;
+        }
+        let kept = self.kept_searcher.take();
+        self.searcher = Some(match kept.filter(|kept| kept.belongs_to(&active, cx)) {
+            Some(kept) => {
+                kept.focus_text(window, cx);
+                kept
+            }
+            None => Searcher::open(active, window, cx),
+        });
+        cx.notify();
+    }
+
+    /// Closes the text search and puts its pane's cursor on the file of the
+    /// line in `row`, or in the highlighted row with `None`.
+    pub fn pick_line(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(searcher) = &mut self.searcher else {
+            return;
+        };
+        let Some(hit) = searcher.pick(row, cx) else {
+            return;
+        };
+        let pane = searcher.pane.clone();
+        self.close_searcher(cx);
+        pane.focus_handle(cx).focus(window, cx);
+        pane.update(cx, |pane, cx| {
+            pane.go_to_found(hit.path().to_path_buf(), hit.shown().to_string(), true, cx)
+        });
+    }
+
+    /// Closes the text search, leaving focus where it is, and keeps it.
+    pub fn close_searcher(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut searcher) = self.searcher.take() {
+            searcher.stop();
+            self.kept_searcher = Some(searcher);
+            cx.notify();
+        }
+    }
+
+    /// Closes the text search if the focus has left it.
+    pub fn close_left_searcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if (self.searcher.as_ref()).is_some_and(|searcher| !searcher.focused(window, cx)) {
+            self.close_searcher(cx);
+        }
+    }
+
     /// Calls `close` once focus leaves the overlay whose query field is
     /// `field` for somewhere outside it. It stays open while the window is in
     /// the back.
@@ -1287,6 +1354,7 @@ impl Workspace {
             return Some(palette.origin.clone());
         }
         let overlay = (self.finder.as_ref().map(|f| &f.pane))
+            .or(self.searcher.as_ref().map(|s| &s.pane))
             .or(self.picker.as_ref().map(|p| &p.pane))
             .or(self.drives.as_ref().map(|p| &p.pane))
             .or(self.open_with.as_ref().map(|p| &p.pane));
@@ -1449,6 +1517,7 @@ impl Render for Workspace {
         let ejecting = self.ejecting();
         let drives = (self.drives.as_mut()).map(|drives| drives.render(&ejecting, window, cx));
         let finder = self.finder.as_mut().map(|finder| finder.render(window, cx));
+        let searcher = (self.searcher.as_mut()).map(|searcher| searcher.render(window, cx));
         let fonts = self.fonts.as_mut().map(|fonts| fonts.render(window, cx));
         let open_with = (self.open_with.as_mut()).map(|picker| picker.render(window, cx));
         // Linux keeps the system frame where it couldn't get client decorations
@@ -1483,6 +1552,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_bookmarks))
             .on_action(cx.listener(Self::open_drives))
             .on_action(cx.listener(Self::open_finder))
+            .on_action(cx.listener(Self::open_searcher))
             .on_action(cx.listener(Self::open_with))
             .on_action(cx.listener(Self::copy_files))
             .on_action(cx.listener(Self::cut_files))
@@ -1580,6 +1650,7 @@ impl Render for Workspace {
             .children(picker)
             .children(drives)
             .children(finder)
+            .children(searcher)
             .children(fonts)
             .children(open_with)
             .children(self.key_menu.as_ref().map(|(title, entries)| {

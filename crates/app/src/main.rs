@@ -35,6 +35,7 @@ mod pane;
 mod rename_list;
 mod settings;
 mod settings_screen;
+mod text_search;
 mod theme;
 mod update;
 mod viewer;

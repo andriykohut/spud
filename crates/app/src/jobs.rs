@@ -278,7 +278,7 @@ impl Jobs {
             done += job.progress.done.load(Relaxed);
             total += job.progress.total.load(Relaxed);
         }
-        (total > 0).then(|| done as f32 / total as f32)
+        (total > 0).then_some(done as f32 / total as f32)
     }
 
     /// Queues copying or moving `sources` to `dests` for `origin`, settling

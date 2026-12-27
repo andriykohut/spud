@@ -99,6 +99,8 @@ fn file_list() -> Vec<(&'static str, Box<dyn Action>)> {
         ("space w l", Box::new(RightPane)),
         ("space f f", Box::new(workspace::FindAFile)),
         ("space space", Box::new(workspace::FindAFile)),
+        ("space s g", Box::new(workspace::SearchInsideFiles)),
+        ("space /", Box::new(workspace::SearchInsideFiles)),
         ("g l", Box::new(pane::GoToPath)),
         ("space f d", Box::new(workspace::GoToADrive)),
         ("g d", Box::new(workspace::GoToADrive)),

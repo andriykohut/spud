@@ -207,24 +207,40 @@ pub(crate) fn popup_over(
         .text_color(theme.blue)
         .child(half().top_0().bg(behind))
         .child(half().bottom_0().bg(theme.background))
-        .child(div().relative().child(title.into()));
+        .child(div().relative().min_w_0().truncate().child(title.into()));
     framed(popup, true, cx).child(on_top_line().child(legend))
 }
 
 /// A popup's list in spud's look: UI Kit's without its own border, as the
 /// popup's frame is around it, and at most nine whole rows tall.
 pub(crate) fn popup_list(list: Command, window: &mut Window, cx: &mut App) -> Command {
-    // A row as UI Kit draws one, measured as it measures them: a row's height depends on how
-    // the text size rounds to the screen's pixels.
-    let row = div()
+    popup_list_of(9., list, window, cx)
+}
+
+/// [`popup_list`] at most `rows` whole rows tall.
+pub(crate) fn popup_list_of(
+    rows: f32,
+    list: Command,
+    window: &mut Window,
+    cx: &mut App,
+) -> Command {
+    // The list's own padding is a quarter of a rem above and below.
+    let padding = window.rem_size() * 0.5;
+    list.bordered(false)
+        .max_h(popup_row(window, cx) * rows + padding)
+}
+
+/// How tall a [`popup_list`]'s row is: one as UI Kit draws it, measured as it
+/// measures them, since it depends on how the text size rounds to the
+/// screen's pixels.
+pub(crate) fn popup_row(window: &mut Window, cx: &mut App) -> Pixels {
+    div()
         .py_1p5()
         .text_sm()
         .child("x")
         .into_any_element()
-        .layout_as_root(AvailableSpace::min_size(), window, cx);
-    // The list's own padding is a quarter of a rem above and below.
-    list.bordered(false)
-        .max_h(row.height * 9. + window.rem_size() * 0.5)
+        .layout_as_root(AvailableSpace::min_size(), window, cx)
+        .height
 }
 
 /// A one-line text field in spud's look: an inset a tone lighter than the

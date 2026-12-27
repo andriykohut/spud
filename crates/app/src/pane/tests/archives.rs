@@ -500,6 +500,14 @@ fn compare_inside_an_archive_says_to_extract_first(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn searching_inside_an_archive_says_to_extract_first(cx: &mut TestAppContext) {
+    let mut ui = inside_photos(cx, "zip-search");
+    ui.press("secondary-shift-f");
+    assert!(!ui.shows("text-search"));
+    assert_eq!(ui.note(), "Extract the files first to search inside them");
+}
+
+#[gpui_kit::test]
 fn two_archive_files_still_compare_as_files(cx: &mut TestAppContext) {
     let dir = photos_dir("zip-compare-files");
     zip_in(&dir, "more.zip", &[("x.txt", b"x")]);

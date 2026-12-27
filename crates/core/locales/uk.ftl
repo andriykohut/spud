@@ -159,6 +159,7 @@ cmd-bookmark-this-folder = Додати цю папку в закладки
 cmd-go-to-a-bookmark = Перейти до закладки
 cmd-go-to-a-drive = Перейти на диск
 cmd-find-a-file = Знайти файл
+cmd-search-inside-files = Шукати у файлах
 cmd-refresh = Оновити
 cmd-sort-by-name = Сортувати за назвою
 cmd-sort-by-size = Сортувати за розміром
@@ -583,6 +584,35 @@ find-files = { $count ->
 find-looking = шукаю…
 find-all-files = усі файли
 
+## Пошук у файлах
+
+search-in = Шукати в { $folder }
+# Видно в порожньому полі для файлів; шаблони — приклад.
+search-files = Файли, як-от *.log, !old*
+search-keys = { $os ->
+    [macos] ⏎ перейти · ⇥ які файли · ⌘R регулярний вираз · ⌘I усі файли · F5 ще раз
+   *[other] Enter перейти · Tab які файли · Ctrl+R регулярний вираз · Ctrl+I усі файли · F5 ще раз
+}
+# $shown — $count із відділеними тисячами. $files — search-in-files нижче.
+search-lines = { $count ->
+    [one] { $shown } рядок у { $files }
+    [few] { $shown } рядки у { $files }
+   *[other] { $shown } рядків у { $files }
+}
+search-in-files = { $count ->
+    [one] { $count } файлі
+   *[other] { $count } файлах
+}
+search-most = перші { $count } рядків
+search-none = немає збігів
+search-stopped = зупинено
+# Файли, які OneDrive чи iCloud тримає в мережі: щоб прочитати, їх довелося б завантажити.
+search-online-only = { $count } лише в мережі
+search-regex = регулярний вираз
+# $why — що не так із регулярним виразом, завжди англійською.
+search-wrong-text = не регулярний вираз: { $why }
+search-wrong-files = "{ $pattern }" — не шаблон файлів
+
 ## Відкрити за допомогою
 
 open-with-title = Відкрити за допомогою
@@ -603,6 +633,7 @@ note-update-latest = spud { $version } — найновіша версія
 note-update-failed = Не вдалося перевірити оновлення: { $reason }
 note-compare-pick = Позначте два файли для порівняння або поставте курсор кожної панелі на один
 note-compare-in-archive = Спершу розпакуйте їх, щоб порівняти
+note-search-in-archive = Спершу розпакуйте файли, щоб шукати в них
 # $name — назва файлу архіву, як-от photos.zip.
 note-archive-read-only = { $name } не можна змінити; спершу розпакуйте
 # $name — назва файлу.

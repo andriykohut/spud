@@ -38,6 +38,7 @@ pub const LIST: &[Entry] = &[
     ("cmd-go-to-a-bookmark", &workspace::GoToABookmark),
     ("cmd-go-to-a-drive", &workspace::GoToADrive),
     ("cmd-find-a-file", &workspace::FindAFile),
+    ("cmd-search-inside-files", &workspace::SearchInsideFiles),
     ("cmd-refresh", &pane::Refresh),
     ("cmd-sort-by-name", &pane::SortByName),
     ("cmd-sort-by-size", &pane::SortBySize),

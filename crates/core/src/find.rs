@@ -20,6 +20,7 @@ use std::{
 use ignore::{
     WalkBuilder, WalkState,
     gitignore::{Gitignore, GitignoreBuilder},
+    overrides::Override,
 };
 use nucleo::{
     Config, Matcher, Nucleo, Utf32String,
@@ -115,7 +116,8 @@ impl Search {
             let (root, skip) = (root.to_path_buf(), skip.clone());
             let (walking, stop) = (walking.clone(), stop.clone());
             move || {
-                walker(&root, &skip).build_parallel().run(|| {
+                let walker = walker(&root, &skip, Override::empty());
+                walker.build_parallel().run(|| {
                     let (injector, stop, root) = (injector.clone(), stop.clone(), root.clone());
                     Box::new(move |entry| {
                         if stop.load(Ordering::Relaxed) {
@@ -400,7 +402,7 @@ impl Drop for Search {
 
 /// How a row shows the item at `below` the searched folder: with the OS's
 /// separators, a folder's ending in one, and each letter as one char (NFC).
-fn shown(below: &Path, is_dir: bool) -> String {
+pub(crate) fn shown(below: &Path, is_dir: bool) -> String {
     let lossy = below.to_string_lossy();
     let mut shown = if is_nfc(&lossy) {
         lossy.into_owned()
@@ -413,8 +415,9 @@ fn shown(below: &Path, is_dir: bool) -> String {
     shown
 }
 
-/// The walk under `root`, leaving out what `skip` says.
-fn walker(root: &Path, skip: &Skip) -> WalkBuilder {
+/// The walk under `root`, leaving out what `skip` says and what `named`
+/// ignores; what `named` whitelists is walked whatever `skip` says.
+pub(crate) fn walker(root: &Path, skip: &Skip, named: Override) -> WalkBuilder {
     let gitignore = skip.gitignore;
     let mut walker = WalkBuilder::new(root);
     walker
@@ -425,7 +428,8 @@ fn walker(root: &Path, skip: &Skip) -> WalkBuilder {
         // `.gitignore` files in the searched folder count outside a repository too.
         .require_git(false)
         .follow_links(false)
-        .same_file_system(true);
+        .same_file_system(true)
+        .overrides(named.clone());
     let patterns = skip_lines(root, &skip.patterns);
     // The walker's own `parents` option, with `require_git(false)`, would read
     // `.gitignore` files all the way up to the drive's root.
@@ -439,6 +443,9 @@ fn walker(root: &Path, skip: &Skip) -> WalkBuilder {
     walker.filter_entry(move |entry| {
         let path = entry.path();
         let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        if named.matched(path, is_dir).is_whitelist() {
+            return true;
+        }
         let skipped_above = above
             .iter()
             .map(|lines| lines.matched(path, is_dir))

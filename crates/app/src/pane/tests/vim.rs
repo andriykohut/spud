@@ -484,7 +484,11 @@ fn the_leader_and_g_open_the_places(cx: &mut TestAppContext) {
     let mut ui = vim(cx, "vim-places");
     ui.press("space space");
     assert!(ui.shows("finder"));
-    ui.press("escape '");
+    for search in ["space /", "space s g"] {
+        ui.press("escape").press(search);
+        assert!(ui.shows("text-search"), "{search}");
+    }
+    ui.press("escape").press("'");
     assert!(ui.shows("bookmark-picker"));
     ui.press("escape g l");
     assert!(ui.path_field_open());

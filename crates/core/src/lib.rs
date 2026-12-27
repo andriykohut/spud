@@ -8,6 +8,7 @@ pub mod compare;
 pub mod drives;
 pub mod find;
 pub mod goto;
+pub mod grep;
 pub mod history;
 pub mod i18n;
 pub mod keys;
