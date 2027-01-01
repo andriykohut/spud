@@ -60,7 +60,7 @@ similar = "3.2.1"
 unicode-normalization = "0.1.26"
 # The update check's request to GitHub. Exact pin: spud hands rustls its crypto provider through
 # ureq's unstable `rustls-no-provider` feature and "unversioned" API, which can change in a minor release.
-ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+ureq = { version = "=3.6.1", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 # ureq's TLS, with ring for its crypto. ureq's own `rustls` feature would also bring webpki-roots,
 # whose licence (CDLA-Permissive-2.0) packaging/about.toml doesn't accept; the system's
 # certificates are used instead.
@@ -79,13 +79,13 @@ fluent-syntax = "0.12.0"
 # Reads zip archives, ZipCrypto and AES ones too.
 zip = { version = "9.9.0", default-features = false, features = ["aes-crypto", "bzip2", "deflate-flate2-zlib-rs", "deflate64", "lzma", "xz", "zstd", "ppmd"] }
 # Reads 7z archives, AES ones too.
-sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["aes256", "bzip2", "compress", "ppmd", "deflate"] }
+sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["aes256", "bzip2", "compress", "ppmd", "deflate"] }
 # Reads tar archives.
 tar = { version = "0.4.46", default-features = false }
 # Unpacks gzip: .tar.gz and a lone .gz.
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 # Unpacks xz: .tar.xz and a lone .xz.
-lzma-rust2 = "0.26.1"
+lzma-rust2 = "0.27.0"
 # Unpacks zstd: .tar.zst and a lone .zst.
 zstd = "0.14.5"
 # Unpacks bzip2: .tar.bz2 and a lone .bz2. Default features only: the pure-Rust backend, libbz2-rs-sys,
